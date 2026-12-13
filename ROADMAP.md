@@ -2,7 +2,9 @@
 
 (Post-Seperation)
 1. q0idmation discord server is now real, sanitizing from MattQ0
-
+2. enable peer to peer hosting for online stability
+3. recreate q0id.com into q0idmation.com, with hopefully better features
+4. release q0idmation 1.0.0 to get out of beta
 
 ## First beta
 
