@@ -22,8 +22,44 @@ use egui::{Context, FontFamily, FontId, Key, Modifiers, Sense, Stroke, TextEdit,
 
 use crate::app::EditorApp;
 use crate::settings::PersistFontSize;
+use crate::ui::FitToScreen;
 
 const EDITOR_ANALYSIS_INSTRUCTION_BUDGET: usize = 4_096;
+
+#[derive(Clone)]
+struct ExecutionSummary {
+    source: String,
+    report: super::runtime::ExecutionReport,
+    variables: usize,
+    listeners: usize,
+}
+
+fn execution_summary(
+    ctx: &Context,
+    id: egui::Id,
+    source: &str,
+) -> std::sync::Arc<ExecutionSummary> {
+    let cache_id = id.with("execution_summary");
+    if let Some(summary) =
+        ctx.data(|data| data.get_temp::<std::sync::Arc<ExecutionSummary>>(cache_id))
+    {
+        if summary.source == source {
+            return summary;
+        }
+    }
+    let analysis = super::authoring::analyze(ctx, source);
+    let mut runtime = super::runtime::Runtime::new();
+    let report =
+        runtime.execute_program_with_budget(&analysis.program, EDITOR_ANALYSIS_INSTRUCTION_BUDGET);
+    let summary = std::sync::Arc::new(ExecutionSummary {
+        source: source.to_owned(),
+        report,
+        variables: runtime.vars.len(),
+        listeners: runtime.listeners.len(),
+    });
+    ctx.data_mut(|data| data.insert_temp(cache_id, summary.clone()));
+    summary
+}
 
 /// Render the script editor window.  No-op when `session.show_q0lang_editor`
 /// is false, so the caller can unconditionally invoke it from `App::update`.
@@ -64,17 +100,13 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     );
     let tab_width = app.settings.q0lang_tab_width.max(1) as usize;
     let show_lines = app.settings.q0lang_show_line_numbers;
-    let parsed = super::parser::parse(&owned_script);
-    let mut runtime = super::runtime::Runtime::new();
-    let runtime_report =
-        runtime.execute_program_with_budget(&parsed, EDITOR_ANALYSIS_INSTRUCTION_BUDGET);
-    let diagnostics = runtime_report.diagnostics.clone();
-    let statement_count = parsed.statements.len();
-
     let mut new_font_name: Option<String> = None;
     let mut new_font_size: Option<f32> = None;
     let mut new_tab_width: Option<u8> = None;
     let mut new_show_lines: Option<bool> = None;
+    let mut simple = app.settings.q0lang_simple;
+    let names = super::blocks::Names::of_project(&app.state.project, q0rg_id);
+    let mut blocks_changed = false;
 
     // The TextEdit gets a stable id so we can reach into its state from
     // the auto-indent / smart-tab pre-passes below.
@@ -85,23 +117,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     // focused; otherwise the user might be typing in a regular text
     // box (the font picker, etc.) and we'd hijack their keys.
     // -----------------------------------------------------------------
-    let focused = ctx.memory(|m| m.has_focus(text_edit_id));
-    if focused {
-        // Enter (no shift) → auto-indent insert.
-        let want_enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        // Shift+Enter falls through to the TextEdit and inserts a plain
-        // newline — we don't consume it so the widget's default kicks in.
-        let want_tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
-        let want_shift_tab = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab));
-
-        if want_enter {
-            apply_auto_indent(ctx, text_edit_id, &mut owned_script, tab_width);
-        } else if want_tab {
-            insert_tab(ctx, text_edit_id, &mut owned_script, tab_width);
-        } else if want_shift_tab {
-            outdent(ctx, text_edit_id, &mut owned_script, tab_width);
-        }
-    }
+    edit_shortcuts(ctx, text_edit_id, &mut owned_script, tab_width);
 
     // Captured from the TextEdit's Response inside the Window closure so
     // we can decide outside whether to (a) snapshot history (only on
@@ -109,7 +125,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     // undo stack) and (b) request a repaint after the buffer changes.
     let mut text_gained_focus = false;
 
-    egui::Window::new(title)
+    crate::dialog::Dialog::new(title)
         .id(egui::Id::new("q0lang_editor_window"))
         .open(&mut open)
         .default_size([920.0, 620.0])
@@ -117,11 +133,14 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
         .min_height(360.0)
         .resizable(true)
         .collapsible(true)
+        .fit_to_screen(ctx)
         .show(ctx, |ui| {
             // ------ top toolbar: font picker, size, tab width, gutter toggle ------
             ui.horizontal(|ui| {
+                super::blocks::mode_switch(ui, &mut simple);
+                ui.separator();
                 ui.label(
-                    egui::RichText::new("Font")
+                    egui::RichText::new("font")
                         .color(theme.text_dim.to_color32())
                         .small(),
                 );
@@ -143,7 +162,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
 
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Size")
+                    egui::RichText::new("size")
                         .color(theme.text_dim.to_color32())
                         .small(),
                 );
@@ -161,7 +180,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
 
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Tab")
+                    egui::RichText::new("tab")
                         .color(theme.text_dim.to_color32())
                         .small(),
                 );
@@ -175,14 +194,14 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
 
                 ui.separator();
                 let mut sl = show_lines;
-                if ui.checkbox(&mut sl, "Line numbers").changed() {
+                if crate::ui::switch(ui, &mut sl, "line numbers").changed() {
                     new_show_lines = Some(sl);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button("Close")
-                        .on_hover_text("Hide the editor (the script stays in the project)")
+                        .button("close")
+                        .on_hover_text("hide the editor (the script stays in the project)")
                         .clicked()
                     {
                         close_requested = true;
@@ -191,105 +210,152 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
             });
             ui.separator();
 
-            // ------ main body: gutter + text edit, both inside one ScrollArea
-            // so vertical / horizontal scroll stays in lockstep.
-            let line_count = owned_script.lines().count().max(1)
-                + if owned_script.ends_with('\n') { 1 } else { 0 };
-            // Layouter for the TextEdit — closure borrows `theme` and `font_id`.
-            let theme_for_layouter = theme.clone();
-            let font_for_layouter = font_id.clone();
-            let mut layouter = move |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                let job = super::syntax::layout_line(
-                    text,
-                    &theme_for_layouter,
-                    font_for_layouter.clone(),
-                    wrap_width,
-                );
-                ui.fonts(|f| f.layout_job(job))
-            };
-
-            // Approximate row height — used to draw the line-number column
-            // so each number sits next to its row.  We pull it from the
-            // font metrics on the current ctx.
-            let row_height = ctx.fonts(|f| f.row_height(&font_id));
-
-            egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        if show_lines {
-                            // ----- Gutter: per-row line numbers, right-aligned.
-                            let max_label = line_count.to_string().len().max(2);
-                            let gutter_char_w = ctx.fonts(|f| f.glyph_width(&font_id, '0'));
-                            let gutter_width = gutter_char_w * (max_label as f32) + 14.0;
-                            let total_height = row_height * line_count as f32 + 4.0;
-                            let (rect, _resp) = ui.allocate_exact_size(
-                                Vec2::new(gutter_width, total_height),
-                                Sense::hover(),
-                            );
-                            let painter = ui.painter_at(rect);
-                            painter.rect_filled(rect, 0.0, theme.syntax_gutter_bg.to_color32());
-                            let right_pad = 6.0;
-                            for n in 1..=line_count {
-                                let y = rect.top() + 2.0 + (n - 1) as f32 * row_height;
-                                let pos = egui::pos2(rect.right() - right_pad, y);
-                                painter.text(
-                                    pos,
-                                    egui::Align2::RIGHT_TOP,
-                                    n.to_string(),
-                                    font_id.clone(),
-                                    theme.syntax_gutter_fg.to_color32(),
-                                );
-                            }
-                            // Faint vertical separator between gutter and text.
-                            painter.line_segment(
-                                [
-                                    egui::pos2(rect.right() - 0.5, rect.top()),
-                                    egui::pos2(rect.right() - 0.5, rect.bottom()),
-                                ],
-                                Stroke::new(1.0_f32, theme.stroke_dark.to_color32()),
-                            );
-                            ui.add_space(4.0);
-                        }
-
-                        // ----- The actual TextEdit (custom layouter).
-                        let avail = ui.available_width().max(200.0);
-                        let edit = TextEdit::multiline(&mut owned_script)
-                            .id(text_edit_id)
-                            .desired_rows(line_count.max(20))
-                            .desired_width(avail)
-                            .frame(false)
-                            .layouter(&mut layouter);
-                        let resp = ui.add(edit);
-                        if resp.gained_focus() {
-                            text_gained_focus = true;
-                        }
-                        if resp.changed() {
-                            // Force a repaint so the gutter line count tracks
-                            // the buffer immediately after typing.
-                            ctx.request_repaint();
-                        }
-                    });
+            if simple {
+                let issues = super::authoring::analyze(ctx, &owned_script)
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.line)
+                    .collect::<Vec<_>>();
+                let height = (ui.available_height() - 170.0).max(220.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    ui.set_min_height(height);
+                    blocks_changed = super::blocks::show(
+                        ui,
+                        text_edit_id.with("blocks"),
+                        &mut owned_script,
+                        &names,
+                        &issues,
+                    );
                 });
+            } else {
+                super::authoring::tools_ui(ui, text_edit_id, &mut owned_script);
+                ui.separator();
 
+                // ------ main body: gutter + text edit, both inside one ScrollArea
+                // so vertical / horizontal scroll stays in lockstep.
+                let line_count = owned_script.lines().count().max(1)
+                    + if owned_script.ends_with('\n') { 1 } else { 0 };
+                // Layouter for the TextEdit — closure borrows `theme` and `font_id`.
+                let theme_for_layouter = theme.clone();
+                let font_for_layouter = font_id.clone();
+                let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+                    let job = super::syntax::layout_line(
+                        text,
+                        &theme_for_layouter,
+                        font_for_layouter.clone(),
+                        f32::INFINITY,
+                    );
+                    ui.fonts(|f| f.layout_job(job))
+                };
+
+                // Approximate row height — used to draw the line-number column
+                // so each number sits next to its row.  We pull it from the
+                // font metrics on the current ctx.
+                let row_height = ctx.fonts(|f| f.row_height(&font_id));
+
+                egui::ScrollArea::both()
+                    .id_source(text_edit_id.with("scroll"))
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 170.0).max(140.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if show_lines {
+                                // ----- Gutter: per-row line numbers, right-aligned.
+                                let max_label = line_count.to_string().len().max(2);
+                                let gutter_char_w = ctx.fonts(|f| f.glyph_width(&font_id, '0'));
+                                let gutter_width = gutter_char_w * (max_label as f32) + 14.0;
+                                let total_height = row_height * line_count as f32 + 4.0;
+                                let (rect, _resp) = ui.allocate_exact_size(
+                                    Vec2::new(gutter_width, total_height),
+                                    Sense::hover(),
+                                );
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 0.0, theme.syntax_gutter_bg.to_color32());
+                                let right_pad = 6.0;
+                                for n in visible_lines(
+                                    rect.top() + 2.0,
+                                    row_height,
+                                    line_count,
+                                    ui.clip_rect(),
+                                ) {
+                                    let y = rect.top() + 2.0 + (n - 1) as f32 * row_height;
+                                    let pos = egui::pos2(rect.right() - right_pad, y);
+                                    painter.text(
+                                        pos,
+                                        egui::Align2::RIGHT_TOP,
+                                        n.to_string(),
+                                        font_id.clone(),
+                                        theme.syntax_gutter_fg.to_color32(),
+                                    );
+                                }
+                                // Faint vertical separator between gutter and text.
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(rect.right() - 0.5, rect.top()),
+                                        egui::pos2(rect.right() - 0.5, rect.bottom()),
+                                    ],
+                                    Stroke::new(1.0_f32, theme.stroke_dark.to_color32()),
+                                );
+                                ui.add_space(4.0);
+                            }
+
+                            // ----- The actual TextEdit (custom layouter).
+                            let avail = ui.available_width().max(200.0);
+                            let edit = TextEdit::multiline(&mut owned_script)
+                                .id(text_edit_id)
+                                .desired_rows(line_count.max(20))
+                                .desired_width(avail)
+                                .frame(false)
+                                .layouter(&mut layouter);
+                            let output = edit.font(font_id.clone()).show(ui);
+                            super::authoring::scroll_to_selection(ui, &output);
+                            let resp = output.response;
+                            if resp.gained_focus() {
+                                text_gained_focus = true;
+                            }
+                            if resp.changed() {
+                                // Force a repaint so the gutter line count tracks
+                                // the buffer immediately after typing.
+                                ctx.request_repaint();
+                            }
+                        });
+                    });
+            }
+
+            let analysis = super::authoring::analyze(ctx, &owned_script);
+            let diagnostics = &analysis.diagnostics;
+            let statement_count = analysis.program.statements.len();
             ui.separator();
             if !diagnostics.is_empty() {
-                egui::CollapsingHeader::new(format!("Issues ({})", diagnostics.len()))
+                egui::CollapsingHeader::new(format!("issues ({})", diagnostics.len()))
                     .default_open(true)
                     .show(ui, |ui| {
-                        for d in &diagnostics {
-                            ui.label(
-                                egui::RichText::new(format!("line {}: {}", d.line, d.message))
-                                    .color(theme.syntax_signal.to_color32())
-                                    .small(),
-                            );
+                        for d in diagnostics {
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(format!("line {}: {}", d.line, d.message))
+                                        .color(theme.syntax_signal.to_color32())
+                                        .small(),
+                                )
+                                .clicked()
+                            {
+                                super::authoring::select_line(
+                                    ctx,
+                                    text_edit_id,
+                                    &owned_script,
+                                    d.line,
+                                );
+                            }
                         }
                     });
                 ui.separator();
             }
-            egui::CollapsingHeader::new("Script summary")
+            egui::CollapsingHeader::new("execution preview")
                 .default_open(false)
                 .show(ui, |ui| {
+                    let summary = execution_summary(ctx, text_edit_id, &owned_script);
+                    let runtime_report = &summary.report;
                     ui.label(
                         egui::RichText::new(format!(
                             "{} action{}, {} variable{}, {} event listener{}",
@@ -299,18 +365,30 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
                             } else {
                                 "s"
                             },
-                            runtime.vars.len(),
-                            if runtime.vars.len() == 1 { "" } else { "s" },
-                            runtime.listeners.len(),
-                            if runtime.listeners.len() == 1 {
-                                ""
-                            } else {
-                                "s"
-                            },
+                            summary.variables,
+                            if summary.variables == 1 { "" } else { "s" },
+                            summary.listeners,
+                            if summary.listeners == 1 { "" } else { "s" },
                         ))
                         .color(theme.text_dim.to_color32())
                         .small(),
                     );
+                    for diagnostic in &runtime_report.diagnostics {
+                        if ui
+                            .selectable_label(
+                                false,
+                                format!("line {}: {}", diagnostic.line, diagnostic.message),
+                            )
+                            .clicked()
+                        {
+                            super::authoring::select_line(
+                                ctx,
+                                text_edit_id,
+                                &owned_script,
+                                diagnostic.line,
+                            );
+                        }
+                    }
                     for action in &runtime_report.actions {
                         ui.label(
                             egui::RichText::new(runtime_action_label(action))
@@ -320,7 +398,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
                     }
                 });
             ui.separator();
-            egui::CollapsingHeader::new("Built-in libraries")
+            egui::CollapsingHeader::new("built-in libraries")
                 .default_open(false)
                 .show(ui, |ui| {
                     for lib in super::parser::BUILTIN_LIBRARIES {
@@ -343,10 +421,10 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
                     None => (1, 1),
                 };
                 let chars = owned_script.chars().count();
-                let lines = owned_script.lines().count().max(1);
+                let lines = owned_script.split('\n').count();
                 ui.label(
                     egui::RichText::new(format!(
-                        "Ln {ln}, Col {col} | {lines} line{}, {chars} char{} | q0lang: {}",
+                        "ln {ln}, col {col} | {lines} line{}, {chars} char{} | q0lang: {}",
                         if lines == 1 { "" } else { "s" },
                         if chars == 1 { "" } else { "s" },
                         if diagnostics.is_empty() {
@@ -368,7 +446,7 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "Enter: auto-indent | Shift+Enter: plain newline | Tab: spaces",
+                            "enter: auto-indent | shift+enter: plain newline | tab: spaces",
                         )
                         .color(theme.text_dim.to_color32())
                         .small(),
@@ -396,13 +474,17 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     // Re-arm the snapshot trigger whenever the editor gets focus — that
     // marks the start of a fresh edit session (user clicked back in
     // after navigating away).
-    if text_gained_focus {
+    if text_gained_focus || blocks_changed {
         app.session.q0lang_edit_armed = true;
+    }
+    if simple != app.settings.q0lang_simple {
+        app.settings.q0lang_simple = simple;
+        app.settings.save();
     }
     if needs_write {
         if app.session.q0lang_edit_armed {
             let before = app.state.project.clone();
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.session.q0lang_edit_armed = false;
         }
         if let Some(q) = app
@@ -457,8 +539,22 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
     );
     let tab_width = app.settings.q0lang_tab_width.max(1) as usize;
     let show_lines = app.settings.q0lang_show_line_numbers;
-    let mut status: Option<String> = None;
 
+    // The switch lands next frame: the document borrows the app below.
+    let pending_id = egui::Id::new("q0lang_simple_pending");
+    if let Some(pending) = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(pending_id))
+    {
+        if pending != app.settings.q0lang_simple {
+            app.settings.q0lang_simple = pending;
+            app.settings.save();
+        }
+    }
+    let mut simple = app.settings.q0lang_simple;
+    let was_simple = simple;
+    let entry = app.state.project.meta.entry_q0rg_id;
+    let names = super::blocks::Names::of_project(&app.state.project, entry);
     let Some(document) = app.active_q0lang_document_mut() else {
         ui.centered_and_justified(|ui| ui.label("no q0lang document"));
         return;
@@ -466,75 +562,15 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
     let text_edit_id = egui::Id::new(("q0lang_document_text", document.path.clone()));
     let focused = ui.ctx().memory(|memory| memory.has_focus(text_edit_id));
 
-    if focused {
-        let (find, replace, go_line, duplicate, toggle_comment, move_up, move_down) =
-            ui.ctx().input_mut(|input| {
-                (
-                    input.consume_key(Modifiers::COMMAND, Key::F),
-                    input.consume_key(Modifiers::COMMAND, Key::H),
-                    input.consume_key(Modifiers::COMMAND, Key::G),
-                    input.consume_key(Modifiers::COMMAND, Key::D),
-                    input.consume_key(Modifiers::COMMAND, Key::Slash),
-                    input.consume_key(Modifiers::ALT, Key::ArrowUp),
-                    input.consume_key(Modifiers::ALT, Key::ArrowDown),
-                )
-            });
-        if find {
-            document.show_find = true;
-            document.show_replace = false;
-        }
-        if replace {
-            document.show_find = true;
-            document.show_replace = true;
-        }
-        if go_line {
-            document.show_find = true;
-            document.search.clear();
-            status = Some("go to line: type a line number in find and press enter".to_string());
-        }
-        if duplicate && duplicate_current_line(ui.ctx(), text_edit_id, &mut document.text) {
-            document.dirty = true;
-        }
-        if toggle_comment
-            && toggle_comment_selected_lines(ui.ctx(), text_edit_id, &mut document.text)
-        {
-            document.dirty = true;
-        }
-        if move_up && move_current_line(ui.ctx(), text_edit_id, &mut document.text, -1) {
-            document.dirty = true;
-        }
-        if move_down && move_current_line(ui.ctx(), text_edit_id, &mut document.text, 1) {
-            document.dirty = true;
-        }
+    document.dirty |= edit_shortcuts(ui.ctx(), text_edit_id, &mut document.text, tab_width);
 
-        let want_enter = ui
-            .ctx()
-            .input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-        let want_tab = ui
-            .ctx()
-            .input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
-        let want_shift_tab = ui
-            .ctx()
-            .input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Tab));
-        if want_enter {
-            apply_auto_indent(ui.ctx(), text_edit_id, &mut document.text, tab_width);
-            document.dirty = true;
-        } else if want_tab {
-            insert_tab(ui.ctx(), text_edit_id, &mut document.text, tab_width);
-            document.dirty = true;
-        } else if want_shift_tab {
-            let before = document.text.clone();
-            outdent(ui.ctx(), text_edit_id, &mut document.text, tab_width);
-            document.dirty |= before != document.text;
-        }
-    }
-
-    let parsed = super::parser::parse(&document.text);
-    let diagnostics = parsed.diagnostics.clone();
+    let analysis = super::authoring::analyze(ui.ctx(), &document.text);
+    let diagnostics = &analysis.diagnostics;
     let path_text = document.path.display().to_string();
 
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("q0lang").strong());
+        super::blocks::mode_switch(ui, &mut simple);
+        crate::ui::section_header(ui, "q0lang");
         ui.separator();
         ui.label(
             egui::RichText::new(path_text)
@@ -563,79 +599,47 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
         });
     });
 
-    if document.show_find {
+    if simple {
+        let issues = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.line)
+            .collect::<Vec<_>>();
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("find");
-            let find_response = ui.add_sized(
-                [220.0, 22.0],
-                TextEdit::singleline(&mut document.search).hint_text("text or line number"),
+        let height = (ui.available_height() - 40.0).max(220.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            ui.set_min_height(height);
+            document.dirty |= super::blocks::show(
+                ui,
+                text_edit_id.with("blocks"),
+                &mut document.text,
+                &names,
+                &issues,
             );
-            if find_response.gained_focus() {
-                find_response.request_focus();
-            }
-            let enter =
-                find_response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            if ui.small_button("prev").clicked()
-                && select_match(
-                    ui.ctx(),
-                    text_edit_id,
-                    &document.text,
-                    &document.search,
-                    false,
-                )
-            {
-                status = Some(format!("found `{}`", document.search));
-            }
-            if ui.small_button("next").clicked() || enter {
-                if let Ok(line) = document.search.trim().parse::<usize>() {
-                    if select_line(ui.ctx(), text_edit_id, &document.text, line) {
-                        status = Some(format!("line {line}"));
-                    }
-                } else if select_match(
-                    ui.ctx(),
-                    text_edit_id,
-                    &document.text,
-                    &document.search,
-                    true,
-                ) {
-                    status = Some(format!("found `{}`", document.search));
-                }
-            }
-            if document.show_replace {
-                ui.separator();
-                ui.label("replace");
-                ui.add_sized([180.0, 22.0], TextEdit::singleline(&mut document.replace));
-                if ui.small_button("all").clicked() && !document.search.is_empty() {
-                    let count = document.text.matches(&document.search).count();
-                    if count > 0 {
-                        document.text = document.text.replace(&document.search, &document.replace);
-                        document.dirty = true;
-                    }
-                    status = Some(format!(
-                        "replaced {count} match{}",
-                        if count == 1 { "" } else { "es" }
-                    ));
-                }
-            }
-            if ui.small_button("x").clicked() {
-                document.show_find = false;
-                document.show_replace = false;
-            }
         });
+        if simple != was_simple {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(pending_id, simple));
+        }
+        return;
     }
+    if simple != was_simple {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(pending_id, simple));
+    }
+
+    document.dirty |= super::authoring::tools_ui(ui, text_edit_id, &mut document.text);
 
     ui.separator();
     let line_count =
         document.text.lines().count().max(1) + usize::from(document.text.ends_with('\n'));
     let theme_for_layouter = theme.clone();
     let font_for_layouter = font_id.clone();
-    let mut layouter = move |ui: &egui::Ui, text: &str, wrap_width: f32| {
+    let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
         let job = super::syntax::layout_line(
             text,
             &theme_for_layouter,
             font_for_layouter.clone(),
-            wrap_width,
+            f32::INFINITY,
         );
         ui.fonts(|fonts| fonts.layout_job(job))
     };
@@ -644,6 +648,7 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
     egui::ScrollArea::both()
         .id_source(("q0lang_document_scroll", &document.path))
         .auto_shrink([false, false])
+        .max_height((ui.available_height() - 130.0).max(160.0))
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 if show_lines {
@@ -655,7 +660,8 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .allocate_exact_size(Vec2::new(gutter_width, total_height), Sense::hover());
                     let painter = ui.painter_at(rect);
                     painter.rect_filled(rect, 0.0, theme.syntax_gutter_bg.to_color32());
-                    for n in 1..=line_count {
+                    for n in visible_lines(rect.top() + 2.0, row_height, line_count, ui.clip_rect())
+                    {
                         painter.text(
                             egui::pos2(
                                 rect.right() - 6.0,
@@ -678,15 +684,16 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
 
                 let available = ui.available_width().max(300.0);
-                let response = ui.add(
-                    TextEdit::multiline(&mut document.text)
-                        .id(text_edit_id)
-                        .desired_rows(line_count.max(32))
-                        .desired_width(available)
-                        .frame(false)
-                        .layouter(&mut layouter),
-                );
-                if response.changed() {
+                let output = TextEdit::multiline(&mut document.text)
+                    .id(text_edit_id)
+                    .desired_rows(line_count.max(32))
+                    .desired_width(available)
+                    .frame(false)
+                    .font(font_id.clone())
+                    .layouter(&mut layouter)
+                    .show(ui);
+                super::authoring::scroll_to_selection(ui, &output);
+                if output.response.changed() {
                     document.dirty = true;
                     ui.ctx().request_repaint();
                 }
@@ -724,18 +731,25 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     }
 
+    let analysis = super::authoring::analyze(ui.ctx(), &document.text);
+    let diagnostics = &analysis.diagnostics;
     if !diagnostics.is_empty() {
         ui.separator();
         egui::CollapsingHeader::new(format!("issues ({})", diagnostics.len()))
             .default_open(true)
             .show(ui, |ui| {
-                for diagnostic in &diagnostics {
+                for diagnostic in diagnostics {
                     let label = format!("line {}: {}", diagnostic.line, diagnostic.message);
                     if ui
                         .selectable_label(false, egui::RichText::new(label).small())
                         .clicked()
                     {
-                        select_line(ui.ctx(), text_edit_id, &document.text, diagnostic.line);
+                        super::authoring::select_line(
+                            ui.ctx(),
+                            text_edit_id,
+                            &document.text,
+                            diagnostic.line,
+                        );
                     }
                 }
             });
@@ -761,17 +775,206 @@ pub fn render_standalone(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(
-                    "ctrl+f find  ctrl+h replace  ctrl+/ comment  ctrl+d duplicate  alt+?/? move",
+                    "ctrl+f find  ctrl+h replace  ctrl+g line  ctrl+/ comment  ctrl+d duplicate  alt+up/down move",
                 )
                 .small()
                 .color(theme.text_dim.to_color32()),
             );
         });
     });
+}
 
-    if let Some(status) = status {
-        app.session.status = status;
+/// Editing keys behave identically for standalone, scene and frame scripts,
+/// and in the Plugin Studio:
+/// Enter keeps the indent, Tab and Shift+Tab indent and outdent (every
+/// selected line when the selection spans lines), Backspace in a line's
+/// indent goes back a whole step, Ctrl+Shift+K deletes the line, Ctrl+D
+/// copies it, Alt+Up/Down moves it and Ctrl+/ comments it.
+pub(crate) fn edit_shortcuts(
+    ctx: &Context,
+    id: egui::Id,
+    text: &mut String,
+    tab_width: usize,
+) -> bool {
+    if !ctx.memory(|memory| memory.has_focus(id)) {
+        return false;
     }
+    let tab_width = tab_width.max(1);
+    let (duplicate, comment, up, down, enter, tab, outdent_key, delete_line) =
+        ctx.input_mut(|input| {
+            // egui matches keys ignoring Shift, so the Shift ones go first:
+            // a plain Tab would take Shift+Tab, and Enter Shift+Enter.
+            let shift = input.modifiers.shift;
+            let delete_line = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
+            let outdent_key = input.consume_key(Modifiers::SHIFT, Key::Tab);
+            (
+                input.consume_key(Modifiers::COMMAND, Key::D),
+                input.consume_key(Modifiers::COMMAND, Key::Slash),
+                input.consume_key(Modifiers::ALT, Key::ArrowUp),
+                input.consume_key(Modifiers::ALT, Key::ArrowDown),
+                !shift && input.consume_key(Modifiers::NONE, Key::Enter),
+                !shift && input.consume_key(Modifiers::NONE, Key::Tab),
+                outdent_key,
+                delete_line,
+            )
+        });
+    // Backspace is only taken when it can do better than one character.
+    let backspace = !(duplicate || comment || up || down || enter || tab || outdent_key)
+        && ctx.input(|input| input.key_pressed(Key::Backspace) && input.modifiers.is_none())
+        && indent_step_before_cursor(ctx, id, text, tab_width).is_some()
+        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace));
+    if !(duplicate
+        || comment
+        || up
+        || down
+        || enter
+        || tab
+        || outdent_key
+        || delete_line
+        || backspace)
+    {
+        return false;
+    }
+    let before = text.clone();
+    let spans_lines = selection_spans_lines(ctx, id, text);
+    if duplicate {
+        duplicate_current_line(ctx, id, text);
+    } else if comment {
+        toggle_comment_selected_lines(ctx, id, text);
+    } else if up || down {
+        move_current_line(ctx, id, text, if up { -1 } else { 1 });
+    } else if enter {
+        apply_auto_indent(ctx, id, text, tab_width);
+    } else if delete_line {
+        delete_current_line(ctx, id, text);
+    } else if backspace {
+        if let Some((from, to)) = indent_step_before_cursor(ctx, id, text, tab_width) {
+            let (start, end) = (char_to_byte(text, from), char_to_byte(text, to));
+            text.replace_range(start..end, "");
+            set_cursor_range(ctx, id, from, from);
+        }
+    } else if tab && spans_lines {
+        shift_selected_lines(ctx, id, text, tab_width, false);
+    } else if tab {
+        insert_tab(ctx, id, text, tab_width);
+    } else if spans_lines {
+        shift_selected_lines(ctx, id, text, tab_width, true);
+    } else {
+        outdent(ctx, id, text, tab_width);
+    }
+    ctx.request_repaint();
+    *text != before
+}
+
+/// The spaces Backspace takes when the cursor sits in a line's indent with
+/// nothing selected: back to the previous indent step, as code editors do.
+/// None when Backspace should just take one character.
+fn indent_step_before_cursor(
+    ctx: &Context,
+    id: egui::Id,
+    text: &str,
+    tab_width: usize,
+) -> Option<(usize, usize)> {
+    let range = TextEditState::load(ctx, id)?.cursor.char_range()?;
+    if range.primary.index != range.secondary.index {
+        return None;
+    }
+    let cursor = range.primary.index.min(text.chars().count());
+    let (line_start, _) = line_bounds_chars(text, cursor);
+    let column = cursor - line_start;
+    if column < 2
+        || !text
+            .chars()
+            .skip(line_start)
+            .take(column)
+            .all(|ch| ch == ' ')
+    {
+        return None;
+    }
+    let step = (column - 1) % tab_width + 1;
+    (step > 1).then_some((cursor - step, cursor))
+}
+
+fn selection_spans_lines(ctx: &Context, id: egui::Id, text: &str) -> bool {
+    TextEditState::load(ctx, id)
+        .and_then(|state| state.cursor.char_range())
+        .is_some_and(|range| {
+            let (a, b) = (
+                range.primary.index.min(range.secondary.index),
+                range.primary.index.max(range.secondary.index),
+            );
+            text.chars().skip(a).take(b - a).any(|ch| ch == '\n')
+        })
+}
+
+/// Indents or outdents every line the selection touches, keeping them
+/// selected.
+fn shift_selected_lines(
+    ctx: &Context,
+    id: egui::Id,
+    text: &mut String,
+    tab_width: usize,
+    outdent: bool,
+) {
+    let Some(range) = TextEditState::load(ctx, id).and_then(|state| state.cursor.char_range())
+    else {
+        return;
+    };
+    let min = range.primary.index.min(range.secondary.index);
+    let max = range.primary.index.max(range.secondary.index);
+    let (start, _) = line_bounds_chars(text, min);
+    // A selection ending at the start of a line leaves that line alone.
+    let last = if max > min && text.chars().nth(max - 1) == Some('\n') {
+        max - 1
+    } else {
+        max
+    };
+    let (_, end) = line_bounds_chars(text, last);
+    let (start_byte, end_byte) = (char_to_byte(text, start), char_to_byte(text, end));
+    let pad = " ".repeat(tab_width);
+    let shifted = text[start_byte..end_byte]
+        .split('\n')
+        .map(|line| {
+            if outdent {
+                let spaces = line.chars().take_while(|ch| *ch == ' ').count();
+                line[spaces.min(tab_width)..].to_string()
+            } else if line.trim().is_empty() {
+                line.to_string()
+            } else {
+                format!("{pad}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.replace_range(start_byte..end_byte, &shifted);
+    set_cursor_range(ctx, id, start, start + shifted.chars().count());
+}
+
+fn delete_current_line(ctx: &Context, id: egui::Id, text: &mut String) {
+    let cursor = current_cursor_index(ctx, id, text.chars().count());
+    let (start, end) = line_bounds_chars(text, cursor);
+    let total = text.chars().count();
+    // Take the line's newline too, or the one before it on the last line.
+    let (from, to) = if end < total {
+        (start, end + 1)
+    } else {
+        (start.saturating_sub(1), end)
+    };
+    let (from_byte, to_byte) = (char_to_byte(text, from), char_to_byte(text, to));
+    text.replace_range(from_byte..to_byte, "");
+    let (line_start, _) = line_bounds_chars(text, from.min(text.chars().count()));
+    set_cursor_range(ctx, id, line_start, line_start);
+}
+
+fn visible_lines(
+    top: f32,
+    row_height: f32,
+    count: usize,
+    clip: egui::Rect,
+) -> std::ops::RangeInclusive<usize> {
+    let first = ((clip.top() - top) / row_height).floor().max(0.0) as usize + 1;
+    let last = (((clip.bottom() - top) / row_height).ceil().max(0.0) as usize + 1).min(count);
+    first..=last
 }
 
 fn current_cursor_index(ctx: &Context, id: egui::Id, fallback: usize) -> usize {
@@ -782,71 +985,7 @@ fn current_cursor_index(ctx: &Context, id: egui::Id, fallback: usize) -> usize {
 }
 
 fn set_cursor_range(ctx: &Context, id: egui::Id, start: usize, end: usize) {
-    if let Some(mut state) = TextEditState::load(ctx, id) {
-        state.cursor.set_char_range(Some(CCursorRange::two(
-            CCursor::new(start),
-            CCursor::new(end),
-        )));
-        state.store(ctx, id);
-        ctx.memory_mut(|memory| memory.request_focus(id));
-    }
-}
-
-fn select_line(ctx: &Context, id: egui::Id, text: &str, line: usize) -> bool {
-    if line == 0 {
-        return false;
-    }
-    let mut current_line = 1usize;
-    let mut start = 0usize;
-    let mut end = text.chars().count();
-    for (index, ch) in text.chars().enumerate() {
-        if current_line == line && start == 0 && line != 1 {
-            start = index;
-        }
-        if ch == '\n' {
-            if current_line == line {
-                end = index;
-                break;
-            }
-            current_line += 1;
-            if current_line == line {
-                start = index + 1;
-            }
-        }
-    }
-    if current_line < line {
-        return false;
-    }
-    set_cursor_range(ctx, id, start, end);
-    true
-}
-
-fn select_match(ctx: &Context, id: egui::Id, text: &str, needle: &str, forward: bool) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let total_chars = text.chars().count();
-    let cursor = current_cursor_index(ctx, id, total_chars).min(total_chars);
-    let cursor_byte = char_to_byte(text, cursor);
-    let found_byte = if forward {
-        text[cursor_byte..]
-            .find(needle)
-            .map(|offset| cursor_byte + offset)
-            .or_else(|| text[..cursor_byte].find(needle))
-    } else {
-        text[..cursor_byte].rfind(needle).or_else(|| {
-            text[cursor_byte..]
-                .rfind(needle)
-                .map(|offset| cursor_byte + offset)
-        })
-    };
-    let Some(found_byte) = found_byte else {
-        return false;
-    };
-    let start = byte_to_char(text, found_byte);
-    let end = start + needle.chars().count();
-    set_cursor_range(ctx, id, start, end);
-    true
+    super::authoring::select_range(ctx, id, start..end);
 }
 
 fn line_bounds_chars(text: &str, cursor: usize) -> (usize, usize) {
@@ -897,7 +1036,12 @@ fn toggle_comment_selected_lines(ctx: &Context, id: egui::Id, text: &mut String)
     let min = range.primary.index.min(range.secondary.index);
     let max = range.primary.index.max(range.secondary.index);
     let (start, _) = line_bounds_chars(text, min);
-    let (_, end) = line_bounds_chars(text, max);
+    let last_selected = if max > min && text.chars().nth(max.saturating_sub(1)) == Some('\n') {
+        max - 1
+    } else {
+        max
+    };
+    let (_, end) = line_bounds_chars(text, last_selected);
     let start_byte = char_to_byte(text, start);
     let end_byte = char_to_byte(text, end);
     let block = text[start_byte..end_byte].to_string();
@@ -996,6 +1140,11 @@ fn completion_candidates(prefix: &str) -> Vec<String> {
         "if".to_string(),
         "else".to_string(),
         "while".to_string(),
+        "for".to_string(),
+        "in".to_string(),
+        "range".to_string(),
+        "break".to_string(),
+        "continue".to_string(),
         "return".to_string(),
         "true".to_string(),
         "false".to_string(),
@@ -1051,8 +1200,11 @@ fn apply_auto_indent(ctx: &Context, id: egui::Id, text: &mut String, tab_width: 
     };
     let cursor_range = state.cursor.char_range();
     let cur = cursor_range
-        .map(|r| r.primary.index)
+        .map(|r| r.primary.index.min(r.secondary.index))
         .unwrap_or_else(|| text.chars().count());
+    let selection_end = cursor_range
+        .map(|r| r.primary.index.max(r.secondary.index))
+        .unwrap_or(cur);
     let byte_pos = char_to_byte(text, cur);
 
     // Walk back from byte_pos to start of line (or string).
@@ -1071,7 +1223,7 @@ fn apply_auto_indent(ctx: &Context, id: egui::Id, text: &mut String, tab_width: 
         String::new()
     };
     let to_insert = format!("\n{indent}{extra}");
-    text.insert_str(byte_pos, &to_insert);
+    text.replace_range(byte_pos..char_to_byte(text, selection_end), &to_insert);
 
     let new_cursor_chars = cur + to_insert.chars().count();
     state
@@ -1090,14 +1242,17 @@ fn insert_tab(ctx: &Context, id: egui::Id, text: &mut String, tab_width: usize) 
     };
     let cursor_range = state.cursor.char_range();
     let cur = cursor_range
-        .map(|r| r.primary.index)
+        .map(|r| r.primary.index.min(r.secondary.index))
         .unwrap_or_else(|| text.chars().count());
+    let selection_end = cursor_range
+        .map(|r| r.primary.index.max(r.secondary.index))
+        .unwrap_or(cur);
     let byte_pos = char_to_byte(text, cur);
     let line_start = text[..byte_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col_chars = text[line_start..byte_pos].chars().count();
     let spaces_to_next_stop = tab_width - (col_chars % tab_width);
     let pad: String = std::iter::repeat_n(' ', spaces_to_next_stop).collect();
-    text.insert_str(byte_pos, &pad);
+    text.replace_range(byte_pos..char_to_byte(text, selection_end), &pad);
     let new_cursor_chars = cur + pad.chars().count();
     state
         .cursor
@@ -1214,6 +1369,110 @@ fn runtime_action_label(action: &super::runtime::RuntimeAction) -> String {
             format!("q0rig.pose! {:?}, {weight}", pose)
         }
         RuntimeAction::RigResetPose { pose } => format!("q0rig.pose_reset! {:?}", pose),
+        RuntimeAction::Physics(command) => {
+            use super::runtime::PhysicsCommand;
+            match command {
+                PhysicsCommand::Start => "q0physics.start!".to_string(),
+                PhysicsCommand::Pause => "q0physics.pause!".to_string(),
+                PhysicsCommand::Reset => "q0physics.reset!".to_string(),
+                PhysicsCommand::Push { body, x, y } => {
+                    format!("q0physics.push! {body:?}, {x}, {y}")
+                }
+                PhysicsCommand::Velocity { body, x, y } => {
+                    format!("q0physics.velocity! {body:?}, {x}, {y}")
+                }
+                PhysicsCommand::Spin { body, degrees } => {
+                    format!("q0physics.spin! {body:?}, {degrees}")
+                }
+                PhysicsCommand::Teleport { body, x, y } => {
+                    format!("q0physics.teleport! {body:?}, {x}, {y}")
+                }
+                PhysicsCommand::Gravity { x, y } => format!("q0physics.gravity! {x}, {y}"),
+                PhysicsCommand::Cut { link } => format!("q0physics.cut! {link:?}"),
+            }
+        }
+        RuntimeAction::Particles(command) => {
+            use super::runtime::ParticlesCommand;
+            match command {
+                ParticlesCommand::Start { emitter } => format!("q0particles.start! {emitter:?}"),
+                ParticlesCommand::Stop { emitter } => format!("q0particles.stop! {emitter:?}"),
+                ParticlesCommand::Burst { emitter, count } => {
+                    format!("q0particles.burst! {emitter:?}, {count}")
+                }
+                ParticlesCommand::Move { emitter, x, y } => {
+                    format!("q0particles.move! {emitter:?}, {x}, {y}")
+                }
+                ParticlesCommand::Clear { emitter } => format!("q0particles.clear! {emitter:?}"),
+            }
+        }
+        RuntimeAction::Light(command) => {
+            use super::runtime::LightCommand;
+            match command {
+                LightCommand::On { light } => format!("q0light.on! {light:?}"),
+                LightCommand::Off { light } => format!("q0light.off! {light:?}"),
+                LightCommand::Move { light, x, y } => format!("q0light.move! {light:?}, {x}, {y}"),
+                LightCommand::Color { light, r, g, b } => {
+                    format!("q0light.color! {light:?}, {r}, {g}, {b}")
+                }
+                LightCommand::Brightness { light, value } => {
+                    format!("q0light.brightness! {light:?}, {value}")
+                }
+                LightCommand::Size { light, radius } => {
+                    format!("q0light.size! {light:?}, {radius}")
+                }
+                LightCommand::Darkness { value } => format!("q0light.darkness! {value}"),
+            }
+        }
+        RuntimeAction::Layer(command) => {
+            use super::runtime::LayerCommand;
+            match command {
+                LayerCommand::Hide { layer } => format!("q0layer.hide! {layer}"),
+                LayerCommand::Show { layer } => format!("q0layer.show! {layer}"),
+                LayerCommand::Move { layer, x, y } => format!("q0layer.move! {layer}, {x}, {y}"),
+                LayerCommand::Alpha { layer, value } => format!("q0layer.alpha! {layer}, {value}"),
+                LayerCommand::Reset { layer } => format!("q0layer.reset! {layer}"),
+                LayerCommand::Solid { layer, thing } => {
+                    format!("q0layer.solid! {layer}, {thing:?}")
+                }
+                LayerCommand::Unsolid { layer, thing } => {
+                    format!("q0layer.unsolid! {layer}, {thing:?}")
+                }
+            }
+        }
+        RuntimeAction::Window(command) => {
+            use super::runtime::WindowCommand;
+            match command {
+                WindowCommand::Fullscreen(on) => format!("q0window.fullscreen! {on}"),
+                WindowCommand::Ui(on) => format!("q0window.ui! {on}"),
+                WindowCommand::Hotkeys(on) => format!("q0window.hotkeys! {on}"),
+                WindowCommand::OnTop(on) => format!("q0window.top! {on}"),
+                WindowCommand::Move { x, y } => format!("q0window.move! {x}, {y}"),
+                WindowCommand::Size { width, height } => {
+                    format!("q0window.size! {width}, {height}")
+                }
+                WindowCommand::Center => "q0window.center!".to_string(),
+                WindowCommand::Title(text) => format!("q0window.title! {text:?}"),
+                WindowCommand::Decorations(on) => format!("q0window.decorations! {on}"),
+                WindowCommand::Icon(Some(asset)) => format!("q0window.icon! {asset:?}"),
+                WindowCommand::Icon(None) => "q0window.icon! null".to_string(),
+                WindowCommand::Minimize => "q0window.minimize!".to_string(),
+                WindowCommand::PerformanceLog => "q0window.perf!".to_string(),
+                WindowCommand::Quit => "q0window.quit!".to_string(),
+                WindowCommand::AppSave { key, value } => {
+                    format!("q0app.save! {key:?}, {}", value.display_lossy())
+                }
+                WindowCommand::AppForget(Some(key)) => format!("q0app.forget! {key:?}"),
+                WindowCommand::AppForget(None) => "q0app.forget!".to_string(),
+                WindowCommand::AppOpen(url) => format!("q0app.open! {url:?}"),
+                WindowCommand::AppLog(text) => format!("q0app.log! {text:?}"),
+                WindowCommand::RootTimeline { play, target } => format!(
+                    "{} {}",
+                    if *play { "rootrun!" } else { "rootstop!" },
+                    timeline_target_label(target)
+                ),
+                WindowCommand::Background(choice) => format!("q0window.background! {choice:?}"),
+            }
+        }
     }
 }
 
@@ -1223,5 +1482,98 @@ fn timeline_target_label(target: &super::runtime::TimelineTarget) -> String {
     match target {
         TimelineTarget::Frame(frame) => frame.to_string(),
         TimelineTarget::Label(label) => label.clone(),
+        TimelineTarget::Here => "this frame".to_string(),
+        TimelineTarget::Next => "the next frame".to_string(),
+        TimelineTarget::Previous => "the previous frame".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// Presses `key` with `modifiers` in a focused editor holding `text`,
+    /// with the cursor (or selection) at `cursor`; gives back the text and
+    /// the cursor afterwards.
+    fn press(
+        text: &str,
+        cursor: (usize, usize),
+        key: Key,
+        modifiers: Modifiers,
+    ) -> (String, (usize, usize)) {
+        let ctx = Context::default();
+        let id = egui::Id::new("key_test_editor");
+        let mut state = TextEditState::default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(cursor.0),
+            CCursor::new(cursor.1),
+        )));
+        state.store(&ctx, id);
+        ctx.begin_frame(egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        });
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut text = text.to_string();
+        edit_shortcuts(&ctx, id, &mut text, 4);
+        let _ = ctx.end_frame();
+        let range = TextEditState::load(&ctx, id)
+            .and_then(|state| state.cursor.char_range())
+            .unwrap();
+        (text, (range.secondary.index, range.primary.index))
+    }
+
+    #[test]
+    fn backspace_in_an_indent_goes_back_a_whole_step() {
+        // An emptied line can be emptied for good: nothing puts the indent back.
+        let (text, cursor) = press(
+            "a {\n        \n}",
+            (12, 12),
+            Key::Backspace,
+            Modifiers::NONE,
+        );
+        assert_eq!(text, "a {\n    \n}");
+        assert_eq!(cursor, (8, 8));
+        let (text, _) = press("a {\n    \n}", (8, 8), Key::Backspace, Modifiers::NONE);
+        assert_eq!(text, "a {\n\n}");
+        // Out of the indent, Backspace is left to take one character.
+        let (text, _) = press("    ab", (6, 6), Key::Backspace, Modifiers::NONE);
+        assert_eq!(text, "    ab");
+        // Part way to a step, it goes back to the step.
+        let (text, _) = press("      x", (6, 6), Key::Backspace, Modifiers::NONE);
+        assert_eq!(text, "    x");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_shift_every_selected_line() {
+        let (text, cursor) = press("a\nb\nc", (0, 3), Key::Tab, Modifiers::NONE);
+        assert_eq!(text, "    a\n    b\nc");
+        assert_eq!(cursor, (0, 11));
+        let (text, _) = press("    a\n    b\nc", (0, 11), Key::Tab, Modifiers::SHIFT);
+        assert_eq!(text, "a\nb\nc");
+    }
+
+    #[test]
+    fn ctrl_shift_k_deletes_the_line() {
+        let shortcut = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (text, cursor) = press("one\ntwo\nthree", (5, 5), Key::K, shortcut);
+        assert_eq!(text, "one\nthree");
+        assert_eq!(cursor, (4, 4));
+        let (text, _) = press("one\ntwo", (6, 6), Key::K, shortcut);
+        assert_eq!(text, "one");
+    }
+
+    #[test]
+    fn enter_keeps_the_indent() {
+        let (text, cursor) = press("    if x {", (10, 10), Key::Enter, Modifiers::NONE);
+        assert_eq!(text, "    if x {\n        ");
+        assert_eq!(cursor, (19, 19));
     }
 }

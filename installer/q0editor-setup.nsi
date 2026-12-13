@@ -17,8 +17,68 @@ SetCompressor /SOLID lzma
 !define PROG_FRIENDLY  "q0editor Project"
 !define EXT             ".q1s"
 !define PREVIOUS_PROG_ID_VALUE "PreviousDefaultProgId"
+; .q0l and .q0lang: one format, two spellings. The ProgID and the names of
+; the saved previous defaults are the ones q0editor's own settings use.
+!define Q0L_PROG_ID       "q0editor.Q0langSource"
+!define Q0L_PROG_FRIENDLY "q0lang source"
+
+; Before taking extension EXT for PROG, keep a valid foreign default in
+; PROG's value SAVED. On an upgrade the original backup is kept instead of
+; being replaced with ourselves. ID keeps each copy's labels apart.
+!macro SaveForeignDefault EXT PROG SAVED ID
+  ReadRegStr $0 HKCU "Software\Classes\${EXT}" ""
+  StrCmp $0 "${PROG}" save_${ID}_validate
+  StrCmp $0 "" save_${ID}_clear
+  StrCpy $1 $0 1
+  StrCmp $1 " " save_${ID}_clear
+  StrCmp $1 "$\t" save_${ID}_clear
+  StrCpy $1 $0 1 -1
+  StrCmp $1 " " save_${ID}_clear
+  StrCmp $1 "$\t" save_${ID}_clear
+  WriteRegStr HKCU "Software\Classes\${PROG}" "${SAVED}" "$0"
+  Goto save_${ID}_done
+save_${ID}_validate:
+  ReadRegStr $1 HKCU "Software\Classes\${PROG}" "${SAVED}"
+  StrCmp $1 "" save_${ID}_clear
+  StrCmp $1 "${PROG}" save_${ID}_clear
+  StrCpy $2 $1 1
+  StrCmp $2 " " save_${ID}_clear
+  StrCmp $2 "$\t" save_${ID}_clear
+  StrCpy $2 $1 1 -1
+  StrCmp $2 " " save_${ID}_clear
+  StrCmp $2 "$\t" save_${ID}_clear save_${ID}_done
+save_${ID}_clear:
+  DeleteRegValue HKCU "Software\Classes\${PROG}" "${SAVED}"
+save_${ID}_done:
+!macroend
+
+; On uninstall, give EXT back to what it had before, but only while it is
+; still ours: a later choice of the user's is never changed.
+!macro RestoreForeignDefault EXT PROG SAVED ID
+  ReadRegStr $0 HKCU "Software\Classes\${EXT}" ""
+  StrCmp $0 "${PROG}" restore_${ID}_current restore_${ID}_done
+restore_${ID}_current:
+  ReadRegStr $1 HKCU "Software\Classes\${PROG}" "${SAVED}"
+  StrCmp $1 "" restore_${ID}_remove
+  StrCmp $1 "${PROG}" restore_${ID}_remove
+  StrCpy $2 $1 1
+  StrCmp $2 " " restore_${ID}_remove
+  StrCmp $2 "$\t" restore_${ID}_remove
+  StrCpy $2 $1 1 -1
+  StrCmp $2 " " restore_${ID}_remove
+  StrCmp $2 "$\t" restore_${ID}_remove
+  WriteRegStr HKCU "Software\Classes\${EXT}" "" "$1"
+  Goto restore_${ID}_done
+restore_${ID}_remove:
+  DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+  DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}"
+restore_${ID}_done:
+!macroend
 !define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_REG_KEY     "Software\q0idmation\${APP_NAME}"
+!ifndef APP_BINARY_DIR
+  !define APP_BINARY_DIR "..\target\release"
+!endif
 
 Name "${APP_NAME} ${APP_VERSION}"
 !ifndef OUTPUT_FILE
@@ -59,7 +119,7 @@ VIAddVersionKey "LegalCopyright"  "(C) 2026 q0s"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить ${APP_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "Run ${APP_NAME}"
 
 ;--------------------------------
 ; Pages
@@ -76,17 +136,20 @@ VIAddVersionKey "LegalCopyright"  "(C) 2026 q0s"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 
-!insertmacro MUI_LANGUAGE "Russian"
+!insertmacro MUI_LANGUAGE "English"
 
 ;--------------------------------
 ; Sections
 
-Section "q0editor (обязательно)" SecEditor
+Section "q0editor (required)" SecEditor
   SectionIn RO
   SetOutPath "$INSTDIR"
-  File "..\target\release\${APP_EXE}"
+  File "${APP_BINARY_DIR}\${APP_EXE}"
   File "assets\q0editor.ico"
+  File "assets\q1s.ico"
+  File "assets\q0l.ico"
   File "LICENSE.txt"
+  File "..\q0fla\THIRD_PARTY_LICENSES.md"
 
   ; Preserve a valid foreign per-user default before taking ownership. On an
   ; upgrade, keep the original backup instead of replacing it with ourselves.
@@ -120,9 +183,18 @@ q0editor_install_backup_done:
   ; .q1s -> q0editor.Project. Publish the shared extension default only after
   ; the private ProgID is ready.
   WriteRegStr HKCU "Software\Classes\${PROG_ID}" "" "${PROG_FRIENDLY}"
-  WriteRegStr HKCU "Software\Classes\${PROG_ID}\DefaultIcon" "" '"$INSTDIR\${APP_EXE}",0'
+  WriteRegStr HKCU "Software\Classes\${PROG_ID}\DefaultIcon" "" '"$INSTDIR\q1s.ico"'
   WriteRegStr HKCU "Software\Classes\${PROG_ID}\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
   WriteRegStr HKCU "Software\Classes\${EXT}" "" "${PROG_ID}"
+
+  ; .q0l and .q0lang -> q0editor.Q0langSource, the same way
+  !insertmacro SaveForeignDefault ".q0l" "${Q0L_PROG_ID}" "${PREVIOUS_PROG_ID_VALUE}.q0l" q0l
+  !insertmacro SaveForeignDefault ".q0lang" "${Q0L_PROG_ID}" "${PREVIOUS_PROG_ID_VALUE}.q0lang" q0lang
+  WriteRegStr HKCU "Software\Classes\${Q0L_PROG_ID}" "" "${Q0L_PROG_FRIENDLY}"
+  WriteRegStr HKCU "Software\Classes\${Q0L_PROG_ID}\DefaultIcon" "" '"$INSTDIR\q0l.ico"'
+  WriteRegStr HKCU "Software\Classes\${Q0L_PROG_ID}\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+  WriteRegStr HKCU "Software\Classes\.q0l" "" "${Q0L_PROG_ID}"
+  WriteRegStr HKCU "Software\Classes\.q0lang" "" "${Q0L_PROG_ID}"
 
   CreateDirectory "$SMPROGRAMS\q0s"
   CreateShortcut "$SMPROGRAMS\q0s\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
@@ -143,15 +215,15 @@ q0editor_install_backup_done:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 SectionEnd
 
-Section "Ярлык на рабочем столе" SecDesktop
+Section "Desktop shortcut" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
 ;--------------------------------
 ; Component descriptions
 
-LangString DESC_SecEditor  ${LANG_RUSSIAN} "Установить q0editor и зарегистрировать .q1s в системе."
-LangString DESC_SecDesktop ${LANG_RUSSIAN} "Создать ярлык q0editor на рабочем столе."
+LangString DESC_SecEditor  ${LANG_ENGLISH} "Install q0editor and open .q1s projects and .q0l scripts with it."
+LangString DESC_SecDesktop ${LANG_ENGLISH} "Create a q0editor shortcut on the desktop."
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEditor}  $(DESC_SecEditor)
@@ -188,9 +260,16 @@ q0editor_uninstall_keep_foreign:
 q0editor_uninstall_association_done:
   DeleteRegKey HKCU "Software\Classes\${PROG_ID}"
 
+  !insertmacro RestoreForeignDefault ".q0l" "${Q0L_PROG_ID}" "${PREVIOUS_PROG_ID_VALUE}.q0l" q0l
+  !insertmacro RestoreForeignDefault ".q0lang" "${Q0L_PROG_ID}" "${PREVIOUS_PROG_ID_VALUE}.q0lang" q0lang
+  DeleteRegKey HKCU "Software\Classes\${Q0L_PROG_ID}"
+
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\q0editor.ico"
+  Delete "$INSTDIR\q1s.ico"
+  Delete "$INSTDIR\q0l.ico"
   Delete "$INSTDIR\LICENSE.txt"
+  Delete "$INSTDIR\THIRD_PARTY_LICENSES.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir  "$INSTDIR"
   RMDir  "$LOCALAPPDATA\Programs\q0idmation"

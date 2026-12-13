@@ -1,9 +1,8 @@
-mod app;
-mod icons;
-
 use std::path::PathBuf;
 
-use app::{apply_theme, CanRipperApp};
+include!(concat!(env!("OUT_DIR"), "/window_icon.rs"));
+
+use canripper::app::CanRipperApp;
 use canripper::{document::Document, extract::extract_document};
 
 fn main() -> eframe::Result<()> {
@@ -16,7 +15,8 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([720.0, 420.0])
-        .with_title("CanRipper");
+        .with_title("CanRipper")
+        .with_icon(q0_window_icon());
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -24,10 +24,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "CanRipper",
         options,
-        Box::new(move |cc| {
-            apply_theme(&cc.egui_ctx, CanRipperApp::default_theme());
-            Box::new(CanRipperApp::new(initial))
-        }),
+        Box::new(move |cc| Box::new(CanRipperApp::new(initial, &cc.egui_ctx))),
     )
 }
 

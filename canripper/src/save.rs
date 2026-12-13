@@ -84,7 +84,7 @@ fn serialize_for_native_format(document: &Document) -> Result<Vec<u8>, String> {
 }
 
 fn serialize_q1s_v2(project: &v2::ProjectV2) -> Result<Vec<u8>, String> {
-    let bytes = v2::write(project).map_err(|error| format!("serialize q1s: {error}"))?;
+    let bytes = v2::write_packed(project).map_err(|error| format!("serialize q1s: {error}"))?;
     let parsed = v2::parse(&bytes).map_err(|error| format!("q1s parse-back: {error}"))?;
     if !v2::wire_equivalent(&parsed, project) {
         return Err("q1s parse-back changed the canonical project".to_string());
@@ -240,6 +240,12 @@ mod tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(v2::VectorAsset {
@@ -260,6 +266,7 @@ mod tests {
                 script: String::new(),
                 layers: vec![v2::Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "Layer".into(),
                     explicit_keyframes: vec![0],
                     placements: Vec::new(),

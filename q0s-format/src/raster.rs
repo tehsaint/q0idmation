@@ -1,4 +1,4 @@
-//! Software rasteriser for `ProjectV2` РІР‚вЂќ turns a single frame of a q0rg
+//! Software rasteriser for `ProjectV2` — turns a single frame of a q0rg
 //! into a flat RGBA buffer. Shared between:
 //!   * q0editor's `.q0s` export path (rasterise + ship if you want a v1
 //!     bitmap-only `.q0s`, or skip rasterisation entirely for v2 vector
@@ -14,11 +14,14 @@
 //!     sharp turns; even-odd would punch holes).
 //!
 //! `rasterize_q0rg_frame` does optional supersampling: pass `ss > 1` and
-//! the function rasterises at `ss Р“вЂ” ss` and box-filters down. Caller
-//! controls quality/cost trade-off РІР‚вЂќ players default to `1` (live), the
+//! the function rasterises at `ss × ss` and box-filters down. Caller
+//! controls quality/cost trade-off — players default to `1` (live), the
 //! exporter could use `2`.
 
-use crate::geom::{brush_outline, flatten_path};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use crate::geom::flatten_path;
 use crate::runtime_scene::RuntimeSceneState;
 use crate::transform::Affine;
 use crate::v2::{
@@ -26,10 +29,13 @@ use crate::v2::{
     Transform2D, Vec2, VectorAppearance, VectorAsset, VectorMaterial, MAX_Q0RG_NESTING_DEPTH,
 };
 
+pub(crate) mod three_pass;
+mod video;
+
 /// Render one frame of `q0rg_id` (resolved against `project`) into an
-/// RGBA8 buffer of size `w Р“вЂ” h`. `ss` controls supersample factor:
-///   * `ss = 1`: no AA, fast РІР‚вЂќ fine for live playback.
-///   * `ss = 2`: ~4Р“вЂ” slower, smooth diagonals РІР‚вЂќ sane default for export.
+/// RGBA8 buffer of size `w × h`. `ss` controls supersample factor:
+///   * `ss = 1`: no AA, fast — fine for live playback.
+///   * `ss = 2`: ~4× slower, smooth diagonals — sane default for export.
 ///   * `ss >= 3`: diminishing returns, lots of memory.
 ///
 /// `bg_rgba` is the canvas clear colour. Use `[255, 255, 255, 255]` to
@@ -232,7 +238,10 @@ fn asset_stage_bounds(
         },
         Asset::Vector(vector) => vector_local_visual_bounds(project, vector)?,
         Asset::Q0v(video) => {
-            let media = q0video::q0v::Q0vFile::parse(video.bytes.clone()).ok()?;
+            let media = q0video::q0v::probe_header(&video.bytes).ok()?;
+            if !media.spec.video {
+                return None;
+            }
             StageBounds {
                 min_x: 0.0,
                 min_y: 0.0,
@@ -240,9 +249,115 @@ fn asset_stage_bounds(
                 max_y: media.spec.height as f32,
             }
         }
+        Asset::Model(model) => {
+            let (min, max) = model.flat_bounds()?;
+            StageBounds {
+                min_x: min.x,
+                min_y: min.y,
+                max_x: max.x,
+                max_y: max.y,
+            }
+        }
+        Asset::Raster(raster) => {
+            let rect = raster.exact_bounds()?;
+            StageBounds {
+                min_x: rect.x0 as f32,
+                min_y: rect.y0 as f32,
+                max_x: rect.x1 as f32,
+                max_y: rect.y1 as f32,
+            }
+        }
         Asset::Rig(_) => return None,
     };
     Some(local.transform(transform))
+}
+
+/// A vector's own visual bounds, strokes and halos included.
+pub(crate) fn vector_local_bounds(
+    project: &ProjectV2,
+    vector: &VectorAsset,
+) -> Option<(Vec2, Vec2)> {
+    let bounds = vector_local_visual_bounds(project, vector)?;
+    Some((
+        Vec2::new(bounds.min_x, bounds.min_y),
+        Vec2::new(bounds.max_x, bounds.max_y),
+    ))
+}
+
+/// What a symbol shows on `frame`, in its own coordinates.
+pub(crate) fn q0rg_local_bounds(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    scene_state: &RuntimeSceneState,
+) -> Option<(Vec2, Vec2)> {
+    let bounds = q0rg_stage_bounds(
+        project,
+        q0rg_id,
+        frame,
+        Affine::IDENTITY,
+        0,
+        scene_state,
+        None,
+    )?;
+    Some((
+        Vec2::new(bounds.min_x, bounds.min_y),
+        Vec2::new(bounds.max_x, bounds.max_y),
+    ))
+}
+
+/// The video frame shown `elapsed_frames` into a placement.
+pub(crate) fn video_frame(
+    video: &crate::v2::Q0vAsset,
+    elapsed_frames: u16,
+    fps: u16,
+) -> Option<std::sync::Arc<BitmapAsset>> {
+    video::frame(video, elapsed_frames, fps)
+}
+
+/// One asset drawn alone into a fresh straight-alpha `w` by `h` buffer.
+pub(crate) fn rasterize_asset_alone(
+    project: &ProjectV2,
+    asset: &Asset,
+    transform: Affine,
+    w: u32,
+    h: u32,
+    elapsed_frames: u16,
+) -> Vec<u8> {
+    let mut buffer = vec![0u8; w as usize * h as usize * 4];
+    let mut context = AssetRasterContext {
+        transform,
+        buffer: &mut buffer,
+        width: w,
+        height: h,
+        elapsed_host_frames: elapsed_frames,
+        host_fps: project.meta.fps,
+        cache: None,
+    };
+    rasterize_asset(
+        asset,
+        project.asset_appearances.get(&asset.id()),
+        &mut context,
+    );
+    buffer
+}
+
+/// Where a placed object's own coordinates sit in 3D on `frame`, for 3D
+/// lights that follow it.
+pub fn runtime_instance_matrix(
+    project: &ProjectV2,
+    owner: u16,
+    frame: u16,
+    instance: u32,
+    scene: &RuntimeSceneState,
+) -> Option<crate::three::Mat4> {
+    let found = find_runtime_instance(project, owner, frame, instance, scene, None)?;
+    Some(crate::three::frame::placement_space_matrix(
+        &crate::three::Mat4::IDENTITY,
+        found.affine,
+        &found.active.fx,
+        found.placement.pivot,
+    ))
 }
 
 fn bounds_with_placement_fx(
@@ -253,38 +368,63 @@ fn bounds_with_placement_fx(
     let scale = transform_scale.abs().max(1.0e-4);
     let mut result = bounds;
     if let Some(blur) = fx.blur {
-        result = result.union(bounds.expand(blur.radius * scale));
+        result = result.union(bounds.expand(blur.radius_x.max(blur.radius_y) * scale));
     }
     if let Some(glow) = fx.glow {
         if glow.strength > 0.0 && glow.color.a > 0 {
-            result = result.union(bounds.expand(glow.radius * scale));
+            result = result.union(bounds.expand(glow.radius_x.max(glow.radius_y) * scale));
         }
     }
     if let Some(shadow) = fx.shadow {
         if shadow.strength > 0.0 && shadow.color.a > 0 {
             let shadow_bounds = bounds
-                .expand(shadow.blur_radius * scale)
+                .expand(placement_blur_support(
+                    shadow.blur_radius * scale,
+                    shadow.quality,
+                ))
                 .translate(shadow.offset_x * scale, shadow.offset_y * scale);
             result = result.union(shadow_bounds);
         }
     }
+    if let Some(outline) = fx.outline {
+        result = result
+            .union(bounds.expand(outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())));
+    }
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn placement_target_stage_bounds(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
+    playback_start_frame: u16,
+    resolved_fx: PlacementFx,
     local_frame: u16,
     composed: Affine,
     depth: u8,
     scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
 ) -> Option<StageBounds> {
     if depth > MAX_Q0RG_NESTING_DEPTH {
         return None;
     }
-    let rig = crate::rig::rig_for_q0rg(project, host_q0rg_id);
-    let rig_pose = rig.map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig = match cache {
+        Some(cache) => cache.rig(project, host_q0rg_id),
+        None => crate::rig::rig_for_q0rg(project, host_q0rg_id),
+    };
+    let rig_pose = rig.map(|rig| {
+        crate::rig::evaluate_rig(
+            rig,
+            f32::from(local_frame),
+            scene_state
+                .rig_overrides
+                .get(&host_q0rg_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    });
+    let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
     let target = match (rig, rig_pose.as_ref()) {
         (Some(rig), Some(pose)) => {
             crate::rig::resolved_variant_target(rig, pose, placement.instance_id, placement.target)
@@ -293,7 +433,10 @@ fn placement_target_stage_bounds(
     };
     match target {
         Target::Asset(asset_id) => {
-            let asset = project.assets.iter().find(|asset| asset.id() == asset_id)?;
+            let asset = match cache {
+                Some(cache) => cache.asset(project, asset_id)?,
+                None => project.assets.iter().find(|asset| asset.id() == asset_id)?,
+            };
             let deformed = match (asset, rig, rig_pose.as_ref()) {
                 (Asset::Vector(vector), Some(rig), Some(pose)) => {
                     crate::rig::deform_vector_for_instance(rig, pose, placement.instance_id, vector)
@@ -301,17 +444,39 @@ fn placement_target_stage_bounds(
                 }
                 _ => None,
             };
+            if deformed.is_none() {
+                if let Some(cache) = cache {
+                    return cache
+                        .assets
+                        .get(&asset_id)
+                        .copied()
+                        .flatten()
+                        .map(|bounds| bounds.transform(composed));
+                }
+            }
             asset_stage_bounds(project, deformed.as_ref().unwrap_or(asset), composed)
         }
 
-        Target::Q0rg(child_id) if child_id != host_q0rg_id => q0rg_stage_bounds(
-            project,
-            child_id,
-            local_frame,
-            composed,
-            depth + 1,
-            scene_state,
-        ),
+        Target::Q0rg(child_id) if child_id != host_q0rg_id => {
+            let child_frame = crate::v2::resolve_q0rg_playback_frame(
+                project,
+                child_id,
+                local_frame,
+                playback_start_frame,
+                resolved_fx.q0rg_playback,
+            );
+            let key = InstanceKey::new(host_q0rg_id, placement.instance_id);
+            let (child_frame, child_scene) = scene_state.child_context(key, child_frame);
+            q0rg_stage_bounds(
+                project,
+                child_id,
+                child_frame,
+                composed,
+                depth + 1,
+                child_scene,
+                cache,
+            )
+        }
         Target::Q0rg(_) => None,
     }
 }
@@ -323,24 +488,46 @@ fn q0rg_stage_bounds(
     parent: Affine,
     depth: u8,
     scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
 ) -> Option<StageBounds> {
     if depth > MAX_Q0RG_NESTING_DEPTH {
         return None;
     }
-    let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
+    let q0rg = match cache {
+        Some(cache) => cache.q0rg(project, q0rg_id)?,
+        None => project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?,
+    };
     let local_frame = if q0rg.frame_count > 0 {
         frame % q0rg.frame_count
     } else {
         0
     };
     let mut bounds: Option<StageBounds> = None;
-    let rig_pose = crate::rig::rig_for_q0rg(project, q0rg_id)
-        .map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig = match cache {
+        Some(cache) => cache.rig(project, q0rg_id),
+        None => crate::rig::rig_for_q0rg(project, q0rg_id),
+    };
+    let rig_pose = rig.map(|rig| {
+        crate::rig::evaluate_rig(
+            rig,
+            f32::from(local_frame),
+            scene_state
+                .rig_overrides
+                .get(&q0rg_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    });
+    let rig_pose = crate::parenting::merge_into(project, q0rg_id, local_frame, rig_pose);
     for layer in &q0rg.layers {
         if !project.layer_is_visible(q0rg_id, layer.layer_id) {
             continue;
         }
-        for active in active_placement_states_at(layer, local_frame) {
+        let states = match cache.and_then(|c| c.timelines.get(&(q0rg_id, layer.layer_id))) {
+            Some(timeline) => active_placement_states_with(layer, local_frame, timeline),
+            None => active_placement_states_at(layer, local_frame),
+        };
+        for active in states {
             let Some(placement) = layer.placements.get(active.index) else {
                 continue;
             };
@@ -355,10 +542,13 @@ fn q0rg_stage_bounds(
                 project,
                 q0rg_id,
                 placement,
+                active.playback_start_frame,
+                active.fx,
                 local_frame,
                 composed,
                 depth,
                 scene_state,
+                cache,
             ) else {
                 continue;
             };
@@ -393,32 +583,343 @@ impl RuntimeInstanceMetrics {
     }
 }
 
+/// Precomputed bounds and lookup tables of immutable authored assets. Rebuild
+/// when replacing the project; transforms, nested playback and rig deformation
+/// stay dynamic.
+#[derive(Debug)]
+pub struct RuntimeBoundsCache {
+    assets: HashMap<u16, Option<StageBounds>>,
+    assets_idx: HashMap<u16, usize>,
+    q0rgs: HashMap<u16, usize>,
+    rigs: HashMap<u16, usize>,
+    indexed_instances: HashSet<(u16, u32)>,
+    instance_layers: HashMap<(u16, u32), Vec<usize>>,
+    timelines: HashMap<(u16, u16), LayerTimeline>,
+}
+
+impl RuntimeBoundsCache {
+    pub fn new(project: &ProjectV2) -> Self {
+        let mut assets = HashMap::with_capacity(project.assets.len());
+        let mut assets_idx = HashMap::with_capacity(project.assets.len());
+        let mut rigs = HashMap::new();
+        for (i, asset) in project.assets.iter().enumerate() {
+            let id = asset.id();
+            assets.insert(id, asset_stage_bounds(project, asset, Affine::IDENTITY));
+            assets_idx.entry(id).or_insert(i);
+            if let Asset::Rig(rig) = asset {
+                rigs.entry(rig.owner_q0rg_id).or_insert(i);
+            }
+        }
+        let mut q0rgs = HashMap::with_capacity(project.q0rgs.len());
+        for (i, q0rg) in project.q0rgs.iter().enumerate() {
+            q0rgs.entry(q0rg.q0rg_id).or_insert(i);
+        }
+        let mut indexed_instances: HashSet<(u16, u32)> = project
+            .runtime
+            .instance_names
+            .keys()
+            .map(|key| (key.q0rg_id, key.instance_id))
+            .collect();
+        for setup in &project.runtime.lighting.setups {
+            for light in &setup.lights {
+                if let Some(instance_id) = light.follow {
+                    indexed_instances.insert((setup.q0rg_id, instance_id));
+                }
+            }
+        }
+        for emitter in &project.runtime.particles.emitters {
+            if let Some(instance_id) = emitter.follow {
+                indexed_instances.insert((emitter.q0rg_id, instance_id));
+            }
+        }
+        let mut instance_layers: HashMap<(u16, u32), Vec<usize>> = HashMap::new();
+        let mut timelines: HashMap<(u16, u16), LayerTimeline> = HashMap::new();
+        if !indexed_instances.is_empty() {
+            let owners: HashSet<u16> = indexed_instances.iter().map(|&(owner, _)| owner).collect();
+            for owner in owners {
+                let Some(&q0rg_idx) = q0rgs.get(&owner) else {
+                    continue;
+                };
+                let q0rg = &project.q0rgs[q0rg_idx];
+                for (layer_idx, layer) in q0rg.layers.iter().enumerate() {
+                    let mut matched_any = false;
+                    for placement in &layer.placements {
+                        if placement.instance_id != 0
+                            && indexed_instances.contains(&(owner, placement.instance_id))
+                        {
+                            let list = instance_layers
+                                .entry((owner, placement.instance_id))
+                                .or_default();
+                            if list.last().copied() != Some(layer_idx) {
+                                list.push(layer_idx);
+                            }
+                            matched_any = true;
+                        }
+                    }
+                    if matched_any {
+                        timelines
+                            .entry((owner, layer.layer_id))
+                            .or_insert_with(|| LayerTimeline::new(layer));
+                    }
+                }
+            }
+        }
+        Self {
+            assets,
+            assets_idx,
+            q0rgs,
+            rigs,
+            indexed_instances,
+            instance_layers,
+            timelines,
+        }
+    }
+
+    fn q0rg<'p>(&self, project: &'p ProjectV2, id: u16) -> Option<&'p crate::v2::Q0rg> {
+        let idx = *self.q0rgs.get(&id)?;
+        project.q0rgs.get(idx).filter(|q0rg| q0rg.q0rg_id == id)
+    }
+
+    fn asset<'p>(&self, project: &'p ProjectV2, id: u16) -> Option<&'p Asset> {
+        let idx = *self.assets_idx.get(&id)?;
+        project.assets.get(idx).filter(|asset| asset.id() == id)
+    }
+
+    fn rig<'p>(&self, project: &'p ProjectV2, owner: u16) -> Option<&'p crate::v2::RigAsset> {
+        let idx = *self.rigs.get(&owner)?;
+        match project.assets.get(idx) {
+            Some(Asset::Rig(rig)) if rig.owner_q0rg_id == owner => Some(rig),
+            _ => None,
+        }
+    }
+}
+
 /// Resolve one stable display-object instance at a host q0rg frame using the
 /// same visual bounds path as the shared renderer. Runtime position overrides
 /// are ephemeral and do not mutate `ProjectV2`.
 pub fn runtime_instance_metrics(
     project: &ProjectV2,
+    owner: u16,
+    frame: u16,
+    instance: u32,
+    scene: &RuntimeSceneState,
+) -> Option<RuntimeInstanceMetrics> {
+    runtime_instance_metrics_impl(project, owner, frame, instance, scene, None)
+}
+
+pub fn runtime_instance_metrics_with_cache(
+    project: &ProjectV2,
+    owner: u16,
+    frame: u16,
+    instance: u32,
+    scene: &RuntimeSceneState,
+    cache: &RuntimeBoundsCache,
+) -> Option<RuntimeInstanceMetrics> {
+    runtime_instance_metrics_impl(project, owner, frame, instance, scene, Some(cache))
+}
+
+/// Metrics for an already-located active placement on `owner` at `local_frame`,
+/// avoiding a redundant scan of `owner`'s layers.
+#[allow(clippy::too_many_arguments)]
+pub fn placement_instance_metrics_with_cache(
+    project: &ProjectV2,
+    owner: u16,
+    placement: &Placement,
+    playback_start_frame: u16,
+    fx: PlacementFx,
+    local_frame: u16,
+    affine: Affine,
+    scene: &RuntimeSceneState,
+    cache: &RuntimeBoundsCache,
+) -> Option<RuntimeInstanceMetrics> {
+    let target = placement_target_stage_bounds(
+        project,
+        owner,
+        placement,
+        playback_start_frame,
+        fx,
+        local_frame,
+        affine,
+        0,
+        scene,
+        Some(cache),
+    )?;
+    let visible = bounds_with_placement_fx(target, fx, affine.uniform_scale());
+    Some(RuntimeInstanceMetrics {
+        x: affine.tx,
+        y: affine.ty,
+        left: visible.min_x,
+        right: visible.max_x,
+        top: visible.min_y,
+        bottom: visible.max_y,
+    })
+}
+
+fn runtime_instance_metrics_impl(
+    project: &ProjectV2,
     host_q0rg_id: u16,
     frame: u16,
     instance_id: u32,
     scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
 ) -> Option<RuntimeInstanceMetrics> {
+    let found = find_runtime_instance(
+        project,
+        host_q0rg_id,
+        frame,
+        instance_id,
+        scene_state,
+        cache,
+    )?;
+    let target = placement_target_stage_bounds(
+        project,
+        host_q0rg_id,
+        found.placement,
+        found.active.playback_start_frame,
+        found.active.fx,
+        found.local_frame,
+        found.affine,
+        0,
+        scene_state,
+        cache,
+    )?;
+    let visible = bounds_with_placement_fx(target, found.active.fx, found.affine.uniform_scale());
+    Some(RuntimeInstanceMetrics {
+        x: found.affine.tx,
+        y: found.affine.ty,
+        left: visible.min_x,
+        right: visible.max_x,
+        top: visible.min_y,
+        bottom: visible.max_y,
+    })
+}
+
+/// How instance `instance` sits on `frame`, for lights and particle
+/// emitters that ride along with it: the middle of what it draws, and the
+/// turn, stretch and flip of its placement.
+pub fn runtime_instance_follow(
+    project: &ProjectV2,
+    owner: u16,
+    frame: u16,
+    instance: u32,
+    scene: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
+) -> Option<crate::transform::Follow> {
+    let found = find_runtime_instance(project, owner, frame, instance, scene, cache)?;
+    // Its own bounds, unplaced: their middle stays put on the object
+    // however it turns, where the middle of turned bounds would wander.
+    let own = placement_target_stage_bounds(
+        project,
+        owner,
+        found.placement,
+        found.active.playback_start_frame,
+        found.active.fx,
+        found.local_frame,
+        Affine::IDENTITY,
+        0,
+        scene,
+        cache,
+    )?;
+    Some(crate::transform::Follow::from_placement(
+        found.affine,
+        Vec2::new((own.min_x + own.max_x) * 0.5, (own.min_y + own.max_y) * 0.5),
+    ))
+}
+
+struct FoundInstance<'p> {
+    placement: &'p Placement,
+    active: ActivePlacementState,
+    local_frame: u16,
+    /// Where it is placed, after rigs and scripts.
+    affine: Affine,
+}
+
+fn find_runtime_instance<'p>(
+    project: &'p ProjectV2,
+    host_q0rg_id: u16,
+    frame: u16,
+    instance_id: u32,
+    scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
+) -> Option<FoundInstance<'p>> {
     if instance_id == 0 {
         return None;
     }
-    let q0rg = project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == host_q0rg_id)?;
+    let q0rg = match cache {
+        Some(cache) => cache.q0rg(project, host_q0rg_id)?,
+        None => project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == host_q0rg_id)?,
+    };
     let local_frame = if q0rg.frame_count > 0 {
         frame % q0rg.frame_count
     } else {
         0
     };
-    let rig_pose = crate::rig::rig_for_q0rg(project, host_q0rg_id)
-        .map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig = match cache {
+        Some(cache) => cache.rig(project, host_q0rg_id),
+        None => crate::rig::rig_for_q0rg(project, host_q0rg_id),
+    };
+    let rig_pose = rig.map(|rig| {
+        crate::rig::evaluate_rig(
+            rig,
+            f32::from(local_frame),
+            scene_state
+                .rig_overrides
+                .get(&host_q0rg_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    });
+    let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
+    if let Some(cache) = cache {
+        if cache
+            .indexed_instances
+            .contains(&(host_q0rg_id, instance_id))
+        {
+            let layer_indices = cache.instance_layers.get(&(host_q0rg_id, instance_id))?;
+            for &layer_idx in layer_indices {
+                let Some(layer) = q0rg.layers.get(layer_idx) else {
+                    continue;
+                };
+                if !project.layer_is_visible(host_q0rg_id, layer.layer_id) {
+                    continue;
+                }
+                let states = match cache.timelines.get(&(host_q0rg_id, layer.layer_id)) {
+                    Some(timeline) => active_placement_states_with(layer, local_frame, timeline),
+                    None => active_placement_states_at(layer, local_frame),
+                };
+                for active in states {
+                    let placement = layer.placements.get(active.index)?;
+                    if placement.instance_id != instance_id {
+                        continue;
+                    }
+                    let authored_affine = rig_pose
+                        .as_ref()
+                        .and_then(|pose| pose.binding_transform(instance_id))
+                        .unwrap_or_else(|| Affine::from_transform(active.transform));
+                    let key = InstanceKey::new(host_q0rg_id, instance_id);
+                    return Some(FoundInstance {
+                        placement,
+                        active,
+                        local_frame,
+                        affine: scene_state.effective_affine(key, authored_affine),
+                    });
+                }
+            }
+            return None;
+        }
+    }
     for layer in &q0rg.layers {
-        if !project.layer_is_visible(host_q0rg_id, layer.layer_id) {
+        // Working out what a layer shows costs far more than asking whether
+        // the instance is ever on it.
+        if !layer
+            .placements
+            .iter()
+            .any(|placement| placement.instance_id == instance_id)
+            || !project.layer_is_visible(host_q0rg_id, layer.layer_id)
+        {
             continue;
         }
         for active in active_placement_states_at(layer, local_frame) {
@@ -431,24 +932,11 @@ pub fn runtime_instance_metrics(
                 .and_then(|pose| pose.binding_transform(instance_id))
                 .unwrap_or_else(|| Affine::from_transform(active.transform));
             let key = InstanceKey::new(host_q0rg_id, instance_id);
-            let effective = scene_state.effective_affine(key, authored_affine);
-            let target = placement_target_stage_bounds(
-                project,
-                host_q0rg_id,
+            return Some(FoundInstance {
                 placement,
+                active,
                 local_frame,
-                effective,
-                0,
-                scene_state,
-            )?;
-            let visible = bounds_with_placement_fx(target, active.fx, effective.uniform_scale());
-            return Some(RuntimeInstanceMetrics {
-                x: effective.tx,
-                y: effective.ty,
-                left: visible.min_x,
-                right: visible.max_x,
-                top: visible.min_y,
-                bottom: visible.max_y,
+                affine: scene_state.effective_affine(key, authored_affine),
             });
         }
     }
@@ -478,19 +966,170 @@ pub fn rasterize_placement_fx_scaled_cropped(
     w: u32,
     h: u32,
 ) -> Option<CroppedRgba> {
+    rasterize_placement_fx_scaled_cropped_with_runtime_state(
+        project,
+        host_q0rg_id,
+        placement,
+        local_frame,
+        composed_stage_transform,
+        fx,
+        w,
+        h,
+        &crate::rig::RigRuntimeOverrides::new(),
+        &RuntimeSceneState::new(),
+    )
+}
+
+/// The bounded placement renderer with the same runtime state as the scene.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_placement_fx_scaled_cropped_with_runtime_state(
+    project: &ProjectV2,
+    host_q0rg_id: u16,
+    placement: &Placement,
+    local_frame: u16,
+    composed_stage_transform: Affine,
+    fx: PlacementFx,
+    w: u32,
+    h: u32,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+) -> Option<CroppedRgba> {
+    rasterize_placement_fx_tile_with_runtime_state(
+        project,
+        host_q0rg_id,
+        placement,
+        local_frame,
+        composed_stage_transform,
+        fx,
+        w,
+        h,
+        rig_overrides,
+        scene_state,
+        true,
+    )
+    .map(PlacementFxTile::canvas_crop)
+}
+
+/// A soft-effect tile may extend beyond the document paper, including into
+/// negative symbol coordinates. Its signed origin remains in stage-scaled pixels.
+#[derive(Debug, Clone)]
+pub struct PlacementFxTile {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+impl PlacementFxTile {
+    fn canvas_crop(self) -> CroppedRgba {
+        CroppedRgba {
+            x: self.x as u32,
+            y: self.y as u32,
+            width: self.width,
+            height: self.height,
+            rgba: self.rgba,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_placement_fx_tile(
+    project: &ProjectV2,
+    host_q0rg_id: u16,
+    placement: &Placement,
+    local_frame: u16,
+    composed: Affine,
+    fx: PlacementFx,
+    w: u32,
+    h: u32,
+    outer_only: bool,
+) -> Option<PlacementFxTile> {
+    if outer_only {
+        rasterize_placement_outer_fx_tile(
+            project,
+            host_q0rg_id,
+            placement,
+            local_frame,
+            composed,
+            fx,
+            w,
+            h,
+            false,
+        )
+    } else {
+        rasterize_placement_fx_tile_with_runtime_state(
+            project,
+            host_q0rg_id,
+            placement,
+            local_frame,
+            composed,
+            fx,
+            w,
+            h,
+            &crate::rig::RigRuntimeOverrides::new(),
+            &RuntimeSceneState::new(),
+            false,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_placement_outer_fx_scaled_cropped(
+    project: &ProjectV2,
+    host_q0rg_id: u16,
+    placement: &Placement,
+    local_frame: u16,
+    composed: Affine,
+    fx: PlacementFx,
+    w: u32,
+    h: u32,
+) -> Option<CroppedRgba> {
+    rasterize_placement_outer_fx_tile(
+        project,
+        host_q0rg_id,
+        placement,
+        local_frame,
+        composed,
+        fx,
+        w,
+        h,
+        true,
+    )
+    .map(PlacementFxTile::canvas_crop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_placement_fx_tile_with_runtime_state(
+    project: &ProjectV2,
+    host_q0rg_id: u16,
+    placement: &Placement,
+    local_frame: u16,
+    composed_stage_transform: Affine,
+    fx: PlacementFx,
+    w: u32,
+    h: u32,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    clip_to_stage: bool,
+) -> Option<PlacementFxTile> {
     if w == 0 || h == 0 {
         return None;
     }
+    let playback_start_frame =
+        crate::v2::placement_playback_start_frame(project, host_q0rg_id, placement);
     let stage_w = f32::from(project.meta.stage_width.max(1));
     let stage_h = f32::from(project.meta.stage_height.max(1));
     let target_bounds = placement_target_stage_bounds(
         project,
         host_q0rg_id,
         placement,
+        playback_start_frame,
+        fx,
         local_frame,
         composed_stage_transform,
         0,
-        &RuntimeSceneState::new(),
+        scene_state,
+        None,
     )?;
     let fx_bounds =
         bounds_with_placement_fx(target_bounds, fx, composed_stage_transform.uniform_scale());
@@ -502,15 +1141,30 @@ pub fn rasterize_placement_fx_scaled_cropped(
     let y0 = (fx_bounds.min_y * scale_y).floor() as i64 - 2;
     let x1 = (fx_bounds.max_x * scale_x).ceil() as i64 + 2;
     let y1 = (fx_bounds.max_y * scale_y).ceil() as i64 + 2;
-    let x0 = x0.clamp(0, i64::from(w)) as u32;
-    let y0 = y0.clamp(0, i64::from(h)) as u32;
-    let x1 = x1.clamp(0, i64::from(w)) as u32;
-    let y1 = y1.clamp(0, i64::from(h)) as u32;
+    let (x0, y0, x1, y1) = if clip_to_stage {
+        (
+            x0.clamp(0, i64::from(w)),
+            y0.clamp(0, i64::from(h)),
+            x1.clamp(0, i64::from(w)),
+            y1.clamp(0, i64::from(h)),
+        )
+    } else {
+        (x0, y0, x1, y1)
+    };
+    let (x0, y0, x1, y1) = (
+        i32::try_from(x0).ok()?,
+        i32::try_from(y0).ok()?,
+        i32::try_from(x1).ok()?,
+        i32::try_from(y1).ok()?,
+    );
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let local_width = x1 - x0;
-    let local_height = y1 - y0;
+    let local_width = u32::try_from(i64::from(x1) - i64::from(x0)).ok()?;
+    let local_height = u32::try_from(i64::from(y1) - i64::from(y0)).ok()?;
+    if u64::from(local_width) * u64::from(local_height) > 32_000_000 {
+        return None;
+    }
     let root = Affine {
         a11: scale_x,
         a12: 0.0,
@@ -525,21 +1179,32 @@ pub fn rasterize_placement_fx_scaled_cropped(
         .saturating_mul(4);
     let mut source = vec![0u8; len];
     let rig = crate::rig::rig_for_q0rg(project, host_q0rg_id);
-    let rig_pose = rig.map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig_pose = rig.map(|rig| {
+        let overrides = rig_overrides
+            .get(&host_q0rg_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        crate::rig::evaluate_rig(rig, f32::from(local_frame), overrides)
+    });
+    let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
     render_placement_target(
         project,
         host_q0rg_id,
         placement,
+        playback_start_frame,
+        fx,
         local_frame,
         composed_pixels,
         &mut source,
         local_width,
         local_height,
         0,
-        &crate::rig::RigRuntimeOverrides::new(),
-        &RuntimeSceneState::new(),
+        rig_overrides,
+        scene_state,
         rig,
         rig_pose.as_ref(),
+        None,
+        None,
     );
     let mut filtered = vec![0u8; len];
     let local_fx = PlacementFx {
@@ -555,9 +1220,9 @@ pub fn rasterize_placement_fx_scaled_cropped(
         composed_pixels.uniform_scale(),
     );
     let crop = crop_rgba_alpha(&filtered, local_width, local_height)?;
-    Some(CroppedRgba {
-        x: x0 + crop.x,
-        y: y0 + crop.y,
+    Some(PlacementFxTile {
+        x: x0 + crop.x as i32,
+        y: y0 + crop.y as i32,
         width: crop.width,
         height: crop.height,
         rgba: crop.rgba,
@@ -569,7 +1234,7 @@ pub fn rasterize_placement_fx_scaled_cropped(
 /// underlay and then renders the actual q0rg/vector body through its normal
 /// resolution-independent path.
 #[allow(clippy::too_many_arguments)]
-pub fn rasterize_placement_outer_fx_scaled_cropped(
+fn rasterize_placement_outer_fx_tile(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
@@ -578,7 +1243,8 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     fx: PlacementFx,
     w: u32,
     h: u32,
-) -> Option<CroppedRgba> {
+    clip_to_stage: bool,
+) -> Option<PlacementFxTile> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -592,16 +1258,21 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
         return None;
     }
 
+    let playback_start_frame =
+        crate::v2::placement_playback_start_frame(project, host_q0rg_id, placement);
     let stage_w = f32::from(project.meta.stage_width.max(1));
     let stage_h = f32::from(project.meta.stage_height.max(1));
     let target_bounds = placement_target_stage_bounds(
         project,
         host_q0rg_id,
         placement,
+        playback_start_frame,
+        fx,
         local_frame,
         composed_stage_transform,
         0,
         &RuntimeSceneState::new(),
+        None,
     )?;
     let outer_fx = PlacementFx {
         opacity: fx.opacity,
@@ -609,8 +1280,12 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
         blur: None,
         glow: fx.glow,
         shadow: fx.shadow,
+        outline: None,
         audio_gain: fx.audio_gain,
         audio_muted: fx.audio_muted,
+        q0rg_playback: fx.q0rg_playback,
+        tint: fx.tint,
+        three: fx.three,
     };
     let fx_bounds = bounds_with_placement_fx(
         target_bounds,
@@ -623,16 +1298,31 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     let y0 = (fx_bounds.min_y * scale_y).floor() as i64 - 2;
     let x1 = (fx_bounds.max_x * scale_x).ceil() as i64 + 2;
     let y1 = (fx_bounds.max_y * scale_y).ceil() as i64 + 2;
-    let x0 = x0.clamp(0, i64::from(w)) as u32;
-    let y0 = y0.clamp(0, i64::from(h)) as u32;
-    let x1 = x1.clamp(0, i64::from(w)) as u32;
-    let y1 = y1.clamp(0, i64::from(h)) as u32;
+    let (x0, y0, x1, y1) = if clip_to_stage {
+        (
+            x0.clamp(0, i64::from(w)),
+            y0.clamp(0, i64::from(h)),
+            x1.clamp(0, i64::from(w)),
+            y1.clamp(0, i64::from(h)),
+        )
+    } else {
+        (x0, y0, x1, y1)
+    };
+    let (x0, y0, x1, y1) = (
+        i32::try_from(x0).ok()?,
+        i32::try_from(y0).ok()?,
+        i32::try_from(x1).ok()?,
+        i32::try_from(y1).ok()?,
+    );
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
 
-    let local_width = x1 - x0;
-    let local_height = y1 - y0;
+    let local_width = u32::try_from(i64::from(x1) - i64::from(x0)).ok()?;
+    let local_height = u32::try_from(i64::from(y1) - i64::from(y0)).ok()?;
+    if u64::from(local_width) * u64::from(local_height) > 32_000_000 {
+        return None;
+    }
     let root = Affine {
         a11: scale_x,
         a12: 0.0,
@@ -648,10 +1338,13 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     let mut source = vec![0u8; len];
     let rig = crate::rig::rig_for_q0rg(project, host_q0rg_id);
     let rig_pose = rig.map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
     render_placement_target(
         project,
         host_q0rg_id,
         placement,
+        playback_start_frame,
+        fx,
         local_frame,
         composed_pixels,
         &mut source,
@@ -662,6 +1355,8 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
         &RuntimeSceneState::new(),
         rig,
         rig_pose.as_ref(),
+        None,
+        None,
     );
     let source_alpha = alpha_channel(&source);
     if source_alpha.iter().all(|alpha| *alpha == 0) {
@@ -671,8 +1366,14 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     let local_fx = placement_fx_in_pixels(outer_fx, composed_pixels.uniform_scale());
     let mut group = vec![0u8; len];
     if let Some(shadow) = local_fx.shadow {
-        let mask =
-            gaussian_blur_alpha(&source_alpha, local_width, local_height, shadow.blur_radius);
+        let mask = gaussian_blur_alpha_xy(
+            &source_alpha,
+            local_width,
+            local_height,
+            shadow.blur_radius,
+            shadow.blur_radius,
+            shadow.quality,
+        );
         composite_mask_color(
             &mut group,
             &mask,
@@ -687,7 +1388,14 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
         );
     }
     if let Some(glow) = local_fx.glow {
-        let mask = gaussian_blur_alpha(&source_alpha, local_width, local_height, glow.radius);
+        let mask = gaussian_blur_alpha_xy(
+            &source_alpha,
+            local_width,
+            local_height,
+            glow.radius_x,
+            glow.radius_y,
+            glow.quality,
+        );
         composite_mask_color(
             &mut group,
             &mask,
@@ -700,14 +1408,14 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     }
     if outer_fx.opacity < 0.999_999 {
         let opacity = outer_fx.opacity.clamp(0.0, 1.0);
-        for pixel in group.chunks_exact_mut(4) {
+        for pixel in group.as_chunks_mut::<4>().0.iter_mut() {
             pixel[3] = (f32::from(pixel[3]) * opacity).round().clamp(0.0, 255.0) as u8;
         }
     }
     let crop = crop_rgba_alpha(&group, local_width, local_height)?;
-    Some(CroppedRgba {
-        x: x0 + crop.x,
-        y: y0 + crop.y,
+    Some(PlacementFxTile {
+        x: x0 + crop.x as i32,
+        y: y0 + crop.y as i32,
         width: crop.width,
         height: crop.height,
         rgba: crop.rgba,
@@ -722,6 +1430,114 @@ fn crop_rgba_alpha(source: &[u8], width: u32, height: u32) -> Option<CroppedRgba
         height: max_y - min_y,
         rgba: copy_rgba_rect(source, width, min_x, min_y, max_x, max_y),
     })
+}
+
+/// Renders a sequence from one immutable project. Workers share only data
+/// derived from authored artwork; per-frame poses and compositing stay local.
+pub struct FrameRasterizer<'a> {
+    project: &'a ProjectV2,
+    cache: FrameRasterCache,
+}
+
+impl<'a> FrameRasterizer<'a> {
+    pub fn new(project: &'a ProjectV2) -> Self {
+        Self {
+            project,
+            cache: FrameRasterCache {
+                bounds: RuntimeBoundsCache::new(project),
+                appearances: Mutex::new(AppearanceTiles::default()),
+            },
+        }
+    }
+
+    pub fn render_scaled(
+        &self,
+        q0rg_id: u16,
+        frame: u16,
+        w: u32,
+        h: u32,
+        ss: u32,
+        bg_rgba: [u8; 4],
+    ) -> Vec<u8> {
+        let root = raster_stage_scale(self.project, w, h);
+        rasterize_root_transform(
+            self.project,
+            q0rg_id,
+            frame,
+            w,
+            h,
+            ss,
+            bg_rgba,
+            root,
+            &crate::rig::RigRuntimeOverrides::new(),
+            &RuntimeSceneState::new(),
+            Some(&self.cache),
+        )
+    }
+}
+
+struct FrameRasterCache {
+    bounds: RuntimeBoundsCache,
+    appearances: Mutex<AppearanceTiles>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AppearanceTileKey {
+    asset_id: u16,
+    scale_bits: u32,
+    halo: bool,
+}
+
+#[derive(Default)]
+struct AppearanceTiles {
+    entries: VecDeque<(AppearanceTileKey, Arc<RasterizedVectorAppearance>)>,
+    bytes: usize,
+}
+
+impl FrameRasterCache {
+    fn appearance(
+        &self,
+        key: AppearanceTileKey,
+        build: impl FnOnce() -> Option<RasterizedVectorAppearance>,
+    ) -> Option<Arc<RasterizedVectorAppearance>> {
+        if let Some(tile) = self.appearances.lock().unwrap().get(key) {
+            return Some(tile);
+        }
+        let tile = Arc::new(build()?);
+        let mut cache = self.appearances.lock().unwrap();
+        // Another render worker may have built the same tile in the meantime.
+        Some(cache.get(key).unwrap_or_else(|| {
+            cache.insert(key, Arc::clone(&tile));
+            tile
+        }))
+    }
+}
+
+impl AppearanceTiles {
+    fn get(&mut self, key: AppearanceTileKey) -> Option<Arc<RasterizedVectorAppearance>> {
+        let index = self.entries.iter().position(|(cached, _)| *cached == key)?;
+        let entry = self.entries.remove(index)?;
+        let tile = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(tile)
+    }
+
+    fn insert(&mut self, key: AppearanceTileKey, tile: Arc<RasterizedVectorAppearance>) {
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_TILES: usize = 64;
+        let bytes = tile.rgba.capacity();
+        if bytes > MAX_BYTES {
+            return;
+        }
+        while self.bytes + bytes > MAX_BYTES || self.entries.len() >= MAX_TILES {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.rgba.capacity();
+        }
+        self.entries.push_back((key, tile));
+        self.bytes += bytes;
+    }
 }
 
 pub fn rasterize_q0rg_frame_scaled(
@@ -756,9 +1572,32 @@ pub fn rasterize_q0rg_frame_scaled_with_rig_overrides(
     bg_rgba: [u8; 4],
     rig_overrides: &crate::rig::RigRuntimeOverrides,
 ) -> Vec<u8> {
-    let stage_w = f32::from(project.meta.stage_width.max(1));
-    let stage_h = f32::from(project.meta.stage_height.max(1));
-    let root = Affine::from_scale(w as f32 / stage_w, h as f32 / stage_h);
+    rasterize_q0rg_frame_with_runtime_state(
+        project,
+        q0rg_id,
+        frame,
+        w,
+        h,
+        ss,
+        bg_rgba,
+        rig_overrides,
+        &RuntimeSceneState::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_q0rg_frame_with_runtime_state(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    w: u32,
+    h: u32,
+    ss: u32,
+    bg_rgba: [u8; 4],
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+) -> Vec<u8> {
+    let root = raster_stage_scale(project, w, h);
     rasterize_q0rg_frame_with_root_transform(
         project,
         q0rg_id,
@@ -769,12 +1608,23 @@ pub fn rasterize_q0rg_frame_scaled_with_rig_overrides(
         bg_rgba,
         root,
         rig_overrides,
-        &RuntimeSceneState::new(),
+        scene_state,
     )
 }
 
+fn raster_stage_scale(project: &ProjectV2, w: u32, h: u32) -> Affine {
+    let stage_w = f32::from(project.meta.stage_width.max(1));
+    let stage_h = f32::from(project.meta.stage_height.max(1));
+    Affine::from_scale(w as f32 / stage_w, h as f32 / stage_h)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn rasterize_q0rg_frame_with_root_transform(
+/// Rasterize a q0rg frame into a caller-defined pixel-space transform.
+///
+/// The root transform maps q0rg stage coordinates to output pixels. This is
+/// useful for rendering a viewport crop without first rasterizing the entire
+/// stage at a capped resolution.
+pub fn rasterize_q0rg_frame_with_root_transform(
     project: &ProjectV2,
     q0rg_id: u16,
     frame: u16,
@@ -786,13 +1636,171 @@ fn rasterize_q0rg_frame_with_root_transform(
     rig_overrides: &crate::rig::RigRuntimeOverrides,
     scene_state: &RuntimeSceneState,
 ) -> Vec<u8> {
+    rasterize_root_transform(
+        project,
+        q0rg_id,
+        frame,
+        w,
+        h,
+        ss,
+        bg_rgba,
+        root,
+        rig_overrides,
+        scene_state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_root_transform(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    w: u32,
+    h: u32,
+    ss: u32,
+    bg_rgba: [u8; 4],
+    root: Affine,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    cache: Option<&FrameRasterCache>,
+) -> Vec<u8> {
+    let root = if project.camera_on(q0rg_id) {
+        Affine::compose(root, project.camera_affine_in(q0rg_id, frame))
+    } else {
+        root
+    };
+    rasterize_frame_impl(
+        project,
+        q0rg_id,
+        frame,
+        w,
+        h,
+        ss,
+        bg_rgba,
+        root,
+        rig_overrides,
+        scene_state,
+        None,
+        true,
+        cache,
+    )
+}
+
+/// Editor-only authoring view. Visible mask artwork leaves its children
+/// unclipped; hiding the source artwork previews the actual clipping result.
+/// This is transient and never changes the serialized project or export path.
+#[derive(Clone, Copy)]
+pub struct MaskEditingPreview<'a> {
+    pub q0rg_id: u16,
+    /// Raster pixels per editor point, including a reduced-resolution preview.
+    pub outline_scale: f32,
+    /// None uses playback mask visibility; Some enables mask artwork editing.
+    pub hidden_artwork: Option<&'a HashSet<(u16, u16)>>,
+    /// Filter root artwork only. Mask sources still contribute clipping alpha.
+    pub excluded_layers: Option<&'a HashSet<u16>>,
+    /// Paper and camera polygons in output pixels, before supersampling. When
+    /// present, clear only their union to bg_rgba, keeping the editor backdrop
+    /// transparent. This lets the software light pass shade the camera's
+    /// background as well as its artwork, including beyond the document paper.
+    pub background_regions: Option<&'a [[Vec2; 4]]>,
+}
+
+impl MaskEditingPreview<'_> {
+    fn clips(self, mask_id: u16) -> bool {
+        self.hidden_artwork
+            .is_none_or(|hidden| hidden.contains(&(self.q0rg_id, mask_id)))
+    }
+}
+
+/// Rasterize the editor's authoring view with exactly the supplied local-to-pixel
+/// transform. `timeline_camera_applied` means `root` already includes the
+/// timeline camera's affine, so the 3D pass can replace it with perspective.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_q0rg_frame_with_mask_preview(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    w: u32,
+    h: u32,
+    ss: u32,
+    bg_rgba: [u8; 4],
+    root: Affine,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    mask_preview: Option<MaskEditingPreview<'_>>,
+    timeline_camera_applied: bool,
+) -> Vec<u8> {
+    rasterize_frame_impl(
+        project,
+        q0rg_id,
+        frame,
+        w,
+        h,
+        ss,
+        bg_rgba,
+        root,
+        rig_overrides,
+        scene_state,
+        mask_preview,
+        timeline_camera_applied,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_frame_impl(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    w: u32,
+    h: u32,
+    ss: u32,
+    bg_rgba: [u8; 4],
+    root: Affine,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    mask_preview: Option<MaskEditingPreview<'_>>,
+    timeline_camera_applied: bool,
+    cache: Option<&FrameRasterCache>,
+) -> Vec<u8> {
     let ss = ss.max(1);
     let sw = w.saturating_mul(ss);
     let sh = h.saturating_mul(ss);
+    let mask_preview = mask_preview.filter(|preview| preview.q0rg_id == q0rg_id);
+    let background_regions = mask_preview.and_then(|preview| preview.background_regions);
     let mut hi = vec![0u8; (sw as usize).saturating_mul(sh as usize).saturating_mul(4)];
-    for px in hi.chunks_exact_mut(4) {
-        px.copy_from_slice(&bg_rgba);
+    if let Some(regions) = background_regions {
+        let polygons = regions
+            .iter()
+            .map(|quad| {
+                let mut points = quad
+                    .iter()
+                    .map(|point| Vec2::new(point.x * ss as f32, point.y * ss as f32))
+                    .collect::<Vec<_>>();
+                let winding = (0..4)
+                    .map(|i| {
+                        let a = points[i];
+                        let b = points[(i + 1) % 4];
+                        a.x * b.y - b.x * a.y
+                    })
+                    .sum::<f32>();
+                if winding < 0.0 {
+                    points.reverse();
+                }
+                points
+            })
+            .collect::<Vec<_>>();
+        let [r, g, b, a] = bg_rgba;
+        scanline_fill_multi(&polygons, Rgba { r, g, b, a }, &mut hi, sw, sh);
+    } else {
+        for px in hi.as_chunks_mut::<4>().0.iter_mut() {
+            px.copy_from_slice(&bg_rgba);
+        }
     }
+    let outline_scale = mask_preview.map_or(1.0, |preview| preview.outline_scale);
+    let previous_sample_scale =
+        OUTLINE_SAMPLE_SCALE.with(|scale| scale.replace(ss as f32 * outline_scale));
     render_to_buffer(
         project,
         q0rg_id,
@@ -804,11 +1812,122 @@ fn rasterize_q0rg_frame_with_root_transform(
         0,
         rig_overrides,
         scene_state,
+        mask_preview,
+        timeline_camera_applied,
+        cache,
     );
+    OUTLINE_SAMPLE_SCALE.with(|scale| scale.set(previous_sample_scale));
     if ss == 1 {
         return hi;
     }
+    // Source-over compositing preserves an opaque stage. In that case the
+    // premultiplied box filter reduces exactly to an integer RGB average.
+    // Specializing export's two AA factors avoids three u64 divisions per
+    // output pixel (and redundant alpha multiplication for every sample).
+    if bg_rgba[3] == 255 && background_regions.is_none() {
+        match ss {
+            2 => return downscale_box_opaque_2x(&hi, w, h),
+            4 => return downscale_box_opaque::<4>(&hi, w, h),
+            _ => {}
+        }
+    }
     downscale_box(&hi, sw, w, h, ss)
+}
+
+fn downscale_box_opaque_2x(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let stride = w as usize * 8;
+    let mut out = vec![0; w as usize * h as usize * 4];
+    if out.is_empty() {
+        return out;
+    }
+    for (rows, output) in src
+        .chunks_exact(stride * 2)
+        .zip(out.chunks_exact_mut(w as usize * 4))
+    {
+        let (top, bottom) = rows.split_at(stride);
+        for ((top, bottom), pixel) in top
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<8>().0.iter())
+            .zip(output.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = u32::from_le_bytes(top[..4].try_into().unwrap());
+            let b = u32::from_le_bytes(top[4..].try_into().unwrap());
+            let c = u32::from_le_bytes(bottom[..4].try_into().unwrap());
+            let d = u32::from_le_bytes(bottom[4..].try_into().unwrap());
+            // Sum R/B in separate 16-bit lanes; four bytes cannot carry into
+            // the adjacent lane. This is the same rounded four-sample box.
+            let rb = (a & 0x00ff00ff) + (b & 0x00ff00ff) + (c & 0x00ff00ff) + (d & 0x00ff00ff);
+            let g = ((a >> 8) & 255) + ((b >> 8) & 255) + ((c >> 8) & 255) + ((d >> 8) & 255);
+            let rgba = (((rb + 0x00020002) >> 2) & 0x00ff00ff) | (((g + 2) >> 2) << 8) | 0xff000000;
+            pixel.copy_from_slice(&rgba.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn downscale_box_opaque<const S: usize>(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let stride = w as usize * S * 4;
+    let mut out = vec![0; w as usize * h as usize * 4];
+    if out.is_empty() {
+        return out;
+    }
+    for (rows, output) in src
+        .chunks_exact(stride * S)
+        .zip(out.chunks_exact_mut(w as usize * 4))
+    {
+        for (x, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut sum = [0u32; 3];
+            for dy in 0..S {
+                let start = dy * stride + x * S * 4;
+                for sample in rows[start..start + S * 4].as_chunks::<4>().0.iter() {
+                    for channel in 0..3 {
+                        sum[channel] += u32::from(sample[channel]);
+                    }
+                }
+            }
+            for channel in 0..3 {
+                pixel[channel] = ((sum[channel] + (S * S / 2) as u32) / (S * S) as u32) as u8;
+            }
+            pixel[3] = 255;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod export_filter_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_export_filter_is_byte_identical_to_premultiplied_filter() {
+        fn check<const S: usize>(w: u32, h: u32) {
+            let mut seed = 1234567u32;
+            let mut pixels = vec![0; w as usize * h as usize * S * S * 4];
+            for pixel in pixels.as_chunks_mut::<4>().0.iter_mut() {
+                for value in &mut pixel[..3] {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *value = (seed >> 24) as u8;
+                }
+                pixel[3] = 255;
+            }
+            assert_eq!(
+                downscale_box_opaque::<S>(&pixels, w, h),
+                downscale_box(&pixels, w * S as u32, w, h, S as u32)
+            );
+            if S == 2 {
+                assert_eq!(
+                    downscale_box_opaque_2x(&pixels, w, h),
+                    downscale_box(&pixels, w * 2, w, h, 2)
+                );
+            }
+        }
+        for (w, h) in [(0, 0), (0, 1), (1, 0), (1, 1), (7, 9), (320, 180)] {
+            check::<2>(w, h);
+            check::<4>(w, h);
+        }
+    }
 }
 
 fn downscale_box(src: &[u8], sw: u32, dw: u32, dh: u32, ss: u32) -> Vec<u8> {
@@ -861,6 +1980,9 @@ fn render_to_buffer(
     depth: u8,
     rig_overrides: &crate::rig::RigRuntimeOverrides,
     scene_state: &RuntimeSceneState,
+    mask_preview: Option<MaskEditingPreview<'_>>,
+    timeline_camera_applied: bool,
+    cache: Option<&FrameRasterCache>,
 ) {
     if depth > MAX_Q0RG_NESTING_DEPTH {
         return;
@@ -873,6 +1995,19 @@ fn render_to_buffer(
     } else {
         0
     };
+    // Models and anything placed in 3D are drawn by the 3D pass.
+    let three = depth == 0
+        && three_pass::begin_root(
+            project,
+            q0rg_id,
+            local_frame,
+            parent,
+            buffer,
+            w,
+            h,
+            scene_state,
+            timeline_camera_applied.then_some(frame),
+        );
     let rig_pose = crate::rig::rig_for_q0rg(project, q0rg_id).map(|rig| {
         let overrides = rig_overrides
             .get(&q0rg_id)
@@ -880,56 +2015,739 @@ fn render_to_buffer(
             .unwrap_or(&[]);
         crate::rig::evaluate_rig(rig, f32::from(local_frame), overrides)
     });
+    let rig_pose = crate::parenting::merge_into(project, q0rg_id, local_frame, rig_pose);
+    // only rasterize mask layers that are referenced by a visible layer and
+    // have active artwork on this frame. blank mask frames disable clipping,
+    // including holds of a blank keyframe and cells beyond the mask's duration.
+    let referenced_mask_ids = q
+        .layers
+        .iter()
+        .filter(|layer| project.layer_is_visible(q0rg_id, layer.layer_id))
+        .flat_map(|layer| project.layer_clipping_masks(q0rg_id, layer.layer_id))
+        .filter(|mask_id| mask_preview.is_none_or(|preview| preview.clips(*mask_id)))
+        .collect::<HashSet<_>>();
+    let blank_mask_ids = q
+        .layers
+        .iter()
+        .filter(|layer| referenced_mask_ids.contains(&layer.layer_id))
+        .filter(|layer| active_placement_states_at(layer, local_frame).is_empty())
+        .map(|layer| layer.layer_id)
+        .collect::<HashSet<_>>();
+    let mask_buffers = q
+        .layers
+        .iter()
+        .filter(|layer| referenced_mask_ids.contains(&layer.layer_id))
+        .filter(|layer| {
+            project.layer_metadata(q0rg_id, layer.layer_id).kind == crate::v2::LayerKind::Mask
+        })
+        .filter(|layer| project.layer_is_visible(q0rg_id, layer.layer_id))
+        .filter(|layer| !blank_mask_ids.contains(&layer.layer_id))
+        .map(|layer| {
+            let mut mask = vec![0u8; buffer.len()];
+            let scoped = three_pass::begin_scope(&mask, w, h, 0.0, 0.0);
+            render_layer_contents(
+                project,
+                q0rg_id,
+                layer,
+                local_frame,
+                parent,
+                &mut mask,
+                w,
+                h,
+                depth,
+                rig_overrides,
+                scene_state,
+                rig_pose.as_ref(),
+                cache,
+            );
+            if scoped {
+                three_pass::end(project, &mut mask);
+            }
+            let fx = project.layer_metadata(q0rg_id, layer.layer_id).fx.visual();
+            if !fx.is_identity() {
+                let mut filtered = vec![0u8; mask.len()];
+                apply_placement_fx(&mut filtered, &mask, w, h, fx, parent.uniform_scale());
+                mask = filtered;
+            }
+            (layer.layer_id, mask)
+        })
+        .collect::<HashMap<_, _>>();
+
+    // Lights shine on the root timeline only, after its light layer.
+    let lighting = (depth == 0)
+        .then(|| frame_lighting(project, q0rg_id, local_frame, scene_state))
+        .flatten();
+    let mut lit = lighting.is_none();
+    let mut previous_layer = None;
     for layer in &q.layers {
-        if !project.layer_is_visible(q0rg_id, layer.layer_id) {
+        if let Some(lighting) = lighting.as_ref().filter(|_| !lit) {
+            if previous_layer.is_some() && previous_layer == lighting.layer_id {
+                three_pass::flush(project, buffer);
+                apply_lighting(buffer, w, h, parent, lighting);
+                lit = true;
+            }
+        }
+        previous_layer = Some(layer.layer_id);
+        let excluded = mask_preview.is_some_and(|preview| {
+            preview
+                .excluded_layers
+                .is_some_and(|excluded| excluded.contains(&layer.layer_id))
+        });
+        let look = scene_state.layer_look(project, q0rg_id, layer.layer_id);
+        let visible = !excluded && look.visible && look.alpha > 0.0;
+        if three {
+            three_pass::next_layer(layer.layer_id, visible);
+        }
+        if !visible {
             continue;
         }
-        for active in active_placement_states_at(layer, local_frame) {
-            let Some(placement) = layer.placements.get(active.index) else {
-                continue;
-            };
-            let authored_affine = rig_pose
-                .as_ref()
-                .and_then(|pose| pose.binding_transform(placement.instance_id))
-                .unwrap_or_else(|| Affine::from_transform(active.transform));
-            let key = InstanceKey::new(q0rg_id, placement.instance_id);
-            let local_affine = scene_state.effective_affine(key, authored_affine);
-            let composed = Affine::compose(parent, local_affine);
-            if active.fx.is_identity() {
-                render_placement_target(
-                    project,
-                    q0rg_id,
-                    placement,
-                    local_frame,
-                    composed,
-                    buffer,
-                    w,
-                    h,
-                    depth,
-                    rig_overrides,
-                    scene_state,
-                    crate::rig::rig_for_q0rg(project, q0rg_id),
-                    rig_pose.as_ref(),
-                );
-            } else {
-                let mut source = vec![0u8; buffer.len()];
-                render_placement_target(
-                    project,
-                    q0rg_id,
-                    placement,
-                    local_frame,
-                    composed,
-                    &mut source,
-                    w,
-                    h,
-                    depth,
-                    rig_overrides,
-                    scene_state,
-                    crate::rig::rig_for_q0rg(project, q0rg_id),
-                    rig_pose.as_ref(),
-                );
-                apply_placement_fx(buffer, &source, w, h, active.fx, composed.uniform_scale());
+        let metadata = project.layer_metadata(q0rg_id, layer.layer_id);
+        if metadata.kind == crate::v2::LayerKind::Mask
+            && mask_preview.is_none_or(|preview| preview.clips(layer.layer_id))
+        {
+            continue;
+        }
+        // Filters and opacity apply to the composed layer, including overlap.
+        let parent = look.shift(parent);
+        let mask_sources = project
+            .layer_clipping_masks(q0rg_id, layer.layer_id)
+            .into_iter()
+            .filter(|mask_id| mask_preview.is_none_or(|preview| preview.clips(*mask_id)))
+            .filter(|mask_id| !blank_mask_ids.contains(mask_id))
+            .collect::<Vec<_>>();
+        let Some(masks) = mask_sources
+            .iter()
+            .map(|mask_layer_id| mask_buffers.get(mask_layer_id).map(Vec::as_slice))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let fx = metadata.fx;
+        let mut layer_buffer =
+            (look.alpha < 1.0 || !fx.is_identity()).then(|| vec![0u8; buffer.len()]);
+        let layer_scope = layer_buffer
+            .as_ref()
+            .is_some_and(|pixels| three_pass::begin_scope(pixels, w, h, 0.0, 0.0));
+        let target = layer_buffer.as_deref_mut().unwrap_or(&mut *buffer);
+        if !masks.is_empty() {
+            render_masked_layer_contents(
+                project,
+                q0rg_id,
+                layer,
+                local_frame,
+                parent,
+                target,
+                w,
+                h,
+                depth,
+                rig_overrides,
+                scene_state,
+                rig_pose.as_ref(),
+                &masks,
+                cache,
+            );
+        } else {
+            render_layer_contents(
+                project,
+                q0rg_id,
+                layer,
+                local_frame,
+                parent,
+                target,
+                w,
+                h,
+                depth,
+                rig_overrides,
+                scene_state,
+                rig_pose.as_ref(),
+                cache,
+            );
+        }
+        if let Some(mut source) = layer_buffer {
+            if layer_scope {
+                three_pass::end(project, &mut source);
             }
+            three_pass::flush(project, buffer);
+            if fx.is_identity() {
+                composite_rgba_with_blend(buffer, &source, BlendMode::Normal, look.alpha);
+            } else {
+                let mut filters = fx.visual();
+                filters.opacity *= look.alpha;
+                apply_placement_fx(buffer, &source, w, h, filters, parent.uniform_scale());
+            }
+        }
+    }
+    if let Some(lighting) = lighting.as_ref().filter(|_| !lit) {
+        three_pass::flush(project, buffer);
+        apply_lighting(buffer, w, h, parent, lighting);
+    }
+    if three {
+        three_pass::end(project, buffer);
+    }
+}
+
+/// How `q0rg_id` is lit on `frame`, if it has lights and they are on. A
+/// hidden light layer turns the lights off.
+pub fn frame_lighting(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    scene_state: &RuntimeSceneState,
+) -> Option<crate::lighting::FrameLighting> {
+    frame_lighting_with(project, q0rg_id, frame, scene_state, None)
+}
+
+/// `frame_lighting`, measuring lit instances with `bounds` when given.
+pub fn frame_lighting_with(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    scene_state: &RuntimeSceneState,
+    bounds: Option<&RuntimeBoundsCache>,
+) -> Option<crate::lighting::FrameLighting> {
+    let setup = scene_state
+        .lighting
+        .as_ref()
+        .unwrap_or(&project.runtime.lighting)
+        .setup(q0rg_id)?;
+    if setup.lights.is_empty() && setup.darkness <= 0.0 {
+        return None;
+    }
+    if let Some(layer_id) = setup.layer_id {
+        let exists = project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .is_some_and(|q0rg| q0rg.layers.iter().any(|layer| layer.layer_id == layer_id));
+        if exists && !project.layer_is_visible(q0rg_id, layer_id) {
+            return None;
+        }
+    }
+    let mut lighting = setup.frame(frame, project.meta.fps, |instance_id| {
+        runtime_instance_follow(project, q0rg_id, frame, instance_id, scene_state, bounds)
+    })?;
+    // A light layer that is gone lights everything.
+    if lighting.layer_id.is_some_and(|layer_id| {
+        !project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .is_some_and(|q0rg| q0rg.layers.iter().any(|layer| layer.layer_id == layer_id))
+    }) {
+        lighting.layer_id = None;
+    }
+    Some(lighting)
+}
+
+/// Light is worked out every this many buffer pixels and blended in
+/// between: it changes smoothly, and every pixel would cost far more.
+const LIGHT_GRID: u32 = 4;
+
+/// Lights what is in `buffer` so far: every pixel is multiplied by the
+/// light reaching it, and glows are added on top. `parent` maps the lit
+/// timeline's space to buffer pixels.
+fn apply_lighting(
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+    parent: Affine,
+    lighting: &crate::lighting::FrameLighting,
+) {
+    let Some(inverse) = parent.inverse() else {
+        return;
+    };
+    // Where each light can reach, in buffer pixels, to skip the rest.
+    let reaches = lighting
+        .lights
+        .iter()
+        .map(|light| {
+            let [x, y] = light.position;
+            let r = light.radius;
+            StageBounds {
+                min_x: x - r,
+                min_y: y - r,
+                max_x: x + r,
+                max_y: y + r,
+            }
+            .transform(parent)
+            .expand(LIGHT_GRID as f32)
+        })
+        .collect::<Vec<_>>();
+    let columns = w.div_ceil(LIGHT_GRID) + 1;
+    // Gain and added light, six numbers per grid point.
+    let grid_row = |gy: u32, out: &mut Vec<f32>| {
+        out.clear();
+        let y = (gy * LIGHT_GRID) as f32 + 0.5;
+        let near = reaches
+            .iter()
+            .enumerate()
+            .filter(|(_, reach)| y >= reach.min_y && y <= reach.max_y)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for gx in 0..columns {
+            let x = (gx * LIGHT_GRID) as f32 + 0.5;
+            let mut gain = lighting.shade;
+            let mut added = [0.0f32; 3];
+            let mut point = None;
+            for &index in &near {
+                let reach = reaches[index];
+                if x < reach.min_x || x > reach.max_x {
+                    continue;
+                }
+                let at = *point.get_or_insert_with(|| {
+                    let stage = inverse.apply(Vec2::new(x, y));
+                    [stage.x, stage.y]
+                });
+                let light = &lighting.lights[index];
+                let strength = light.reach(at);
+                let halo = light.halo(at);
+                for channel in 0..3 {
+                    gain[channel] += light.color[channel] * strength;
+                    added[channel] += light.color[channel] * halo;
+                }
+            }
+            out.extend(gain.map(|channel| channel.clamp(0.0, crate::lighting::MAX_GAIN)));
+            out.extend(added.map(|channel| channel.clamp(0.0, 1.0)));
+        }
+    };
+    let mut top = Vec::with_capacity(columns as usize * 6);
+    let mut bottom = Vec::with_capacity(columns as usize * 6);
+    let mut across = vec![0.0f32; columns as usize * 6];
+    let step = 1.0 / LIGHT_GRID as f32;
+    grid_row(0, &mut bottom);
+    for gy in 0..h.div_ceil(LIGHT_GRID) {
+        std::mem::swap(&mut top, &mut bottom);
+        grid_row(gy + 1, &mut bottom);
+        for y in (gy * LIGHT_GRID)..((gy + 1) * LIGHT_GRID).min(h) {
+            let fy = (y - gy * LIGHT_GRID) as f32 * step;
+            for ((value, upper), lower) in across.iter_mut().zip(&top).zip(&bottom) {
+                *value = upper + (lower - upper) * fy;
+            }
+            let row_start = y as usize * w as usize * 4;
+            let row = &mut buffer[row_start..row_start + w as usize * 4];
+            for (gx, cell) in across.windows(12).step_by(6).enumerate() {
+                let (left, right) = cell.split_at(6);
+                let x0 = gx * LIGHT_GRID as usize;
+                let x1 = (x0 + LIGHT_GRID as usize).min(w as usize);
+                for x in x0..x1 {
+                    let fx = (x - x0) as f32 * step;
+                    let mut value = [0.0f32; 6];
+                    for k in 0..6 {
+                        value[k] = left[k] + (right[k] - left[k]) * fx;
+                    }
+                    let pixel = &mut row[x * 4..x * 4 + 4];
+                    light_pixel(pixel, &value);
+                }
+            }
+        }
+    }
+}
+
+/// Lights one straight-alpha pixel: multiplied by the gain in `value[..3]`,
+/// with the light in `value[3..]` added on top.
+#[inline]
+fn light_pixel(pixel: &mut [u8], value: &[f32; 6]) {
+    let cover = value[3].max(value[4]).max(value[5]);
+    if pixel[3] == 255 {
+        // Opaque, the usual case: no alpha to weigh.
+        for channel in 0..3 {
+            let lit = f32::from(pixel[channel]) * value[channel] + value[channel + 3] * 255.0;
+            pixel[channel] = (lit + 0.5).min(255.0) as u8;
+        }
+        return;
+    }
+    let alpha = f32::from(pixel[3]) / 255.0;
+    let lit_alpha = (alpha + (1.0 - alpha) * cover).min(1.0);
+    if lit_alpha <= 0.0 {
+        return;
+    }
+    for channel in 0..3 {
+        let premultiplied = f32::from(pixel[channel]) * alpha;
+        let lit = premultiplied * value[channel] + value[channel + 3] * 255.0;
+        pixel[channel] = (lit / lit_alpha).round().clamp(0.0, 255.0) as u8;
+    }
+    pixel[3] = (lit_alpha * 255.0).round() as u8;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_layer_contents(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer: &crate::v2::Layer,
+    local_frame: u16,
+    parent: Affine,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+    depth: u8,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    rig_pose: Option<&crate::rig::RigPose>,
+    cache: Option<&FrameRasterCache>,
+) {
+    let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
+    for active in active_placement_states_at(layer, local_frame) {
+        let Some(placement) = layer.placements.get(active.index) else {
+            continue;
+        };
+        let morphed = shape_morph
+            .as_ref()
+            .and_then(|morph| morph.for_placement(active.index));
+        let authored_affine = rig_pose
+            .and_then(|pose| pose.binding_transform(placement.instance_id))
+            .unwrap_or_else(|| Affine::from_transform(active.transform));
+        let key = InstanceKey::new(q0rg_id, placement.instance_id);
+        let local_affine = scene_state.effective_affine(key, authored_affine);
+        if three_pass::take(
+            project,
+            q0rg_id,
+            placement,
+            &active.fx,
+            parent,
+            local_affine,
+            local_frame,
+            active.playback_start_frame,
+            buffer,
+        ) {
+            continue;
+        }
+        let composed = Affine::compose(parent, local_affine);
+        if active.fx.is_identity() {
+            render_placement_target(
+                project,
+                q0rg_id,
+                placement,
+                active.playback_start_frame,
+                active.fx,
+                local_frame,
+                composed,
+                buffer,
+                w,
+                h,
+                depth,
+                rig_overrides,
+                scene_state,
+                crate::rig::rig_for_q0rg(project, q0rg_id),
+                rig_pose,
+                morphed,
+                cache,
+            );
+        } else {
+            let tile = fx_tile(
+                project,
+                q0rg_id,
+                placement,
+                &active,
+                local_frame,
+                composed,
+                depth,
+                rig_overrides,
+                scene_state,
+                morphed,
+                w,
+                h,
+                cache.map(|cache| &cache.bounds),
+            );
+            let (min_x, min_y, max_x, max_y) = match tile {
+                FxTile::Offscreen => continue,
+                FxTile::Region(region) => region,
+                FxTile::Unknown => (0, 0, w, h),
+            };
+            let (tile_w, tile_h) = (max_x - min_x, max_y - min_y);
+            let mut source = vec![0u8; tile_w as usize * tile_h as usize * 4];
+            let scoped =
+                three_pass::begin_scope(&source, tile_w, tile_h, min_x as f32, min_y as f32);
+            render_placement_target(
+                project,
+                q0rg_id,
+                placement,
+                active.playback_start_frame,
+                active.fx,
+                local_frame,
+                tile_shift(min_x, min_y, composed),
+                &mut source,
+                tile_w,
+                tile_h,
+                depth,
+                rig_overrides,
+                scene_state,
+                crate::rig::rig_for_q0rg(project, q0rg_id),
+                rig_pose,
+                morphed,
+                cache,
+            );
+            if scoped {
+                three_pass::end(project, &mut source);
+            }
+            three_pass::flush(project, buffer);
+            let mut destination = copy_rgba_rect(buffer, w, min_x, min_y, max_x, max_y);
+            apply_placement_fx(
+                &mut destination,
+                &source,
+                tile_w,
+                tile_h,
+                active.fx,
+                composed.uniform_scale(),
+            );
+            write_rgba_rect(buffer, w, min_x, min_y, max_x, max_y, &destination);
+        }
+    }
+}
+
+/// Where an effected placement can draw in a `w` by `h` buffer. Its
+/// isolated group renders into just that tile: hundreds of tinted, fading
+/// particles would otherwise each take a whole frame-sized scratch buffer.
+enum FxTile {
+    /// Nothing of it lands in the buffer.
+    Offscreen,
+    /// Min x, min y, max x, max y in buffer pixels, max exclusive.
+    Region((u32, u32, u32, u32)),
+    /// Its extent cannot be measured up front; render the whole buffer.
+    Unknown,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fx_tile(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    placement: &Placement,
+    active: &ActivePlacementState,
+    local_frame: u16,
+    composed: Affine,
+    depth: u8,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    morphed: Option<&[crate::v2::VectorAsset]>,
+    w: u32,
+    h: u32,
+    cache: Option<&RuntimeBoundsCache>,
+) -> FxTile {
+    // Bounds pose rigs from the scene state; when the caller overrides rigs
+    // separately they could disagree with what gets drawn.
+    if *rig_overrides != scene_state.rig_overrides {
+        return FxTile::Unknown;
+    }
+    let bounds = match morphed {
+        Some(shapes) => shapes
+            .iter()
+            .filter_map(|shape| vector_local_visual_bounds(project, shape))
+            .map(|bounds| bounds.transform(composed))
+            .reduce(StageBounds::union),
+        None => placement_target_stage_bounds(
+            project,
+            q0rg_id,
+            placement,
+            active.playback_start_frame,
+            active.fx,
+            local_frame,
+            composed,
+            depth,
+            scene_state,
+            cache,
+        ),
+    };
+    let Some(bounds) = bounds else {
+        return FxTile::Unknown;
+    };
+    let padding = placement_fx_padding(placement_fx_in_pixels(active.fx, composed.uniform_scale()));
+    // Two more pixels cover antialiased edges.
+    let bounds = bounds.expand(padding as f32 + 2.0);
+    let min_x = bounds.min_x.floor().max(0.0);
+    let min_y = bounds.min_y.floor().max(0.0);
+    let max_x = bounds.max_x.ceil().min(w as f32);
+    let max_y = bounds.max_y.ceil().min(h as f32);
+    if min_x < max_x && min_y < max_y {
+        FxTile::Region((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+    } else if [min_x, min_y, max_x, max_y]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        FxTile::Offscreen
+    } else {
+        FxTile::Unknown
+    }
+}
+
+/// `composed`, drawing into a tile whose top left is at `x`, `y`.
+fn tile_shift(x: u32, y: u32, composed: Affine) -> Affine {
+    if x == 0 && y == 0 {
+        return composed;
+    }
+    Affine {
+        tx: composed.tx - x as f32,
+        ty: composed.ty - y as f32,
+        ..composed
+    }
+}
+
+fn mask_alpha_bounds(masks: &[&[u8]], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    let (mut left, mut top, mut right, mut bottom) = (0, 0, w, h);
+    for mask in masks {
+        let (x0, y0, x1, y1) = rgba_alpha_bounds(mask, w, h)?;
+        left = left.max(x0);
+        top = top.max(y0);
+        right = right.min(x1);
+        bottom = bottom.min(y1);
+    }
+    (left < right && top < bottom).then_some((left, top, right, bottom))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_masked_layer_contents(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer: &crate::v2::Layer,
+    local_frame: u16,
+    parent: Affine,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+    depth: u8,
+    rig_overrides: &crate::rig::RigRuntimeOverrides,
+    scene_state: &RuntimeSceneState,
+    rig_pose: Option<&crate::rig::RigPose>,
+    masks: &[&[u8]],
+    cache: Option<&FrameRasterCache>,
+) {
+    let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
+    let mut projected_mask_bounds = None;
+    for active in active_placement_states_at(layer, local_frame) {
+        let Some(placement) = layer.placements.get(active.index) else {
+            continue;
+        };
+        let morphed = shape_morph
+            .as_ref()
+            .and_then(|morph| morph.for_placement(active.index));
+        let authored_affine = rig_pose
+            .and_then(|pose| pose.binding_transform(placement.instance_id))
+            .unwrap_or_else(|| Affine::from_transform(active.transform));
+        let key = InstanceKey::new(q0rg_id, placement.instance_id);
+        let local_affine = scene_state.effective_affine(key, authored_affine);
+        let composed = Affine::compose(parent, local_affine);
+        let (min_x, min_y, max_x, max_y) =
+            if three_pass::needs_projected_bounds(project, placement, &active.fx, buffer) {
+                // Crop to where the screen-space stencil can show this placement.
+                // Its unprojected bounds may be somewhere else entirely.
+                let Some((x0, y0, x1, y1)) =
+                    *projected_mask_bounds.get_or_insert_with(|| mask_alpha_bounds(masks, w, h))
+                else {
+                    continue;
+                };
+                let padding = placement_fx_padding(placement_fx_in_pixels(
+                    active.fx,
+                    composed.uniform_scale(),
+                ))
+                .saturating_add(2);
+                (
+                    x0.saturating_sub(padding),
+                    y0.saturating_sub(padding),
+                    x1.saturating_add(padding).min(w),
+                    y1.saturating_add(padding).min(h),
+                )
+            } else {
+                match fx_tile(
+                    project,
+                    q0rg_id,
+                    placement,
+                    &active,
+                    local_frame,
+                    composed,
+                    depth,
+                    rig_overrides,
+                    scene_state,
+                    morphed,
+                    w,
+                    h,
+                    cache.map(|cache| &cache.bounds),
+                ) {
+                    FxTile::Offscreen => continue,
+                    FxTile::Region(region) => region,
+                    FxTile::Unknown => (0, 0, w, h),
+                }
+            };
+        let (tile_w, tile_h) = (max_x - min_x, max_y - min_y);
+        if tile_w == 0 || tile_h == 0 {
+            continue;
+        }
+        let mut source = vec![0u8; tile_w as usize * tile_h as usize * 4];
+        // A masked tile has a 3D pass of its own.
+        let scoped = three_pass::begin_scope(&source, tile_w, tile_h, min_x as f32, min_y as f32);
+        let tile_parent = tile_shift(min_x, min_y, parent);
+        let taken = scoped
+            && three_pass::take(
+                project,
+                q0rg_id,
+                placement,
+                &PlacementFx {
+                    opacity: 1.0,
+                    ..active.fx
+                },
+                tile_parent,
+                local_affine,
+                local_frame,
+                active.playback_start_frame,
+                &source,
+            );
+        if !taken {
+            render_placement_target(
+                project,
+                q0rg_id,
+                placement,
+                active.playback_start_frame,
+                active.fx,
+                local_frame,
+                tile_shift(min_x, min_y, composed),
+                &mut source,
+                tile_w,
+                tile_h,
+                depth,
+                rig_overrides,
+                scene_state,
+                crate::rig::rig_for_q0rg(project, q0rg_id),
+                rig_pose,
+                morphed,
+                cache,
+            );
+        }
+        if scoped {
+            three_pass::end(project, &mut source);
+        }
+        three_pass::flush(project, buffer);
+        let mut tile = if active.fx.is_identity() {
+            source
+        } else {
+            let mut effected = vec![0u8; source.len()];
+            let mut isolated_fx = active.fx;
+            isolated_fx.blend_mode = BlendMode::Normal;
+            apply_placement_fx(
+                &mut effected,
+                &source,
+                tile_w,
+                tile_h,
+                isolated_fx,
+                composed.uniform_scale(),
+            );
+            effected
+        };
+        let tile_stride = tile_w as usize * 4;
+        for (row, source) in tile.chunks_exact_mut(tile_stride).enumerate() {
+            let offset = ((min_y as usize + row) * w as usize + min_x as usize) * 4;
+            for (column, pixel) in source.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if pixel[3] == 0 {
+                    continue;
+                }
+                let alpha_index = offset + column * 4 + 3;
+                let mask_alpha = masks.iter().fold(255u16, |alpha, mask| {
+                    (alpha * u16::from(mask[alpha_index]) + 127) / 255
+                });
+                pixel[3] = ((u16::from(pixel[3]) * mask_alpha + 127) / 255) as u8;
+            }
+            composite_rgba_with_blend(
+                &mut buffer[offset..offset + tile_stride],
+                source,
+                active.fx.blend_mode,
+                1.0,
+            );
         }
     }
 }
@@ -939,6 +2757,8 @@ fn render_placement_target(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
+    playback_start_frame: u16,
+    resolved_fx: PlacementFx,
     local_frame: u16,
     composed: Affine,
     buffer: &mut [u8],
@@ -949,7 +2769,17 @@ fn render_placement_target(
     scene_state: &RuntimeSceneState,
     rig: Option<&crate::v2::RigAsset>,
     rig_pose: Option<&crate::rig::RigPose>,
+    morphed: Option<&[crate::v2::VectorAsset]>,
+    cache: Option<&FrameRasterCache>,
 ) {
+    if let Some(shapes) = morphed {
+        three_pass::flush(project, buffer);
+        // Inside a shape tween the stored asset is replaced by its in-between.
+        for shape in shapes {
+            rasterize_vector(shape, None, composed, buffer, w, h, None);
+        }
+        return;
+    }
     let target = match (rig, rig_pose) {
         (Some(rig), Some(pose)) => {
             crate::rig::resolved_variant_target(rig, pose, placement.instance_id, placement.target)
@@ -972,29 +2802,48 @@ fn render_placement_target(
                     _ => None,
                 };
                 let asset = deformed.as_ref().unwrap_or(asset);
+                three_pass::flush(project, buffer);
                 let mut context = AssetRasterContext {
                     transform: composed,
                     buffer,
                     width: w,
                     height: h,
-                    elapsed_host_frames: local_frame.saturating_sub(placement.frame),
+                    elapsed_host_frames: local_frame.saturating_sub(playback_start_frame),
                     host_fps: project.meta.fps,
+                    cache: cache.filter(|_| deformed.is_none()),
                 };
                 rasterize_asset(asset, project.asset_appearances.get(&id), &mut context);
             }
         }
         Target::Q0rg(child_id) if child_id != host_q0rg_id => {
-            render_to_buffer(
+            let fallback_frame = crate::v2::resolve_q0rg_playback_frame(
                 project,
                 child_id,
                 local_frame,
+                playback_start_frame,
+                resolved_fx.q0rg_playback,
+            );
+            let key = InstanceKey::new(host_q0rg_id, placement.instance_id);
+            let (child_frame, child_scene) = scene_state.child_context(key, fallback_frame);
+            let child_rig = if child_scene.rig_overrides.is_empty() {
+                rig_overrides
+            } else {
+                &child_scene.rig_overrides
+            };
+            render_to_buffer(
+                project,
+                child_id,
+                child_frame,
                 composed,
                 buffer,
                 w,
                 h,
                 depth + 1,
-                rig_overrides,
-                scene_state,
+                child_rig,
+                child_scene,
+                None,
+                false,
+                cache,
             );
         }
         _ => {}
@@ -1002,29 +2851,55 @@ fn render_placement_target(
 }
 
 fn alpha_channel(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| pixel[3])
+        .collect()
 }
 
-fn gaussian_blur_rgba(source: &[u8], width: u32, height: u32, support_radius: f32) -> Vec<u8> {
-    if source.is_empty() || support_radius <= 0.5 {
+fn gaussian_blur_rgba_xy(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    support_radius_x: f32,
+    support_radius_y: f32,
+    quality: u8,
+) -> Vec<u8> {
+    if source.is_empty() || (support_radius_x <= 0.5 && support_radius_y <= 0.5) {
         return source.to_vec();
     }
     let alpha = alpha_channel(source);
-    let blurred_alpha = gaussian_blur_alpha(&alpha, width, height, support_radius);
+    let blurred_alpha = gaussian_blur_alpha_xy(
+        &alpha,
+        width,
+        height,
+        support_radius_x,
+        support_radius_y,
+        quality,
+    );
     let mut premul_channels = [Vec::new(), Vec::new(), Vec::new()];
     for channel in &mut premul_channels {
         channel.reserve(alpha.len());
     }
-    for pixel in source.chunks_exact(4) {
+    for pixel in source.as_chunks::<4>().0.iter() {
         let a = u16::from(pixel[3]);
         for channel in 0..3 {
             premul_channels[channel].push(((u16::from(pixel[channel]) * a + 127) / 255) as u8);
         }
     }
-    let blurred_channels =
-        premul_channels.map(|channel| gaussian_blur_alpha(&channel, width, height, support_radius));
+    let blurred_channels = premul_channels.map(|channel| {
+        gaussian_blur_alpha_xy(
+            &channel,
+            width,
+            height,
+            support_radius_x,
+            support_radius_y,
+            quality,
+        )
+    });
     let mut out = vec![0u8; source.len()];
-    for (index, pixel) in out.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let a = blurred_alpha[index];
         pixel[3] = a;
         if a == 0 {
@@ -1112,7 +2987,16 @@ fn composite_rgba_with_blend(destination: &mut [u8], source: &[u8], mode: BlendM
     if opacity <= 0.0 {
         return;
     }
-    for (dst, src) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+    for (dst, src) in destination
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<4>().0.iter())
+    {
+        if mode == BlendMode::Normal && opacity == 1.0 && src[3] == 255 {
+            dst.copy_from_slice(src);
+            continue;
+        }
         let sa = (f32::from(src[3]) * opacity / 255.0).clamp(0.0, 1.0);
         if sa <= 0.0 {
             continue;
@@ -1211,10 +3095,13 @@ fn placement_fx_in_pixels(fx: PlacementFx, scale: f32) -> PlacementFx {
         opacity: fx.opacity,
         blend_mode: fx.blend_mode,
         blur: fx.blur.map(|blur| crate::v2::BlurFx {
-            radius: blur.radius * scale,
+            radius_x: blur.radius_x * scale,
+            radius_y: blur.radius_y * scale,
+            quality: blur.quality,
         }),
         glow: fx.glow.map(|glow| crate::v2::GlowFx {
-            radius: glow.radius * scale,
+            radius_x: glow.radius_x * scale,
+            radius_y: glow.radius_y * scale,
             ..glow
         }),
         shadow: fx.shadow.map(|shadow| crate::v2::DropShadowFx {
@@ -1223,37 +3110,79 @@ fn placement_fx_in_pixels(fx: PlacementFx, scale: f32) -> PlacementFx {
             offset_y: shadow.offset_y * scale,
             ..shadow
         }),
+        outline: fx.outline,
         audio_gain: fx.audio_gain,
         audio_muted: fx.audio_muted,
+        q0rg_playback: fx.q0rg_playback,
+        tint: fx.tint,
+        three: fx.three,
     }
 }
 
 fn placement_fx_padding(fx: PlacementFx) -> u32 {
-    let mut extent = 0.0f32;
+    let mut extent = fx.outline.map_or(0.0, |outline| {
+        outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())
+    });
     if let Some(blur) = fx.blur {
-        extent = extent.max(blur.radius);
+        extent = extent.max(blur.radius_x.max(blur.radius_y));
     }
     if let Some(glow) = fx.glow {
-        extent = extent.max(glow.radius);
+        extent = extent.max(glow.radius_x.max(glow.radius_y));
     }
     if let Some(shadow) = fx.shadow {
-        extent = extent.max(shadow.blur_radius + shadow.offset_x.abs().max(shadow.offset_y.abs()));
+        extent = extent.max(
+            placement_blur_support(shadow.blur_radius, shadow.quality)
+                + shadow.offset_x.abs().max(shadow.offset_y.abs()),
+        );
     }
     extent.ceil().clamp(0.0, (u32::MAX - 2) as f32) as u32 + 2
 }
 
-fn apply_placement_fx_full(
+thread_local! {
+    static OUTLINE_SAMPLE_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+fn apply_visual_fx(
     destination: &mut [u8],
     source: &[u8],
     width: u32,
     height: u32,
     fx: PlacementFx,
+    outline: Option<crate::v2::Outline2d>,
 ) {
+    // Tint changes RGB only. Keep source coverage and holes exactly intact.
+    let tinted_source;
+    let source = if let Some(tint) = fx.tint.filter(|tint| tint.amount > 1.0e-6) {
+        let amount = tint.amount.clamp(0.0, 1.0);
+        let mut tinted = source.to_vec();
+        for pixel in tinted.as_chunks_mut::<4>().0.iter_mut() {
+            for (channel, color) in
+                pixel[..3]
+                    .iter_mut()
+                    .zip([tint.color.r, tint.color.g, tint.color.b])
+            {
+                *channel = (f32::from(*channel) * (1.0 - amount) + f32::from(color) * amount)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        tinted_source = tinted;
+        tinted_source.as_slice()
+    } else {
+        source
+    };
     let source_alpha = alpha_channel(source);
     let mut group = vec![0u8; source.len()];
 
     if let Some(shadow) = fx.shadow {
-        let shadow_mask = gaussian_blur_alpha(&source_alpha, width, height, shadow.blur_radius);
+        let shadow_mask = gaussian_blur_alpha_xy(
+            &source_alpha,
+            width,
+            height,
+            shadow.blur_radius,
+            shadow.blur_radius,
+            shadow.quality,
+        );
         composite_mask_color(
             &mut group,
             &shadow_mask,
@@ -1269,7 +3198,14 @@ fn apply_placement_fx_full(
     }
 
     if let Some(glow) = fx.glow {
-        let glow_mask = gaussian_blur_alpha(&source_alpha, width, height, glow.radius);
+        let glow_mask = gaussian_blur_alpha_xy(
+            &source_alpha,
+            width,
+            height,
+            glow.radius_x,
+            glow.radius_y,
+            glow.quality,
+        );
         composite_mask_color(
             &mut group,
             &glow_mask,
@@ -1281,13 +3217,110 @@ fn apply_placement_fx_full(
         );
     }
 
+    if let Some(outline) = outline.filter(|outline| outline.width > 0.0 && outline.color.a > 0) {
+        let radius =
+            outline.width.clamp(0.0, 64.0) * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get());
+        let mask = outline_alpha(&source_alpha, width as usize, height as usize, radius);
+        composite_mask_color(&mut group, &mask, width, height, outline.color, 1.0, (0, 0));
+    }
+
     let body = if let Some(blur) = fx.blur {
-        gaussian_blur_rgba(source, width, height, blur.radius)
+        gaussian_blur_rgba_xy(
+            source,
+            width,
+            height,
+            blur.radius_x,
+            blur.radius_y,
+            blur.quality,
+        )
     } else {
         source.to_vec()
     };
     composite_rgba_with_blend(&mut group, &body, BlendMode::Normal, 1.0);
     composite_rgba_with_blend(destination, &group, fx.blend_mode, fx.opacity);
+}
+
+/// Two directional passes measure the distance to the layer's alpha silhouette.
+/// Three units are one axis-aligned pixel, and four approximate the diagonal.
+fn outline_alpha(alpha: &[u8], width: usize, height: usize, radius: f32) -> Vec<u8> {
+    let limit = ((radius + 1.0) * 3.0).ceil() as u16;
+    let mut distance: Vec<_> = alpha
+        .iter()
+        .map(|&a| if a != 0 { 0 } else { limit })
+        .collect();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if x > 0 {
+                distance[index] = distance[index].min(distance[index - 1] + 3);
+            }
+            if y > 0 {
+                let row = index - width;
+                distance[index] = distance[index].min(distance[row] + 3);
+                if x > 0 {
+                    distance[index] = distance[index].min(distance[row - 1] + 4);
+                }
+                if x + 1 < width {
+                    distance[index] = distance[index].min(distance[row + 1] + 4);
+                }
+            }
+        }
+    }
+    for y in (0..height).rev() {
+        for x in (0..width).rev() {
+            let index = y * width + x;
+            if x + 1 < width {
+                distance[index] = distance[index].min(distance[index + 1] + 3);
+            }
+            if y + 1 < height {
+                let row = index + width;
+                distance[index] = distance[index].min(distance[row] + 3);
+                if x > 0 {
+                    distance[index] = distance[index].min(distance[row - 1] + 4);
+                }
+                if x + 1 < width {
+                    distance[index] = distance[index].min(distance[row + 1] + 4);
+                }
+            }
+        }
+    }
+    distance
+        .into_iter()
+        .enumerate()
+        .map(|(index, distance)| {
+            let coverage = if distance == 0 {
+                outline_under_edge(alpha, width, height, index, radius)
+            } else {
+                (radius + 1.0 - f32::from(distance) / 3.0).clamp(0.0, 1.0)
+            };
+            (coverage * 255.0).round() as u8
+        })
+        .collect()
+}
+
+fn outline_under_edge(alpha: &[u8], width: usize, height: usize, index: usize, radius: f32) -> f32 {
+    let body = alpha[index];
+    if body == 255 {
+        return 0.0;
+    }
+
+    // Fill behind partial coverage only at the silhouette, as in the GPU pass.
+    let (x, y) = (index % width, index / width);
+    let mut adjacent_to_transparency = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+    let mut max_alpha = body;
+    let left = x.saturating_sub(1);
+    let right = (x + 1).min(width - 1);
+    for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+        let row_start = row * width;
+        for &neighbor in &alpha[row_start + left..=row_start + right] {
+            adjacent_to_transparency |= neighbor == 0;
+            max_alpha = max_alpha.max(neighbor);
+        }
+    }
+    if !adjacent_to_transparency {
+        return 0.0;
+    }
+    f32::from(max_alpha - body).min(radius * 255.0) / f32::from(255 - body)
 }
 
 fn apply_placement_fx(
@@ -1298,13 +3331,36 @@ fn apply_placement_fx(
     fx: PlacementFx,
     transform_scale: f32,
 ) {
+    let fx = placement_fx_in_pixels(fx, transform_scale);
+    composite_fx_tile(destination, source, width, height, fx, fx.outline);
+}
+
+fn composite_fx_tile(
+    destination: &mut [u8],
+    source: &[u8],
+    width: u32,
+    height: u32,
+    fx: PlacementFx,
+    outline: Option<crate::v2::Outline2d>,
+) {
+    if outline.is_none()
+        && fx.blur.is_none()
+        && fx.glow.is_none()
+        && fx.shadow.is_none()
+        && fx.tint.is_none()
+    {
+        composite_rgba_with_blend(destination, source, fx.blend_mode, fx.opacity);
+        return;
+    }
     let Some((body_min_x, body_min_y, body_max_x, body_max_y)) =
         rgba_alpha_bounds(source, width, height)
     else {
         return;
     };
-    let fx = placement_fx_in_pixels(fx, transform_scale);
-    let padding = placement_fx_padding(fx);
+    let outline_padding = outline.map_or(0, |outline| {
+        (outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())).ceil() as u32 + 2
+    });
+    let padding = placement_fx_padding(fx).max(outline_padding);
     let min_x = body_min_x.saturating_sub(padding);
     let min_y = body_min_y.saturating_sub(padding);
     let max_x = body_max_x.saturating_add(padding).min(width);
@@ -1316,12 +3372,13 @@ fn apply_placement_fx(
     }
     let source_tile = copy_rgba_rect(source, width, min_x, min_y, max_x, max_y);
     let mut destination_tile = copy_rgba_rect(destination, width, min_x, min_y, max_x, max_y);
-    apply_placement_fx_full(
+    apply_visual_fx(
         &mut destination_tile,
         &source_tile,
         tile_width,
         tile_height,
         fx,
+        outline,
     );
     write_rgba_rect(
         destination,
@@ -1339,66 +3396,244 @@ fn apply_placement_fx(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActivePlacementState {
     pub index: usize,
+    /// Origin of this continuous symbol/video track, independent of F6 keys.
+    pub playback_start_frame: u16,
     pub transform: Transform2D,
     pub fx: PlacementFx,
+}
+
+/// What `active_placement_states_at` works out from a whole layer before it
+/// can answer for one frame. Something that asks every frame, like a player,
+/// keeps one per layer and builds a new one when the layer changes.
+#[derive(Debug, Clone)]
+pub struct LayerTimeline {
+    starts: Vec<u16>,
+    /// Sorted unique union of `explicit_keyframes` and placement frames, for O(log K) held-key lookup.
+    keyframes: Vec<u16>,
+    /// `(frame, placement_index)` sorted by `(frame, placement_index)`, for O(log P) placement lookup.
+    placements_by_frame: Vec<(u16, usize)>,
+    destinations: HashMap<(u16, u8, u16), Vec<usize>>,
+}
+
+impl LayerTimeline {
+    pub fn new(layer: &crate::v2::Layer) -> Self {
+        let mut keyframes =
+            Vec::with_capacity(layer.explicit_keyframes.len() + layer.placements.len());
+        keyframes.extend_from_slice(&layer.explicit_keyframes);
+        let mut placements_by_frame = Vec::with_capacity(layer.placements.len());
+        let mut has_any_tween = false;
+        for (index, placement) in layer.placements.iter().enumerate() {
+            keyframes.push(placement.frame);
+            placements_by_frame.push((placement.frame, index));
+            if placement.tween.to_frame().is_some() {
+                has_any_tween = true;
+            }
+        }
+        keyframes.sort_unstable();
+        keyframes.dedup();
+        placements_by_frame.sort_unstable();
+        Self {
+            starts: crate::v2::placement_playback_start_frames(layer),
+            keyframes,
+            placements_by_frame,
+            destinations: if has_any_tween {
+                tween_destinations(layer)
+            } else {
+                HashMap::new()
+            },
+        }
+    }
+}
+
+fn target_key(target: Target) -> (u8, u16) {
+    match target {
+        Target::Asset(id) => (0, id),
+        Target::Q0rg(id) => (1, id),
+    }
+}
+
+/// Every placement by keyframe and target, in placement order: where tweens
+/// go to.
+fn tween_destinations(layer: &crate::v2::Layer) -> HashMap<(u16, u8, u16), Vec<usize>> {
+    let mut destinations: HashMap<(u16, u8, u16), Vec<usize>> = HashMap::new();
+    for (index, placement) in layer.placements.iter().enumerate() {
+        let (kind, id) = target_key(placement.target);
+        destinations
+            .entry((placement.frame, kind, id))
+            .or_default()
+            .push(index);
+    }
+    destinations
 }
 
 pub fn active_placement_states_at(
     layer: &crate::v2::Layer,
     frame: u16,
 ) -> Vec<ActivePlacementState> {
-    let Some(keyframe) = layer
-        .keyframe_frames()
-        .into_iter()
-        .filter(|candidate| *candidate <= frame)
-        .max()
-    else {
+    active_placement_states_in(layer, frame, None, true)
+}
+
+/// `active_placement_states_at` for callers that want only where things
+/// are and how they look: each state's `playback_start_frame` is left as
+/// its own key's frame. Working out where symbol playback starts walks
+/// every key of the layer, which on a long timeline is most of the cost.
+pub fn active_placement_motion_at(
+    layer: &crate::v2::Layer,
+    frame: u16,
+) -> Vec<ActivePlacementState> {
+    active_placement_states_in(layer, frame, None, false)
+}
+
+/// `active_placement_states_at`, reusing what `timeline` already knows about
+/// `layer`.
+pub fn active_placement_states_with(
+    layer: &crate::v2::Layer,
+    frame: u16,
+    timeline: &LayerTimeline,
+) -> Vec<ActivePlacementState> {
+    active_placement_states_in(layer, frame, Some(timeline), true)
+}
+
+fn active_placement_states_in(
+    layer: &crate::v2::Layer,
+    frame: u16,
+    timeline: Option<&LayerTimeline>,
+    with_playback_starts: bool,
+) -> Vec<ActivePlacementState> {
+    if layer
+        .timeline_frame_count
+        .is_some_and(|frame_count| frame >= frame_count)
+    {
         return Vec::new();
+    }
+    let keyframe = if let Some(timeline) = timeline {
+        let pos = timeline
+            .keyframes
+            .partition_point(|&candidate| candidate <= frame);
+        if pos == 0 {
+            return Vec::new();
+        }
+        timeline.keyframes[pos - 1]
+    } else {
+        // Hot path: rendering, hover and selection all ask this question repeatedly.
+        // Finding the held keyframe does not require allocating/sorting the complete
+        // union returned by Layer::keyframe_frames(). A single max scan is exactly
+        // equivalent for the requested frame.
+        let Some(keyframe) = layer
+            .explicit_keyframes
+            .iter()
+            .copied()
+            .chain(layer.placements.iter().map(|placement| placement.frame))
+            .filter(|candidate| *candidate <= frame)
+            .max()
+        else {
+            return Vec::new();
+        };
+        keyframe
     };
 
-    let source_indices: Vec<usize> = layer
-        .placements
-        .iter()
-        .enumerate()
-        .filter_map(|(index, placement)| (placement.frame == keyframe).then_some(index))
-        .collect();
+    let source_indices: Vec<usize> = if let Some(timeline) = timeline {
+        let start = timeline
+            .placements_by_frame
+            .partition_point(|&(candidate, _)| candidate < keyframe);
+        timeline.placements_by_frame[start..]
+            .iter()
+            .take_while(|&&(candidate, _)| candidate == keyframe)
+            .map(|&(_, index)| index)
+            .collect()
+    } else {
+        layer
+            .placements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, placement)| (placement.frame == keyframe).then_some(index))
+            .collect()
+    };
+    if source_indices.is_empty() {
+        return Vec::new();
+    }
+    // A first-key hold has no earlier segment to look up, even if the layer
+    // contains thousands of future keys. The editor indexes other keys once.
+    let built_starts;
+    let playback_starts: Option<&[u16]> = if keyframe == 0 || !with_playback_starts {
+        None
+    } else if let Some(timeline) = timeline {
+        Some(&timeline.starts)
+    } else {
+        built_starts = crate::v2::placement_playback_start_frames(layer);
+        Some(&built_starts)
+    };
+
+    // Most held frames have no tween at all: avoid building any destination
+    // index in that overwhelmingly common case.
+    let has_forward_tween = source_indices.iter().any(|index| {
+        layer.placements[*index]
+            .tween
+            .to_frame()
+            .is_some_and(|to_frame| to_frame > keyframe)
+    });
+    if !has_forward_tween {
+        return source_indices
+            .into_iter()
+            .map(|index| {
+                let placement = &layer.placements[index];
+                ActivePlacementState {
+                    index,
+                    playback_start_frame: playback_starts
+                        .map_or(placement.frame, |starts| starts[index]),
+                    transform: placement.transform,
+                    fx: placement.fx,
+                }
+            })
+            .collect();
+    }
+
+    // Old code re-scanned the full placement vector for every tween source and
+    // re-counted prior same-target occurrences, which is quadratic on dense
+    // tween keyframes. Index destinations once while preserving placement order.
+    let built_destinations;
+    let destinations = match timeline {
+        Some(timeline) => &timeline.destinations,
+        None => {
+            built_destinations = tween_destinations(layer);
+            &built_destinations
+        }
+    };
+    let mut occurrences: std::collections::HashMap<(u8, u16), usize> =
+        std::collections::HashMap::new();
 
     source_indices
-        .iter()
-        .enumerate()
-        .map(|(source_order, index)| {
-            let placement = &layer.placements[*index];
+        .into_iter()
+        .map(|index| {
+            let placement = &layer.placements[index];
+            let key = target_key(placement.target);
+            let occurrence = occurrences.entry(key).or_insert(0);
+            let source_occurrence = *occurrence;
+            *occurrence += 1;
             let (transform, fx) = match placement.tween.to_frame() {
+                // A shape tween morphs geometry (see `crate::shape_tween`);
+                // the placement itself is held.
+                Some(_) if placement.tween.is_shape() => (placement.transform, placement.fx),
                 Some(to_frame) if to_frame > keyframe && frame >= keyframe => {
-                    let occurrence = source_indices[..source_order]
-                        .iter()
-                        .filter(|candidate| {
-                            layer.placements[**candidate].target == placement.target
-                        })
-                        .count();
-                    let target = layer
-                        .placements
-                        .iter()
-                        .filter(|candidate| {
-                            candidate.frame == to_frame && candidate.target == placement.target
-                        })
-                        .nth(occurrence);
+                    let target = destinations
+                        .get(&(to_frame, key.0, key.1))
+                        .and_then(|indices| indices.get(source_occurrence))
+                        .and_then(|target_index| layer.placements.get(*target_index));
                     let denominator = f32::from(to_frame - keyframe);
                     let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
                     let t = placement.tween.easing().sample(raw_t);
-                    let target_transform = target
-                        .map(|candidate| candidate.transform)
-                        .unwrap_or(placement.transform);
                     let target_fx = target.map(|candidate| candidate.fx).unwrap_or(placement.fx);
                     (
-                        lerp_transform(placement.transform, target_transform, t),
+                        crate::motion_tween::interpolate(placement, target.unwrap_or(placement), t),
                         placement.fx.lerp_to(target_fx, t),
                     )
                 }
                 Some(_) | None => (placement.transform, placement.fx),
             };
             ActivePlacementState {
-                index: *index,
+                index,
+                playback_start_frame: playback_starts
+                    .map_or(placement.frame, |starts| starts[index]),
                 transform,
                 fx,
             }
@@ -1407,10 +3642,55 @@ pub fn active_placement_states_at(
 }
 
 pub fn active_placements_at(layer: &crate::v2::Layer, frame: u16) -> Vec<(usize, Transform2D)> {
-    active_placement_states_at(layer, frame)
+    active_placement_motion_at(layer, frame)
         .into_iter()
         .map(|active| (active.index, active.transform))
         .collect()
+}
+
+pub fn q0rg_has_layer_fx(project: &ProjectV2, q0rg_id: u16) -> bool {
+    q0rg_has_matching_layer_fx(project, q0rg_id, |metadata| !metadata.fx.is_identity())
+}
+
+/// Effects that the interactive renderers still need the software path for.
+pub fn q0rg_needs_software_layer_fx(project: &ProjectV2, q0rg_id: u16) -> bool {
+    q0rg_has_matching_layer_fx(project, q0rg_id, |metadata| {
+        metadata.kind == crate::v2::LayerKind::Mask && metadata.fx.has_effects_beyond_opacity()
+    })
+}
+
+fn q0rg_has_matching_layer_fx(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    matches: impl Fn(crate::v2::LayerMetadata) -> bool,
+) -> bool {
+    if !project.layer_metadata.values().copied().any(&matches) {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut pending = vec![q0rg_id];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == id) {
+            for layer in &q0rg.layers {
+                if !project.layer_is_visible(id, layer.layer_id) {
+                    continue;
+                }
+                if matches(project.layer_metadata(id, layer.layer_id)) {
+                    return true;
+                }
+                pending.extend(layer.placements.iter().filter_map(
+                    |placement| match placement.target {
+                        Target::Q0rg(child) => Some(child),
+                        Target::Asset(_) => None,
+                    },
+                ));
+            }
+        }
+    }
+    false
 }
 
 pub fn q0rg_frame_has_placement_fx(project: &ProjectV2, q0rg_id: u16, frame: u16) -> bool {
@@ -1449,21 +3729,6 @@ pub fn q0rg_frame_has_placement_fx(project: &ProjectV2, q0rg_id: u16, frame: u16
     recurse(project, q0rg_id, frame, 0)
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-fn lerp_transform(a: Transform2D, b: Transform2D, t: f32) -> Transform2D {
-    Transform2D {
-        tx: lerp(a.tx, b.tx, t),
-        ty: lerp(a.ty, b.ty, t),
-        sx: lerp(a.sx, b.sx, t),
-        sy: lerp(a.sy, b.sy, t),
-        rotation: lerp(a.rotation, b.rotation, t),
-        skew_x: lerp(a.skew_x, b.skew_x, t),
-        skew_y: lerp(a.skew_y, b.skew_y, t),
-    }
-}
-
 const FLATTEN_SAMPLES: usize = 16;
 
 struct AssetRasterContext<'a> {
@@ -1473,6 +3738,7 @@ struct AssetRasterContext<'a> {
     height: u32,
     elapsed_host_frames: u16,
     host_fps: u16,
+    cache: Option<&'a FrameRasterCache>,
 }
 
 fn rasterize_asset(
@@ -1495,40 +3761,29 @@ fn rasterize_asset(
             context.buffer,
             context.width,
             context.height,
+            context.cache,
         ),
         Asset::Q0v(v) => {
-            let Ok(media) = q0video::q0v::Q0vFile::parse(v.bytes.clone()) else {
-                return;
-            };
-            let Some(frame_index) = media.spec.video_frame_for_host_frame(
-                u32::from(context.elapsed_host_frames),
-                u32::from(context.host_fps.max(1)),
-            ) else {
-                return;
-            };
-            let Ok(rgba) = media.decode_frame_rgba(frame_index) else {
-                return;
-            };
-            let Ok(width) = u16::try_from(media.spec.width) else {
-                return;
-            };
-            let Ok(height) = u16::try_from(media.spec.height) else {
+            let Some(bitmap) = video::frame(v, context.elapsed_host_frames, context.host_fps)
+            else {
                 return;
             };
             rasterize_bitmap(
-                &BitmapAsset {
-                    asset_id: v.asset_id,
-                    width,
-                    height,
-                    rgba,
-                },
+                &bitmap,
                 context.transform,
                 context.buffer,
                 context.width,
                 context.height,
             );
         }
-        Asset::Rig(_) => {}
+        Asset::Raster(raster) => raster.draw_straight(
+            context.transform,
+            context.buffer,
+            context.width,
+            context.height,
+        ),
+        // Models are drawn by the 3D renderer.
+        Asset::Rig(_) | Asset::Model(_) => {}
     }
 }
 
@@ -1656,7 +3911,11 @@ fn rasterize_vector_appearance_local_impl(
             width,
             height,
         );
-        rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect()
     };
     let material_source_alpha = raster_alpha(&to_contours(material_paths));
 
@@ -1664,9 +3923,6 @@ fn rasterize_vector_appearance_local_impl(
         VectorMaterial::Solid => {
             if include_base {
                 raster_alpha(&to_contours(&vector.paths))
-                    .into_iter()
-                    .map(|alpha| ((u16::from(alpha) * u16::from(fill.a) + 127) / 255) as u8)
-                    .collect::<Vec<_>>()
             } else {
                 vec![0; pixel_count]
             }
@@ -1684,8 +3940,8 @@ fn rasterize_vector_appearance_local_impl(
                     .into_iter()
                     .zip(blurred)
                     .map(|(body, blur)| {
-                        let base = f32::from(body) * f32::from(fill.a) / 255.0;
-                        let halo = f32::from(blur) * f32::from(fill.a) / 255.0 * opacity;
+                        let base = f32::from(body);
+                        let halo = f32::from(blur) * opacity;
                         base.max(halo).clamp(0.0, 255.0).round() as u8
                     })
                     .collect::<Vec<_>>()
@@ -1695,11 +3951,7 @@ fn rasterize_vector_appearance_local_impl(
                 // egui/lyon vector AA and exposes square background gaps.
                 blurred
                     .into_iter()
-                    .map(|blur| {
-                        (f32::from(blur) * f32::from(fill.a) / 255.0 * opacity)
-                            .clamp(0.0, 255.0)
-                            .round() as u8
-                    })
+                    .map(|blur| (f32::from(blur) * opacity).clamp(0.0, 255.0).round() as u8)
                     .collect::<Vec<_>>()
             }
         }
@@ -1716,12 +3968,31 @@ fn rasterize_vector_appearance_local_impl(
         raster_alpha(&to_contours(&appearance.clip_mask))
     };
 
+    let effective_gradient = appearance
+        .fill_gradient
+        .as_ref()
+        .cloned()
+        .map(|mut gradient| {
+            gradient.transform = Affine::compose(appearance.field_transform, gradient.transform);
+            gradient
+        });
     let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
-    for (index, out) in rgba.chunks_exact_mut(4).enumerate() {
+    for (index, out) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (index % width as usize) as f32;
+        let y = (index / width as usize) as f32;
+        let local = Vec2::new(
+            local_min.x + (x + 0.5) / pixels_per_unit,
+            local_min.y + (y + 0.5) / pixels_per_unit,
+        );
+        let paint = effective_gradient
+            .as_ref()
+            .map(|gradient| gradient.sample(local))
+            .unwrap_or(fill);
         let visible =
             (u32::from(255 - erase_alpha[index]) * u32::from(clip_alpha[index]) + 127) / 255;
-        let alpha = ((u32::from(material_alpha[index]) * visible + 127) / 255) as u8;
-        out.copy_from_slice(&[fill.r, fill.g, fill.b, alpha]);
+        let alpha =
+            (u32::from(material_alpha[index]) * visible * u32::from(paint.a) + 32_512) / 65_025;
+        out.copy_from_slice(&[paint.r, paint.g, paint.b, alpha.min(255) as u8]);
     }
     Some(RasterizedVectorAppearance {
         rgba,
@@ -1732,7 +4003,7 @@ fn rasterize_vector_appearance_local_impl(
     })
 }
 
-fn rasterize_vector_body_local(
+pub fn rasterize_vector_body_local(
     vector: &VectorAsset,
     appearance: &VectorAppearance,
     pixels_per_unit: f32,
@@ -1799,7 +4070,11 @@ fn rasterize_vector_body_local(
             width,
             height,
         );
-        rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect()
     };
     let body_alpha = raster_alpha(&contours(&vector.paths, Affine::IDENTITY));
     let clip_alpha = if appearance.clip_mask.is_empty() {
@@ -1815,12 +4090,30 @@ fn rasterize_vector_body_local(
             appearance.field_transform,
         ))
     };
+    let effective_gradient = appearance
+        .fill_gradient
+        .as_ref()
+        .cloned()
+        .map(|mut gradient| {
+            gradient.transform = Affine::compose(appearance.field_transform, gradient.transform);
+            gradient
+        });
     let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
-    for (index, out) in rgba.chunks_exact_mut(4).enumerate() {
+    for (index, out) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (index % width as usize) as f32;
+        let y = (index / width as usize) as f32;
+        let local = Vec2::new(
+            local_min.x + (x + 0.5) / pixels_per_unit,
+            local_min.y + (y + 0.5) / pixels_per_unit,
+        );
+        let paint = effective_gradient
+            .as_ref()
+            .map(|gradient| gradient.sample(local))
+            .unwrap_or(fill);
         let visible =
             (u32::from(clip_alpha[index]) * u32::from(255 - erase_alpha[index]) + 127) / 255;
-        let alpha = (u32::from(body_alpha[index]) * visible * u32::from(fill.a) + 32_512) / 65_025;
-        out.copy_from_slice(&[fill.r, fill.g, fill.b, alpha.min(255) as u8]);
+        let alpha = (u32::from(body_alpha[index]) * visible * u32::from(paint.a) + 32_512) / 65_025;
+        out.copy_from_slice(&[paint.r, paint.g, paint.b, alpha.min(255) as u8]);
     }
     Some(RasterizedVectorAppearance {
         rgba,
@@ -1831,17 +4124,49 @@ fn rasterize_vector_body_local(
     })
 }
 
+/// Conservative finite support of the same box filters used by placement FX.
+pub fn placement_blur_support(radius: f32, quality: u8) -> f32 {
+    if radius <= 0.5 {
+        return radius.max(0.0);
+    }
+    let support: usize =
+        gaussian_box_radii((radius / 3.5).max(0.45), usize::from(quality.clamp(1, 15)))
+            .iter()
+            .sum();
+    radius.max(support as f32)
+}
+
 fn gaussian_blur_alpha(source: &[u8], width: u32, height: u32, support_radius: f32) -> Vec<u8> {
-    if source.is_empty() || support_radius <= 0.5 {
+    gaussian_blur_alpha_xy(source, width, height, support_radius, support_radius, 3)
+}
+
+fn gaussian_blur_alpha_xy(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    support_radius_x: f32,
+    support_radius_y: f32,
+    quality: u8,
+) -> Vec<u8> {
+    if source.is_empty() || (support_radius_x <= 0.5 && support_radius_y <= 0.5) {
         return source.to_vec();
     }
-    let sigma = (support_radius / 3.5).max(0.45);
-    let radii = gaussian_box_radii(sigma, 3);
+    let passes = usize::from(quality.clamp(1, 15));
+    let radii_x = if support_radius_x <= 0.5 {
+        vec![0; passes]
+    } else {
+        gaussian_box_radii((support_radius_x / 3.5).max(0.45), passes)
+    };
+    let radii_y = if support_radius_y <= 0.5 {
+        vec![0; passes]
+    } else {
+        gaussian_box_radii((support_radius_y / 3.5).max(0.45), passes)
+    };
     let mut current: Vec<f32> = source.iter().map(|value| f32::from(*value)).collect();
     let mut scratch = vec![0.0f32; current.len()];
-    for radius in radii {
-        box_blur_horizontal_zero(&current, &mut scratch, width, height, radius);
-        box_blur_vertical_zero(&scratch, &mut current, width, height, radius);
+    for (radius_x, radius_y) in radii_x.into_iter().zip(radii_y) {
+        box_blur_horizontal_zero(&current, &mut scratch, width, height, radius_x);
+        box_blur_vertical_zero(&scratch, &mut current, width, height, radius_y);
     }
     current
         .into_iter()
@@ -1946,18 +4271,44 @@ fn rasterize_vector(
     buffer: &mut [u8],
     w: u32,
     h: u32,
+    cache: Option<&FrameRasterCache>,
 ) {
     if let Some(appearance) = appearance {
+        let appearance_tile = |ppu: f32, halo: bool| {
+            let build = || {
+                if halo {
+                    rasterize_vector_halo_local(v, appearance, ppu)
+                } else {
+                    rasterize_vector_body_local(v, appearance, ppu)
+                }
+            };
+            match cache {
+                Some(cache) => cache.appearance(
+                    AppearanceTileKey {
+                        asset_id: v.asset_id,
+                        scale_bits: ppu.to_bits(),
+                        halo,
+                    },
+                    build,
+                ),
+                None => build().map(Arc::new),
+            }
+        };
         if matches!(appearance.material, VectorMaterial::SoftHalo { .. }) {
             let field_transform = Affine::compose(t, appearance.field_transform);
             let pixels_per_unit = field_transform.uniform_scale().clamp(1.0, 4.0);
-            if let Some(tile) = rasterize_vector_halo_local(v, appearance, pixels_per_unit) {
+            if let Some(tile) = appearance_tile(pixels_per_unit, true) {
                 composite_appearance_tile(&tile, field_transform, buffer, w, h);
             }
         }
         let body_ppu = t.uniform_scale().clamp(1.0, 4.0);
-        if let Some(body) = rasterize_vector_body_local(v, appearance, body_ppu) {
+        if let Some(body) = appearance_tile(body_ppu, false) {
             composite_appearance_tile(&body, t, buffer, w, h);
+        }
+        if let Some(stroke) = &v.stroke {
+            for path in &v.paths {
+                fill_stroke(path, stroke, t, buffer, w, h);
+            }
         }
         return;
     }
@@ -1975,20 +4326,31 @@ fn rasterize_vector(
             .collect();
         scanline_fill_multi(&contours, fill, buffer, w, h);
     }
-    for path in &v.paths {
-        let polyline_local = flatten_path(path, FLATTEN_SAMPLES);
-        if polyline_local.len() < 2 {
-            continue;
+    if let Some(stroke) = &v.stroke {
+        for path in &v.paths {
+            fill_stroke(path, stroke, t, buffer, w, h);
         }
-        let world: Vec<Vec2> = polyline_local.iter().map(|p| t.apply(*p)).collect();
+    }
+}
 
-        if let Some(stroke) = &v.stroke {
-            let half = (stroke.width * 0.5 * t.uniform_scale()).max(0.5);
-            let outline = brush_outline(&world, half, 8);
-            if outline.len() >= 3 {
-                scanline_fill(&outline, stroke.color, buffer, w, h);
-            }
-        }
+/// Strokes `path` placed by `t`, with its ends and corners.
+fn fill_stroke(
+    path: &crate::v2::Path,
+    stroke: &crate::v2::Stroke,
+    t: Affine,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+) {
+    let local = flatten_path(path, FLATTEN_SAMPLES);
+    if local.len() < 2 {
+        return;
+    }
+    let world: Vec<Vec2> = local.iter().map(|point| t.apply(*point)).collect();
+    let half = stroke.width * 0.5 * t.uniform_scale();
+    let polygons = crate::geom::stroke_polygons(&world, path.closed, half, stroke.cap, stroke.join);
+    if !polygons.is_empty() {
+        scanline_fill_multi(&polygons, stroke.color, buffer, w, h);
     }
 }
 
@@ -2051,36 +4413,42 @@ fn sample_tile_bilinear(tile: &RasterizedVectorAppearance, x: f32, y: f32) -> Op
     if x < -0.5 || y < -0.5 || x > tile.width as f32 - 0.5 || y > tile.height as f32 - 0.5 {
         return None;
     }
-    let x0 = x.floor().clamp(0.0, tile.width.saturating_sub(1) as f32) as u32;
-    let y0 = y.floor().clamp(0.0, tile.height.saturating_sub(1) as f32) as u32;
-    let x1 = (x0 + 1).min(tile.width - 1);
-    let y1 = (y0 + 1).min(tile.height - 1);
-    let fx = (x - x.floor()).clamp(0.0, 1.0);
-    let fy = (y - y.floor()).clamp(0.0, 1.0);
-    let sample = |sx: u32, sy: u32| -> [u8; 4] {
-        let index = ((sy * tile.width + sx) * 4) as usize;
-        [
-            tile.rgba[index],
-            tile.rgba[index + 1],
-            tile.rgba[index + 2],
-            tile.rgba[index + 3],
-        ]
-    };
-    let a = sample(x0, y0);
-    let b = sample(x1, y0);
-    let c = sample(x0, y1);
-    let d = sample(x1, y1);
-    let lerp = |p: u8, q: u8, t: f32| f32::from(p) + (f32::from(q) - f32::from(p)) * t;
+    let floor_x = x.floor();
+    let floor_y = y.floor();
+    let x0 = floor_x.clamp(0.0, tile.width.saturating_sub(1) as f32) as usize;
+    let y0 = floor_y.clamp(0.0, tile.height.saturating_sub(1) as f32) as usize;
+    let x1 = (x0 + 1).min(tile.width as usize - 1);
+    let y1 = (y0 + 1).min(tile.height as usize - 1);
+    let fx = (x - floor_x).clamp(0.0, 1.0);
+    let fy = (y - floor_y).clamp(0.0, 1.0);
+    let pixels = tile.rgba.as_chunks::<4>().0;
+    let row0 = y0 * tile.width as usize;
+    let row1 = y1 * tile.width as usize;
+    let [a, b, c, d] = [
+        pixels[row0 + x0],
+        pixels[row0 + x1],
+        pixels[row1 + x0],
+        pixels[row1 + x1],
+    ];
+    let lerp = |p: u8, q: u8| -> f32 { f32::from(p) + (f32::from(q) - f32::from(p)) * fx };
     let channel = |index: usize| {
-        let top = lerp(a[index], b[index], fx);
-        let bottom = lerp(c[index], d[index], fx);
-        (top + (bottom - top) * fy).clamp(0.0, 255.0).round() as u8
+        let top = lerp(a[index], b[index]);
+        let bottom = lerp(c[index], d[index]);
+        let value = top + (bottom - top) * fy;
+        // Interpolated channels are nonnegative. Subtracting the truncated
+        // byte preserves exact half-up rounding without a floating round call.
+        let lower = value as u8;
+        lower.saturating_add(u8::from(value - f32::from(lower) >= 0.5))
     };
+    let alpha = channel(3);
+    if alpha == 0 {
+        return None;
+    }
     Some(Rgba {
         r: channel(0),
         g: channel(1),
         b: channel(2),
-        a: channel(3),
+        a: alpha,
     })
 }
 
@@ -2136,10 +4504,6 @@ fn rasterize_bitmap(b: &BitmapAsset, t: Affine, buffer: &mut [u8], w: u32, h: u3
             );
         }
     }
-}
-
-fn scanline_fill(polygon: &[Vec2], color: Rgba, buffer: &mut [u8], w: u32, h: u32) {
-    scanline_fill_multi(&[polygon.to_vec()], color, buffer, w, h);
 }
 
 fn scanline_fill_multi(polygons: &[Vec<Vec2>], color: Rgba, buffer: &mut [u8], w: u32, h: u32) {
@@ -2291,6 +4655,15 @@ fn paint_span(buffer: &mut [u8], w: u32, yi: i32, x0: f32, x1: f32, color: Rgba)
     if xi0 > xi1 {
         return;
     }
+    if color.a == 255 {
+        let row = yi as usize * w as usize;
+        let start = (row + xi0 as usize) * 4;
+        let end = (row + xi1 as usize + 1) * 4;
+        for pixel in buffer[start..end].as_chunks_mut::<4>().0 {
+            *pixel = [color.r, color.g, color.b, 255];
+        }
+        return;
+    }
     for xi in xi0..=xi1 {
         if xi < 0 || xi >= w as i32 {
             continue;
@@ -2333,23 +4706,28 @@ fn blend_pixel(buffer: &mut [u8], idx: usize, c: Rgba) {
     buffer[idx + 3] = ((out_a_numerator + 127) / 255) as u8;
 }
 
-// (Affine moved to crate::transform РІР‚вЂќ shared with the editor / player
+// (Affine moved to crate::transform — shared with the editor / player
 // renderers so q0rg parent transforms compose identically across all
 // three rasterise/draw paths.)
 
 #[cfg(test)]
 mod resolver_tests {
     use super::*;
-    use crate::v2::{Anchor, Layer, Path as VPath, Placement, ProjectMeta, Q0rg, Tween};
+    use crate::v2::{
+        Anchor, GradientFill, GradientKind, GradientStop, Layer, Path as VPath, Placement,
+        ProjectMeta, Q0rg, Tween, VectorAppearance, VectorMaterial,
+    };
 
     #[test]
     fn tween_interpolates_alpha_and_filters_with_the_same_progress() {
         let layer = crate::v2::Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "fx tween".to_string(),
             explicit_keyframes: Vec::new(),
             placements: vec![
                 Placement {
+                    pivot: None,
                     instance_id: 0,
                     frame: 0,
                     target: Target::Asset(1),
@@ -2358,6 +4736,7 @@ mod resolver_tests {
                     fx: PlacementFx::default(),
                 },
                 Placement {
+                    pivot: None,
                     instance_id: 0,
                     frame: 10,
                     target: Target::Asset(1),
@@ -2368,7 +4747,11 @@ mod resolver_tests {
                     tween: Tween::None,
                     fx: PlacementFx {
                         opacity: 0.0,
-                        blur: Some(crate::v2::BlurFx { radius: 20.0 }),
+                        blur: Some(crate::v2::BlurFx {
+                            radius_x: 20.0,
+                            radius_y: 20.0,
+                            quality: 3,
+                        }),
                         glow: Some(crate::v2::GlowFx {
                             color: Rgba {
                                 r: 255,
@@ -2376,8 +4759,10 @@ mod resolver_tests {
                                 b: 0,
                                 a: 255,
                             },
-                            radius: 12.0,
+                            radius_x: 12.0,
+                            radius_y: 12.0,
                             strength: 2.0,
+                            quality: 3,
                         }),
                         ..Default::default()
                     },
@@ -2393,7 +4778,9 @@ mod resolver_tests {
         assert_eq!(middle.len(), 1);
         assert!((middle[0].transform.tx - 50.0).abs() < 1.0e-5);
         assert!((middle[0].fx.opacity - 0.5).abs() < 1.0e-5);
-        assert!((middle[0].fx.blur.expect("blur fades in").radius - 10.0).abs() < 1.0e-5);
+        let middle_blur = middle[0].fx.blur.expect("blur fades in");
+        assert!((middle_blur.radius_x - 10.0).abs() < 1.0e-5);
+        assert!((middle_blur.radius_y - 10.0).abs() < 1.0e-5);
         assert!((middle[0].fx.glow.expect("glow fades in").strength - 1.0).abs() < 1.0e-5);
 
         let end = active_placement_states_at(&layer, 10);
@@ -2409,6 +4796,12 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 100,
                 stage_height: 100,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: Vec::new(),
@@ -2424,10 +4817,12 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "Art".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![
                         Placement {
+                            pivot: None,
                             instance_id: 0,
                             frame: 0,
                             target: Target::Asset(1),
@@ -2436,13 +4831,18 @@ mod resolver_tests {
                             fx: PlacementFx::default(),
                         },
                         Placement {
+                            pivot: None,
                             instance_id: 0,
                             frame: 10,
                             target: Target::Asset(1),
                             transform: Transform2D::IDENTITY,
                             tween: Tween::None,
                             fx: PlacementFx {
-                                blur: Some(crate::v2::BlurFx { radius: 8.0 }),
+                                blur: Some(crate::v2::BlurFx {
+                                    radius_x: 8.0,
+                                    radius_y: 8.0,
+                                    quality: 3,
+                                }),
                                 ..Default::default()
                             },
                         },
@@ -2459,6 +4859,7 @@ mod resolver_tests {
     #[test]
     fn local_fx_raster_crops_to_the_placement_and_matches_full_frame_pixels() {
         let placement = Placement {
+            pivot: None,
             instance_id: 0,
             frame: 0,
             target: Target::Asset(1),
@@ -2469,7 +4870,11 @@ mod resolver_tests {
             },
             tween: Tween::None,
             fx: PlacementFx {
-                blur: Some(crate::v2::BlurFx { radius: 6.0 }),
+                blur: Some(crate::v2::BlurFx {
+                    radius_x: 6.0,
+                    radius_y: 6.0,
+                    quality: 3,
+                }),
                 glow: Some(crate::v2::GlowFx {
                     color: Rgba {
                         r: 255,
@@ -2477,8 +4882,10 @@ mod resolver_tests {
                         b: 10,
                         a: 255,
                     },
-                    radius: 8.0,
+                    radius_x: 8.0,
+                    radius_y: 8.0,
                     strength: 1.0,
+                    quality: 3,
                 }),
                 ..Default::default()
             },
@@ -2489,6 +4896,12 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 400,
                 stage_height: 300,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(VectorAsset {
@@ -2538,6 +4951,7 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "Art".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![placement.clone()],
@@ -2577,6 +4991,7 @@ mod resolver_tests {
     #[test]
     fn outer_fx_raster_contains_shadow_but_not_the_vector_body() {
         let placement = Placement {
+            pivot: None,
             instance_id: 0,
             frame: 0,
             target: Target::Asset(1),
@@ -2588,6 +5003,7 @@ mod resolver_tests {
             tween: Tween::None,
             fx: PlacementFx {
                 shadow: Some(crate::v2::DropShadowFx {
+                    quality: 3,
                     color: Rgba {
                         r: 240,
                         g: 20,
@@ -2608,6 +5024,12 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 200,
                 stage_height: 150,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(VectorAsset {
@@ -2633,6 +5055,7 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "Art".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![placement.clone()],
@@ -2709,7 +5132,11 @@ mod resolver_tests {
             width,
             height,
             PlacementFx {
-                blur: Some(crate::v2::BlurFx { radius: 4.0 }),
+                blur: Some(crate::v2::BlurFx {
+                    radius_x: 4.0,
+                    radius_y: 4.0,
+                    quality: 3,
+                }),
                 ..Default::default()
             },
             1.0,
@@ -2750,10 +5177,13 @@ mod resolver_tests {
                         b: 0,
                         a: 255,
                     },
-                    radius: 7.0,
+                    radius_x: 7.0,
+                    radius_y: 7.0,
                     strength: 1.0,
+                    quality: 3,
                 }),
                 shadow: Some(crate::v2::DropShadowFx {
+                    quality: 3,
                     color: Rgba {
                         r: 0,
                         g: 0,
@@ -2817,6 +5247,7 @@ mod resolver_tests {
 
     fn placement(frame: u16, asset: u16, tx: f32, tween: Tween) -> Placement {
         Placement {
+            pivot: None,
             instance_id: 0,
             frame,
             target: Target::Asset(asset),
@@ -2833,6 +5264,7 @@ mod resolver_tests {
     fn raster_resolver_uses_complete_layer_keyframes() {
         let layer = Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "layer".into(),
             explicit_keyframes: Vec::new(),
             placements: vec![
@@ -2861,6 +5293,7 @@ mod resolver_tests {
     fn raster_resolver_stops_at_blank_keyframe() {
         let layer = Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "layer".into(),
             explicit_keyframes: vec![2],
             placements: vec![
@@ -2879,6 +5312,7 @@ mod resolver_tests {
     fn raster_resolver_keeps_duplicate_instances_and_tweens_by_order() {
         let layer = Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "layer".into(),
             explicit_keyframes: Vec::new(),
             placements: vec![
@@ -2892,6 +5326,115 @@ mod resolver_tests {
         assert_eq!(active.len(), 2);
         assert!((active[0].1.tx - 5.0).abs() < 1.0e-5);
         assert!((active[1].1.tx - 150.0).abs() < 1.0e-5);
+    }
+
+    fn active_placement_states_reference(layer: &Layer, frame: u16) -> Vec<ActivePlacementState> {
+        let Some(keyframe) = layer
+            .keyframe_frames()
+            .into_iter()
+            .filter(|candidate| *candidate <= frame)
+            .max()
+        else {
+            return Vec::new();
+        };
+        let source_indices: Vec<usize> = layer
+            .placements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, placement)| (placement.frame == keyframe).then_some(index))
+            .collect();
+        source_indices
+            .iter()
+            .enumerate()
+            .map(|(source_order, index)| {
+                let placement = &layer.placements[*index];
+                let (transform, fx) = match placement.tween.to_frame() {
+                    Some(to_frame)
+                        if to_frame > keyframe
+                            && frame >= keyframe
+                            && !placement.tween.is_shape() =>
+                    {
+                        let occurrence = source_indices[..source_order]
+                            .iter()
+                            .filter(|candidate| {
+                                layer.placements[**candidate].target == placement.target
+                            })
+                            .count();
+                        let target = layer
+                            .placements
+                            .iter()
+                            .filter(|candidate| {
+                                candidate.frame == to_frame && candidate.target == placement.target
+                            })
+                            .nth(occurrence);
+                        let denominator = f32::from(to_frame - keyframe);
+                        let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
+                        let t = placement.tween.easing().sample(raw_t);
+                        let target_fx =
+                            target.map(|candidate| candidate.fx).unwrap_or(placement.fx);
+                        (
+                            crate::motion_tween::interpolate(
+                                placement,
+                                target.unwrap_or(placement),
+                                t,
+                            ),
+                            placement.fx.lerp_to(target_fx, t),
+                        )
+                    }
+                    Some(_) | None => (placement.transform, placement.fx),
+                };
+                ActivePlacementState {
+                    index: *index,
+                    playback_start_frame: crate::v2::placement_playback_start_frames(layer)[*index],
+                    transform,
+                    fx,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optimized_active_resolver_matches_previous_semantics() {
+        let make = |frame, target, tx, tween| Placement {
+            pivot: None,
+            instance_id: 0,
+            frame,
+            target,
+            transform: Transform2D {
+                tx,
+                ..Transform2D::IDENTITY
+            },
+            tween,
+            fx: PlacementFx {
+                opacity: (1.0 - tx.abs() * 0.001).clamp(0.1, 1.0),
+                ..PlacementFx::default()
+            },
+        };
+        let layer = Layer {
+            layer_id: 9,
+            timeline_frame_count: None,
+            name: "resolver".into(),
+            explicit_keyframes: vec![0, 7, 13],
+            placements: vec![
+                make(0, Target::Asset(1), 0.0, Tween::Linear { to_frame: 6 }),
+                make(0, Target::Asset(1), 100.0, Tween::Linear { to_frame: 6 }),
+                make(0, Target::Q0rg(2), 30.0, Tween::Linear { to_frame: 6 }),
+                make(6, Target::Asset(1), 60.0, Tween::None),
+                make(6, Target::Asset(1), 160.0, Tween::None),
+                make(6, Target::Q0rg(2), 90.0, Tween::None),
+                make(10, Target::Asset(3), 12.0, Tween::Linear { to_frame: 12 }),
+                make(12, Target::Asset(3), 44.0, Tween::None),
+                // Backward/degenerate tween destinations must keep source state.
+                make(13, Target::Asset(4), 77.0, Tween::Linear { to_frame: 12 }),
+            ],
+        };
+        for frame in 0..=16 {
+            assert_eq!(
+                active_placement_states_at(&layer, frame),
+                active_placement_states_reference(&layer, frame),
+                "resolver semantics changed at frame {frame}",
+            );
+        }
     }
 
     #[test]
@@ -2935,6 +5478,79 @@ mod resolver_tests {
             .collect(),
             closed: true,
         }
+    }
+
+    #[test]
+    fn gradient_raster_preserves_color_and_per_stop_alpha() {
+        let vector = VectorAsset {
+            asset_id: 1,
+            paths: vec![rectangle_path(0.0, 0.0, 10.0, 10.0)],
+            fill: Some(Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            }),
+            stroke: None,
+        };
+        let mut appearance = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: Vec::new(),
+            clip_mask: Vec::new(),
+            field_transform: Affine::IDENTITY,
+            fill_gradient: Some(GradientFill {
+                kind: GradientKind::Linear,
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Rgba {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 0,
+                        },
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Rgba {
+                            r: 0,
+                            g: 0,
+                            b: 255,
+                            a: 255,
+                        },
+                    },
+                ],
+                transform: Affine {
+                    a11: 5.0,
+                    a12: 0.0,
+                    a21: 0.0,
+                    a22: 5.0,
+                    tx: 5.0,
+                    ty: 5.0,
+                },
+            }),
+        };
+        let linear = rasterize_vector_body_local(&vector, &appearance, 4.0).unwrap();
+        let left = appearance_pixel(&linear, Vec2::new(1.0, 5.0));
+        let middle = appearance_pixel(&linear, Vec2::new(5.0, 5.0));
+        let right = appearance_pixel(&linear, Vec2::new(9.0, 5.0));
+        assert!(left[0] > left[2] && left[3] < middle[3]);
+        assert!((100..=155).contains(&middle[3]), "middle alpha={middle:?}");
+        assert!(right[2] > right[0] && right[3] > middle[3]);
+
+        appearance.fill_gradient.as_mut().unwrap().kind = GradientKind::Radial;
+        let radial = rasterize_vector_body_local(&vector, &appearance, 4.0).unwrap();
+        let center = appearance_pixel(&radial, Vec2::new(5.0, 5.0));
+        let edge = appearance_pixel(&radial, Vec2::new(9.5, 5.0));
+        assert!(
+            center[3] < 20,
+            "radial center should use transparent first stop: {center:?}"
+        );
+        assert!(
+            edge[3] > 200,
+            "radial edge should approach opaque last stop: {edge:?}"
+        );
     }
 
     #[test]
@@ -3011,6 +5627,7 @@ mod resolver_tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let tile =
             rasterize_vector_appearance_local(&vector, &appearance, 4.0).expect("appearance tile");
@@ -3029,7 +5646,13 @@ mod resolver_tests {
         );
         let edge = appearance_pixel(&tile, Vec2::new(-1.0, 10.0));
         assert!(edge[3] > 0 && edge[3] < 255);
-        for pixel in tile.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0) {
+        for pixel in tile
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[3] > 0)
+        {
             assert_eq!(&pixel[..3], &[fill.r, fill.g, fill.b]);
         }
     }
@@ -3056,6 +5679,7 @@ mod resolver_tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let tile = rasterize_vector_halo_local(&vector, &appearance, 4.0).expect("halo tile");
         assert!(
@@ -3114,6 +5738,7 @@ mod resolver_tests {
             material_source: vec![source_path.clone()],
             clip_mask: Vec::new(),
             field_transform: Affine::IDENTITY,
+            fill_gradient: None,
         };
         let shear = Affine {
             a11: 1.0,
@@ -3140,6 +5765,7 @@ mod resolver_tests {
         let wrong_reblur = VectorAppearance {
             field_transform: Affine::IDENTITY,
             material_source: vec![map_path(&source_path, shear)],
+            fill_gradient: None,
             ..base.clone()
         };
         let wrong_tile = rasterize_vector_halo_local(&vector, &wrong_reblur, 4.0).unwrap();
@@ -3210,6 +5836,7 @@ mod resolver_tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let left_appearance = VectorAppearance {
             material,
@@ -3217,6 +5844,7 @@ mod resolver_tests {
             material_source: vec![original_path.clone()],
             clip_mask: vec![rectangle_path(-20.0, -20.0, 10.0, 40.0)],
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let right_appearance = VectorAppearance {
             material,
@@ -3224,6 +5852,7 @@ mod resolver_tests {
             material_source: vec![original_path],
             clip_mask: vec![rectangle_path(10.0, -20.0, 40.0, 40.0)],
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
 
         let whole_tile = rasterize_vector_appearance_local(&original, &whole, 4.0).unwrap();
@@ -3290,6 +5919,7 @@ mod resolver_tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let fragment = VectorAppearance {
             material: whole.material,
@@ -3297,6 +5927,7 @@ mod resolver_tests {
             material_source: vec![source_path],
             clip_mask: vec![rectangle_path(-10.0, 120.0, 20.0, 180.0)],
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let whole_tile = rasterize_vector_halo_local(&vector, &whole, 4.0).unwrap();
         let fragment_tile = rasterize_vector_halo_local(&vector, &fragment, 4.0).unwrap();
@@ -3341,6 +5972,7 @@ mod resolver_tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: crate::transform::Affine::IDENTITY,
+            fill_gradient: None,
         };
         let tile =
             rasterize_vector_appearance_local(&vector, &appearance, 4.0).expect("appearance tile");
@@ -3376,6 +6008,7 @@ mod resolver_tests {
                 material_source: Vec::new(),
                 clip_mask: Vec::new(),
                 field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
         let project = ProjectV2 {
@@ -3384,6 +6017,12 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(vector)],
@@ -3400,9 +6039,11 @@ mod resolver_tests {
                     script: String::new(),
                     layers: vec![Layer {
                         layer_id: 1,
+                        timeline_frame_count: None,
                         name: "instance".into(),
                         explicit_keyframes: Vec::new(),
                         placements: vec![Placement {
+                            pivot: None,
                             instance_id: 0,
                             frame: 0,
                             target: Target::Q0rg(2),
@@ -3425,9 +6066,11 @@ mod resolver_tests {
                     script: String::new(),
                     layers: vec![Layer {
                         layer_id: 1,
+                        timeline_frame_count: None,
                         name: "art".into(),
                         explicit_keyframes: Vec::new(),
                         placements: vec![Placement {
+                            pivot: None,
                             instance_id: 0,
                             frame: 0,
                             target: Target::Asset(1),
@@ -3452,6 +6095,17 @@ mod resolver_tests {
             alpha(18, 25) > 0,
             "transformed halo must survive q0rg nesting"
         );
+
+        // The export cache must retain alpha and masks at different scales,
+        // and a held drawing can safely reuse both of its material tiles.
+        let sequence = FrameRasterizer::new(&project);
+        for (width, height) in [(64, 64), (80, 92), (64, 64)] {
+            assert_eq!(
+                sequence.render_scaled(1, 0, width, height, 1, [0; 4]),
+                rasterize_q0rg_frame_scaled(&project, 1, 0, width, height, 1, [0; 4]),
+            );
+        }
+        assert_eq!(sequence.cache.appearances.lock().unwrap().entries.len(), 4);
     }
 
     #[test]
@@ -3464,13 +6118,19 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 2,
                 stage_height: 2,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Bitmap(BitmapAsset {
                 asset_id: 1,
                 width: 2,
                 height: 2,
-                rgba: [255, 0, 0, 255].repeat(4),
+                rgba: [255, 0, 0, 255].repeat(4).into(),
             })],
             asset_names: std::collections::HashMap::new(),
             asset_appearances: std::collections::HashMap::new(),
@@ -3484,6 +6144,7 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![placement(0, 1, 0.0, Tween::None)],
@@ -3505,13 +6166,19 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 2,
                 stage_height: 2,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Bitmap(BitmapAsset {
                 asset_id: 1,
                 width: 2,
                 height: 2,
-                rgba: [255, 0, 0, 255].repeat(4),
+                rgba: [255, 0, 0, 255].repeat(4).into(),
             })],
             asset_names: std::collections::HashMap::new(),
             asset_appearances: std::collections::HashMap::new(),
@@ -3525,6 +6192,7 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![placement(0, 1, 0.0, Tween::None)],
@@ -3535,6 +6203,41 @@ mod resolver_tests {
         let visible = rasterize_q0rg_frame(&project, 1, 0, 2, 2, 1, [0, 0, 0, 0]);
         assert_eq!(&visible[..4], &[255, 0, 0, 255]);
 
+        let mut with_fx = project.clone();
+        with_fx.meta.stage_width = 16;
+        with_fx.meta.stage_height = 16;
+        with_fx.q0rgs[0].layers[0].placements[0].transform.tx = 4.0;
+        with_fx.q0rgs[0].layers[0].placements[0].transform.ty = 4.0;
+        let overlapping = with_fx.q0rgs[0].layers[0].placements[0].clone();
+        with_fx.q0rgs[0].layers[0].placements.push(overlapping);
+        let fx = &mut with_fx
+            .layer_metadata
+            .entry(LayerKey::new(1, 1))
+            .or_default()
+            .fx;
+        fx.filters.opacity = 0.5;
+        fx.outline = Some(crate::v2::Outline2d {
+            width: 2.0,
+            color: Rgba {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255,
+            },
+        });
+        let saved = crate::v2::write(&with_fx).unwrap();
+        let restored = crate::v2::parse(&saved).unwrap();
+        assert_eq!(restored.layer_metadata, with_fx.layer_metadata);
+        for zoom in [1u32, 2] {
+            let size = 16 * zoom;
+            let pixels = rasterize_q0rg_frame_scaled(&restored, 1, 0, size, size, 1, [0; 4]);
+            let pixel = |x, y| &pixels[((y * size + x) * 4) as usize..][..4];
+            let edge = 4 * zoom;
+            assert_eq!(pixel(edge, edge), &[255, 0, 0, 128]);
+            assert_eq!(pixel(edge - 2, edge), &[0, 0, 255, 128]);
+            assert_eq!(pixel(edge - 3, edge), &[0, 0, 0, 0]);
+        }
+
         project.layer_metadata.insert(
             LayerKey::new(1, 1),
             LayerMetadata {
@@ -3543,7 +6246,41 @@ mod resolver_tests {
             },
         );
         let hidden = rasterize_q0rg_frame(&project, 1, 0, 2, 2, 1, [0, 0, 0, 0]);
-        assert!(hidden.chunks_exact(4).all(|pixel| pixel[3] == 0));
+        assert!(hidden.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0));
+    }
+
+    #[test]
+    fn outline_covers_antialiased_silhouette_without_tinting_translucent_body() {
+        let alpha = [0, 0, 128, 255, 255, 0, 0, 96, 96, 96, 0, 0];
+        let width = alpha.len();
+        let source: Vec<_> = alpha
+            .repeat(3)
+            .into_iter()
+            .flat_map(|a| [0, 0, 0, a])
+            .collect();
+        let mut output = vec![255; source.len()];
+        let outline = crate::v2::Outline2d {
+            width: 2.0,
+            color: Rgba {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+        };
+        apply_visual_fx(
+            &mut output,
+            &source,
+            width as u32,
+            3,
+            PlacementFx::default(),
+            Some(outline),
+        );
+        let pixel = |x: usize| &output[(width + x) * 4..(width + x + 1) * 4];
+        assert_eq!(pixel(1), &[255, 0, 0, 255]);
+        assert_eq!(pixel(2), &[127, 0, 0, 255]);
+        assert_eq!(pixel(3), &[0, 0, 0, 255]);
+        assert_eq!(pixel(8), &[159, 159, 159, 255]);
     }
 
     #[test]
@@ -3648,6 +6385,12 @@ mod resolver_tests {
                 fps: 24,
                 stage_width: 32,
                 stage_height: 16,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![vector, rig],
@@ -3663,9 +6406,11 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![Placement {
+                        pivot: None,
                         instance_id: 1,
                         frame: 0,
                         target: Target::Asset(1),
@@ -3680,7 +6425,7 @@ mod resolver_tests {
 
         let bounds = |pixels: &[u8]| {
             let mut xs = Vec::new();
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 if pixel[3] != 0 {
                     xs.push((index % 32) as u32);
                 }
@@ -3702,6 +6447,7 @@ mod resolver_tests {
         identity_project.q0rgs[0].layers[0]
             .placements
             .push(Placement {
+                pivot: None,
                 instance_id: 2,
                 frame: 0,
                 target: Target::Asset(1),
@@ -3734,8 +6480,10 @@ mod resolver_tests {
                     b: 0,
                     a: 255,
                 },
-                radius: 2.0,
+                radius_x: 2.0,
+                radius_y: 2.0,
                 strength: 1.0,
+                quality: 3,
             }),
             ..Default::default()
         };
@@ -3766,9 +6514,11 @@ mod resolver_tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "child instance".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 0,
                         target: Target::Q0rg(2),
@@ -3790,5 +6540,384 @@ mod resolver_tests {
             nested_bounds.0 >= 24 && nested_bounds.1 >= 29,
             "parent transform did not compose with child rig: {nested_bounds:?}"
         );
+    }
+    /// Effected placements render into small tiles; the pixels must match
+    /// rendering each one across the whole frame.
+    #[test]
+    fn effected_placements_render_the_same_in_tiles_as_across_the_frame() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| VPath {
+            anchors: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .into_iter()
+                .map(|(x, y)| Anchor {
+                    point: Vec2::new(x, y),
+                    in_handle: None,
+                    out_handle: None,
+                })
+                .collect(),
+            closed: true,
+        };
+        let modes = [
+            BlendMode::Normal,
+            BlendMode::Add,
+            BlendMode::Screen,
+            BlendMode::Multiply,
+        ];
+        let placements = (0..48u16)
+            .map(|index| {
+                let i = f32::from(index);
+                Placement {
+                    pivot: None,
+                    instance_id: u32::from(index),
+                    frame: 0,
+                    target: Target::Asset(1),
+                    transform: Transform2D {
+                        // Some sit across the stage edges.
+                        tx: -20.0 + (i * 37.0) % 440.0,
+                        ty: -15.0 + (i * 53.0) % 330.0,
+                        rotation: i * 0.3,
+                        sx: 0.5 + (i % 5.0) * 0.4,
+                        sy: 0.5 + (i % 3.0) * 0.5,
+                        ..Transform2D::IDENTITY
+                    },
+                    tween: Tween::None,
+                    fx: PlacementFx {
+                        opacity: 0.3 + (i % 7.0) * 0.1,
+                        tint: Some(crate::v2::TintFx {
+                            color: Rgba {
+                                r: (index * 40 % 256) as u8,
+                                g: 200,
+                                b: (index * 90 % 256) as u8,
+                                a: 255,
+                            },
+                            amount: 0.8,
+                        }),
+                        blend_mode: modes[usize::from(index) % modes.len()],
+                        glow: (index % 4 == 0).then_some(crate::v2::GlowFx {
+                            color: Rgba {
+                                r: 255,
+                                g: 230,
+                                b: 80,
+                                a: 255,
+                            },
+                            radius_x: 6.0,
+                            radius_y: 6.0,
+                            strength: 1.0,
+                            quality: 2,
+                        }),
+                        shadow: (index % 5 == 0).then_some(crate::v2::DropShadowFx {
+                            quality: 3,
+                            color: Rgba {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 200,
+                            },
+                            blur_radius: 4.0,
+                            offset_x: 6.0,
+                            offset_y: -5.0,
+                            strength: 1.0,
+                        }),
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        let project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "tiles".to_string(),
+                fps: 24,
+                stage_width: 400,
+                stage_height: 300,
+                background_color: Rgba {
+                    r: 30,
+                    g: 40,
+                    b: 60,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![Asset::Vector(VectorAsset {
+                asset_id: 1,
+                paths: vec![rect(-12.0, -8.0, 12.0, 8.0)],
+                fill: Some(Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                }),
+                stroke: None,
+            })],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Stage".to_string(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "Particles".to_string(),
+                    explicit_keyframes: Vec::new(),
+                    placements,
+                }],
+            }],
+        };
+        let background = [30, 40, 60, 255];
+        let tiled = rasterize_q0rg_frame(&project, 1, 0, 400, 300, 2, background);
+        // Overrides for a timeline that does not exist change nothing drawn
+        // but make every placement take the whole-frame path.
+        let mut unrelated = crate::rig::RigRuntimeOverrides::new();
+        unrelated.insert(999, Vec::new());
+        let whole = rasterize_q0rg_frame_with_rig_overrides(
+            &project, 1, 0, 400, 300, 2, background, &unrelated,
+        );
+        assert_eq!(tiled.len(), whole.len());
+        let differing = tiled
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(whole.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(differing, 0, "{differing} pixels differ");
+    }
+    /// Lights reveal what is under the light layer and leave layers above
+    /// it as drawn.
+    #[test]
+    fn lights_shine_on_layers_under_the_light_layer_only() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| VPath {
+            anchors: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .into_iter()
+                .map(|(x, y)| Anchor {
+                    point: Vec2::new(x, y),
+                    in_handle: None,
+                    out_handle: None,
+                })
+                .collect(),
+            closed: true,
+        };
+        let filled = |asset_id: u16, path: VPath, rgb: [u8; 3]| {
+            Asset::Vector(VectorAsset {
+                asset_id,
+                paths: vec![path],
+                fill: Some(Rgba {
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                    a: 255,
+                }),
+                stroke: None,
+            })
+        };
+        let at_origin = |asset: u16| Placement {
+            pivot: None,
+            instance_id: u32::from(asset),
+            frame: 0,
+            target: Target::Asset(asset),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: Default::default(),
+        };
+        let layer = |layer_id: u16, placements: Vec<Placement>| Layer {
+            layer_id,
+            timeline_frame_count: None,
+            name: format!("layer {layer_id}"),
+            explicit_keyframes: Vec::new(),
+            placements,
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "lights".to_string(),
+                fps: 24,
+                stage_width: 200,
+                stage_height: 100,
+                background_color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                filled(1, rect(0.0, 0.0, 200.0, 100.0), [200, 160, 80]),
+                filled(2, rect(180.0, 0.0, 200.0, 20.0), [255, 0, 0]),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Stage".to_string(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![
+                    layer(1, vec![at_origin(1)]),
+                    layer(2, Vec::new()),
+                    layer(3, vec![at_origin(2)]),
+                ],
+            }],
+        };
+        let setup = project.runtime.lighting.setup_mut(1);
+        setup.layer_id = Some(2);
+        setup.darkness = 1.0;
+        setup.ambient = Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let mut lamp = crate::lighting::Light::new(1, [50.0, 50.0]);
+        lamp.color = Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        lamp.radius = 40.0;
+        lamp.softness = 0.3;
+        lamp.glow = 0.0;
+        setup.lights.push(lamp);
+        let frame = rasterize_q0rg_frame(&project, 1, 0, 200, 100, 1, [0, 0, 0, 255]);
+        let pixel = |x: usize, y: usize| {
+            let index = (y * 200 + x) * 4;
+            [frame[index], frame[index + 1], frame[index + 2]]
+        };
+        assert_eq!(
+            pixel(50, 50),
+            [200, 160, 80],
+            "the lamp shows the art as drawn"
+        );
+        assert_eq!(pixel(150, 80), [0, 0, 0], "darkness hides the rest");
+        assert_eq!(pixel(190, 10), [255, 0, 0], "the layer above stays unlit");
+
+        // Hiding the light layer turns the lights off.
+        project.layer_metadata.insert(
+            crate::v2::LayerKey::new(1, 2),
+            crate::v2::LayerMetadata {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let off = rasterize_q0rg_frame(&project, 1, 0, 200, 100, 1, [0, 0, 0, 255]);
+        let index = (80 * 200 + 150) * 4;
+        assert_eq!(&off[index..index + 3], &[200, 160, 80]);
+    }
+
+    #[test]
+    fn a_hidden_mask_stops_masking_instead_of_hiding_what_it_masks() {
+        let square = |id: u16, min: f32, max: f32, rgba: [u8; 4]| {
+            Asset::Vector(crate::v2::VectorAsset {
+                asset_id: id,
+                paths: vec![VPath {
+                    anchors: [(min, min), (max, min), (max, max), (min, max)]
+                        .into_iter()
+                        .map(|(x, y)| Anchor {
+                            point: Vec2::new(x, y),
+                            in_handle: None,
+                            out_handle: None,
+                        })
+                        .collect(),
+                    closed: true,
+                }],
+                fill: Some(Rgba {
+                    r: rgba[0],
+                    g: rgba[1],
+                    b: rgba[2],
+                    a: rgba[3],
+                }),
+                stroke: None,
+            })
+        };
+        let layer = |layer_id: u16, asset_id: u16| Layer {
+            layer_id,
+            timeline_frame_count: None,
+            name: format!("layer {layer_id}"),
+            explicit_keyframes: Vec::new(),
+            placements: vec![Placement {
+                pivot: None,
+                instance_id: 0,
+                frame: 0,
+                target: Target::Asset(asset_id),
+                transform: Transform2D::IDENTITY,
+                tween: Tween::None,
+                fx: Default::default(),
+            }],
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "mask".into(),
+                fps: 24,
+                stage_width: 40,
+                stage_height: 40,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                square(1, 0.0, 40.0, [220, 20, 20, 255]),
+                square(2, 10.0, 20.0, [0, 0, 255, 255]),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "stage".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![layer(1, 1), layer(2, 2)],
+            }],
+        };
+        project.layer_metadata.insert(
+            crate::v2::LayerKey::new(1, 1),
+            crate::v2::LayerMetadata {
+                mask_layer_id: Some(2),
+                ..Default::default()
+            },
+        );
+        project.layer_metadata.insert(
+            crate::v2::LayerKey::new(1, 2),
+            crate::v2::LayerMetadata {
+                kind: crate::v2::LayerKind::Mask,
+                ..Default::default()
+            },
+        );
+        let pixel = |frame: &[u8], x: usize, y: usize| {
+            let at = (y * 40 + x) * 4;
+            [frame[at], frame[at + 1], frame[at + 2]]
+        };
+        let masked = rasterize_q0rg_frame(&project, 1, 0, 40, 40, 1, [255, 255, 255, 255]);
+        assert_eq!(pixel(&masked, 15, 15), [220, 20, 20], "inside the mask");
+        assert_eq!(
+            pixel(&masked, 4, 4),
+            [255, 255, 255],
+            "cut away outside the mask"
+        );
+
+        project
+            .layer_metadata
+            .get_mut(&crate::v2::LayerKey::new(1, 2))
+            .unwrap()
+            .hidden = true;
+        let unmasked = rasterize_q0rg_frame(&project, 1, 0, 40, 40, 1, [255, 255, 255, 255]);
+        assert_eq!(
+            pixel(&unmasked, 4, 4),
+            [220, 20, 20],
+            "a hidden mask cuts nothing"
+        );
+        assert_eq!(pixel(&unmasked, 15, 15), [220, 20, 20]);
     }
 }

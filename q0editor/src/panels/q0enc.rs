@@ -5,6 +5,9 @@ use q0s_format::v2::ProjectV2;
 
 use crate::app::EditorApp;
 use crate::q0enc::{ExportFormat, ImageCodec, JobState, Q0EncState};
+use crate::ui::FitToScreen;
+
+const WINDOW_ID: &str = "q0enc";
 
 pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     if !app.q0enc.open {
@@ -22,20 +25,25 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     let mut cancel_ids = Vec::new();
     let previous_sequence_create_subfolder = app.q0enc.sequence_create_subfolder;
 
-    egui::Window::new("q0enc")
+    crate::dialog::Dialog::new(WINDOW_ID)
         .open(&mut open)
-        .default_size([780.0, 660.0])
-        .min_size([640.0, 500.0])
+        .default_size([780.0, 610.0])
+        .default_pos(ctx.screen_rect().center() - egui::vec2(410.0, 340.0))
+        .min_size([640.0, 400.0])
+        .max_height((ctx.screen_rect().height() - 110.0).max(400.0))
+        .vscroll(true)
         .max_width(860.0)
-        .collapsible(false)
+        .collapsible(true)
         .resizable(true)
+        .fit_to_screen(ctx)
         .show(ctx, |ui| {
+            ui.style_mut().wrap = Some(true);
             let project = &app.state.project;
             let state = &mut app.q0enc;
             let theme = &app.settings.theme;
 
             ui.horizontal(|ui| {
-                ui.heading("q0enc");
+                ui.label(RichText::new("Export studio").size(24.0).strong());
                 ui.separator();
                 ui.label(
                     RichText::new(format!(
@@ -43,7 +51,14 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                         project.meta.stage_width,
                         project.meta.stage_height,
                         project.meta.fps,
-                        entry_frame_count(project)
+                        crate::q0enc::source_last_frame(
+                            project,
+                            if state.selected_format == ExportFormat::Q0s {
+                                state.starting_scene_q0rg_id
+                            } else {
+                                state.source_q0rg_id
+                            },
+                        ) + 1
                     ))
                     .color(theme.text_dim.to_color32()),
                 );
@@ -58,14 +73,18 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.label(
-                            RichText::new("format")
+                            RichText::new("FORMAT")
                                 .strong()
                                 .color(theme.text.to_color32()),
                         );
                         ui.add_space(3.0);
                         for format in ExportFormat::ALL {
-                            let response = ui
-                                .selectable_label(state.selected_format == format, format.label());
+                            let response = ui.add_sized(
+                                [140.0, 36.0],
+                                egui::Button::new(format.label())
+                                    .selected(state.selected_format == format)
+                                    .rounding(6.0),
+                            );
                             if response.clicked() {
                                 state.select_format(format, file_path.as_deref());
                             }
@@ -102,18 +121,24 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.label(
                                     RichText::new(output_label(state.selected_format)).strong(),
                                 );
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.output_text)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    if ui
-                                        .add_enabled(true, egui::Button::new("browse..."))
-                                        .clicked()
-                                    {
-                                        browse_requested = true;
-                                    }
-                                });
+                                if crate::platform::EXPORTS_IN_APP {
+                                    in_app_output(ui, state, theme.text_dim.to_color32());
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut state.output_text)
+                                                .desired_width(
+                                                    (ui.available_width() - 90.0).max(120.0),
+                                                ),
+                                        );
+                                        if ui
+                                            .add_enabled(true, egui::Button::new("browse..."))
+                                            .clicked()
+                                        {
+                                            browse_requested = true;
+                                        }
+                                    });
+                                }
 
                                 let validation = state.current_validation(project);
                                 if let Err(message) = &validation {
@@ -139,7 +164,15 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                                     if ui
                                         .add_enabled(
                                             validation.is_ok(),
-                                            egui::Button::new("export now"),
+                                            egui::Button::new(
+                                                RichText::new("Export now").strong().color(
+                                                    crate::theme::on_accent(
+                                                        theme.accent.to_color32(),
+                                                    ),
+                                                ),
+                                            )
+                                            .fill(theme.accent.to_color32())
+                                            .min_size(egui::vec2(128.0, 34.0)),
                                         )
                                         .clicked()
                                     {
@@ -153,7 +186,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("export queue").strong());
+                ui.label(RichText::new("Export queue").size(15.0).strong());
                 let pending = state
                     .queue
                     .iter()
@@ -193,9 +226,11 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     if state.queue.is_empty() {
                         ui.label(
-                            RichText::new("the queue is empty")
-                                .small()
-                                .color(theme.text_dim.to_color32()),
+                            RichText::new(
+                                "No exports queued. Choose a format and add your first job.",
+                            )
+                            .small()
+                            .color(theme.text_dim.to_color32()),
                         );
                     }
                     for job in &state.queue {
@@ -279,6 +314,13 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     if clear_finished_requested {
         app.q0enc.clear_finished();
     }
+    if (enqueue_requested || export_now_requested)
+        && !app.online.may_keep_copy(app.active_project_tab_id())
+    {
+        app.session.status = crate::online::Online::NO_COPIES.to_string();
+        enqueue_requested = false;
+        export_now_requested = false;
+    }
     if enqueue_requested || export_now_requested {
         match app.q0enc.enqueue(&app.state.project) {
             Ok(id) => {
@@ -312,18 +354,32 @@ fn render_format_settings(
         ExportFormat::Q0s => {
             ui.label("runtime build for q0player and q0lang games.");
             ui.label(
-                RichText::new(
-                    "exports the complete vector project, preserves q0rgs and scripts, then verifies the written file by parsing it back.",
-                )
-                .color(dim),
+                RichText::new("keeps all scenes, symbols and scripts in the exported movie.")
+                    .color(dim),
             );
             ui.add_space(8.0);
+            let scenes = project.scenes();
+            let selected = scenes
+                .iter()
+                .find(|scene| scene.q0rg_id == state.starting_scene_q0rg_id)
+                .map_or("Choose a scene", |scene| scene.name.as_str());
             egui::Grid::new("q0enc_q0s_summary")
+                .min_col_width(96.0)
                 .num_columns(2)
                 .spacing([16.0, 5.0])
                 .show(ui, |ui| {
-                    ui.label("entry q0rg");
-                    ui.label(entry_q0rg_name(project));
+                    ui.label("starting scene");
+                    egui::ComboBox::from_id_source("q0enc_starting_scene")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for scene in &scenes {
+                                ui.selectable_value(
+                                    &mut state.starting_scene_q0rg_id,
+                                    scene.q0rg_id,
+                                    &scene.name,
+                                );
+                            }
+                        });
                     ui.end_row();
                     ui.label("assets");
                     ui.label(project.assets.len().to_string());
@@ -332,7 +388,7 @@ fn render_format_settings(
                     ui.label(project.q0rgs.len().to_string());
                     ui.end_row();
                     ui.label("verification");
-                    ui.label("serialize → parse-back → atomic write → reread");
+                    ui.label("Serialize / validate / write / verify");
                     ui.end_row();
                 });
         }
@@ -347,11 +403,11 @@ fn render_format_settings(
             ui.add_space(8.0);
             render_frame_source(ui, state, project, false);
             ui.add_space(8.0);
-            ui.label(RichText::new("streams").strong());
-            ui.checkbox(&mut state.q0v_streams.video, "video stream");
-            ui.checkbox(&mut state.q0v_streams.audio, "audio stream");
+            crate::ui::section_header(ui, "streams");
+            crate::ui::switch(ui, &mut state.q0v_streams.video, "video stream");
+            crate::ui::switch(ui, &mut state.q0v_streams.audio, "audio stream");
             if state.q0v_streams.video {
-                ui.checkbox(&mut state.transparent, "transparent video background");
+                crate::ui::switch(ui, &mut state.transparent, "transparent video background");
             }
             if !state.q0v_streams.video && !state.q0v_streams.audio {
                 ui.label(
@@ -373,7 +429,7 @@ fn render_format_settings(
             if state.q0v_streams.audio {
                 ui.label(
                     RichText::new(
-                        "the container carries real pcm audio and seeks it with video. until audio clips land on the q0e timeline, this project exports duration-correct silence.",
+                        "includes timeline audio with clip volume, balance and fades. audio is compressed without losing quality.",
                     )
                     .small()
                     .color(dim),
@@ -407,7 +463,7 @@ fn render_format_settings(
             }
             ui.label(
                 RichText::new(
-                    "encoded natively through windows media foundation. the current q1s model has no audio clips yet, so this mp4 is video-only.",
+                    "exports the selected frame range. on windows, audible timeline clips are included automatically.",
                 )
                 .small()
                 .color(dim),
@@ -422,12 +478,15 @@ fn render_format_settings(
                 ui.text_edit_singleline(&mut state.sequence_prefix);
                 ui.label("_0001.png");
             });
-            ui.checkbox(&mut state.transparent, "transparent background");
-            ui.checkbox(
-                &mut state.sequence_create_subfolder,
-                "create a subfolder inside the selected folder",
-            );
-            if state.sequence_create_subfolder {
+            crate::ui::switch(ui, &mut state.transparent, "transparent background");
+            // Frames copied out of the app always go as one folder.
+            if !crate::platform::EXPORTS_IN_APP {
+                ui.checkbox(
+                    &mut state.sequence_create_subfolder,
+                    "create a subfolder inside the selected folder",
+                );
+            }
+            if state.sequence_create_subfolder || crate::platform::EXPORTS_IN_APP {
                 ui.horizontal(|ui| {
                     ui.label("subfolder");
                     ui.text_edit_singleline(&mut state.sequence_subfolder);
@@ -445,8 +504,8 @@ fn render_format_settings(
             ui.label("small palette-based animated previews.");
             render_frame_source(ui, state, project, false);
             ui.add_space(8.0);
-            ui.checkbox(&mut state.gif_loop, "loop forever");
-            ui.checkbox(&mut state.transparent, "transparent background");
+            crate::ui::switch(ui, &mut state.gif_loop, "loop forever");
+            crate::ui::switch(ui, &mut state.transparent, "transparent background");
             ui.horizontal(|ui| {
                 ui.label("quantizer speed");
                 ui.add(egui::Slider::new(&mut state.gif_speed, 1..=30));
@@ -489,7 +548,7 @@ fn render_format_settings(
                         .color(dim),
                 );
             } else {
-                ui.checkbox(&mut state.transparent, "transparent background");
+                crate::ui::switch(ui, &mut state.transparent, "transparent background");
             }
             ui.label(
                 RichText::new(
@@ -509,7 +568,7 @@ fn render_frame_source(
     single_frame: bool,
 ) {
     ui.add_space(6.0);
-    ui.label(RichText::new("source").strong());
+    crate::ui::section_header(ui, "source");
     egui::ComboBox::from_id_source("q0enc_source_q0rg")
         .selected_text(q0rg_label(project, state.source_q0rg_id))
         .show_ui(ui, |ui| {
@@ -544,7 +603,7 @@ fn render_frame_source(
             }
         });
     } else {
-        ui.checkbox(&mut state.entire_timeline, "entire timeline");
+        crate::ui::switch(ui, &mut state.entire_timeline, "entire timeline");
         ui.add_enabled_ui(!state.entire_timeline, |ui| {
             ui.horizontal(|ui| {
                 let mut first = u32::from(state.first_frame) + 1;
@@ -570,12 +629,24 @@ fn render_frame_source(
     }
 
     ui.add_space(6.0);
-    ui.label(RichText::new("render").strong());
+    crate::ui::section_header(ui, "render");
     ui.horizontal(|ui| {
-        ui.label("size");
-        ui.add(egui::DragValue::new(&mut state.width).clamp_range(1..=16_384));
-        ui.label("×");
-        ui.add(egui::DragValue::new(&mut state.height).clamp_range(1..=16_384));
+        ui.label("upscale");
+        let mut scale = state.render_scale;
+        if ui
+            .add(
+                egui::DragValue::new(&mut scale)
+                    .clamp_range(
+                        crate::q0enc::MIN_RENDER_SCALE..=crate::q0enc::max_render_scale(project),
+                    )
+                    .speed(0.1)
+                    .suffix("x"),
+            )
+            .changed()
+        {
+            state.set_render_scale(project, scale);
+        }
+        ui.label(format!("{} × {} px", state.width, state.height));
     });
     ui.horizontal(|ui| {
         ui.label("antialiasing");
@@ -600,7 +671,7 @@ fn browse_output(state: &Q0EncState, suggested: Option<&Path>) -> Option<std::pa
         })
         .or_else(|| current.parent())
         .or_else(|| suggested.and_then(Path::parent));
-    let mut dialog = rfd::FileDialog::new();
+    let mut dialog = crate::platform::FileDialog::new();
     if let Some(directory) = preferred.filter(|path| !path.as_os_str().is_empty()) {
         dialog = dialog.set_directory(directory);
     }
@@ -627,11 +698,38 @@ fn browse_output(state: &Q0EncState, suggested: Option<&Path>) -> Option<std::pa
 }
 
 fn output_label(format: ExportFormat) -> &'static str {
-    if format == ExportFormat::PngSequence {
-        "selected folder"
-    } else {
-        "output"
+    match (
+        format == ExportFormat::PngSequence,
+        crate::platform::EXPORTS_IN_APP,
+    ) {
+        (true, false) => "selected folder",
+        (true, true) => "saving",
+        (false, false) => "output",
+        (false, true) => "file name",
     }
+}
+
+/// Where exports are written inside the app, only the name is chosen here;
+/// the place comes from the system picker once the export is done.
+fn in_app_output(ui: &mut egui::Ui, state: &mut Q0EncState, dim: egui::Color32) {
+    let note = if state.selected_format == ExportFormat::PngSequence {
+        "when the frames are ready they are packed into one zip, and you pick where to save it."
+    } else {
+        let output = Path::new(state.output_text.trim()).to_path_buf();
+        let mut name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let field = egui::TextEdit::singleline(&mut name).desired_width(ui.available_width());
+        if ui.add(field).changed() {
+            // Only the last component counts, so a name can never leave the folder.
+            if let Some(name) = Path::new(name.trim()).file_name() {
+                state.output_text = output.with_file_name(name).display().to_string();
+            }
+        }
+        "when the export is done, you pick where to save it."
+    };
+    ui.label(RichText::new(note).small().color(dim));
 }
 
 fn q0rg_label(project: &ProjectV2, id: u16) -> String {
@@ -643,22 +741,53 @@ fn q0rg_label(project: &ProjectV2, id: u16) -> String {
         .unwrap_or_else(|| format!("missing q0rg {id}"))
 }
 
-fn entry_q0rg_name(project: &ProjectV2) -> String {
-    q0rg_label(project, project.meta.entry_q0rg_id)
-}
-
-fn entry_frame_count(project: &ProjectV2) -> u16 {
-    project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == project.meta.entry_q0rg_id)
-        .map(|q0rg| q0rg.frame_count.max(1))
-        .unwrap_or(1)
-}
-
 #[allow(dead_code)]
 fn path_has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q0enc_can_collapse_to_a_title_bar_and_expand_again() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::default();
+        crate::theme::install(&ctx);
+        app.settings.theme.apply(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        app.q0enc.open = true;
+        let id = egui::Id::new(WINDOW_ID);
+        let draw = |app: &mut EditorApp| {
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| render(app, ctx),
+                );
+            }
+            ctx.memory(|memory| memory.area_rect(id)).unwrap()
+        };
+        let expanded = draw(&mut app);
+        let mut collapse = egui::collapsing_header::CollapsingState::load_with_default_open(
+            &ctx,
+            id.with("collapsing"),
+            true,
+        );
+        collapse.set_open(false);
+        collapse.store(&ctx);
+        assert!(draw(&mut app).height() < expanded.height() * 0.3);
+        assert!(app.q0enc.open);
+        collapse.set_open(true);
+        collapse.store(&ctx);
+        assert!(draw(&mut app).height() > expanded.height() * 0.8);
+    }
 }

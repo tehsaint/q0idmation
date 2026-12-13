@@ -1,10 +1,10 @@
 //! Export a `ProjectV2` to the `.q0s` player format.
 //!
 //! The player format is a versioned wrapper:
-//!   * **v1** вЂ” legacy bitmap-only `Movie` (one bitmap per frame). Big
+//!   * **v1** — legacy bitmap-only `Movie` (one bitmap per frame). Big
 //!     and pixelated; we no longer write it. Old files still play
 //!     because q0player's loader recognises the v1 magic+version.
-//!   * **v2** вЂ” full vector data: assets (vector paths + bitmaps), q0rg
+//!   * **v2** — full vector data: assets (vector paths + bitmaps), q0rg
 //!     hierarchy, transforms, tweens. Same on-disk layout as `.q1s` but
 //!     with `Q0S\0` magic. q0player rasterises each frame at playback
 //!     time via the shared software rasteriser, so the file stays small
@@ -18,7 +18,7 @@ use q0s_format::v2::{ProjectDependencyKind, ProjectDependencySource, ProjectV2};
 
 /// Public entry: produce raw bytes for a `.q0s` v2 file.
 pub fn export_to_q0s_bytes(project: &ProjectV2) -> Result<Vec<u8>, q0s_format::Error> {
-    q0s_format::write_q0s_v2(project)
+    q0s_format::write_q0s_v2(&crate::physics::for_player(project))
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +190,8 @@ pub fn export_with_embedded_dependencies(
     source_project_path: Option<&Path>,
 ) -> Result<BundledProjectExport, String> {
     let mut active_movies = std::collections::HashSet::new();
+    // The player gets only the physics and particles it runs live.
+    let project = &crate::physics::for_player(project);
     let bundled = bundle_project_recursive(project, source_project_path, 0, &mut active_movies)?;
     let bytes = q0s_format::write_q0s_v2(&bundled)
         .map_err(|error| format!("serialize bundled q0s: {error}"))?;
@@ -202,6 +204,30 @@ pub fn export_with_embedded_dependencies(
         project: bundled,
         bytes,
     })
+}
+
+/// Fast disposable `.q0s` serialization for Fast Preview: embeds external
+/// dependencies in place (without cloning the whole project twice), writes
+/// stored deflate (`level = 0`) so both export and `q0player` load run at
+/// memory-copy speed, and skips the permanent-file parse-back roundtrip.
+pub fn export_fast_preview_bytes(
+    project: ProjectV2,
+    source_project_path: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let mut project = if project.runtime.physics.bodies.is_empty()
+        && project.runtime.physics.scenes.is_empty()
+        && project.runtime.particles.emitters.is_empty()
+    {
+        project
+    } else {
+        crate::physics::for_player(&project)
+    };
+    if !project.runtime.project_graph.nodes.is_empty() {
+        let mut active_movies = std::collections::HashSet::new();
+        project = bundle_project_recursive(&project, source_project_path, 0, &mut active_movies)?;
+    }
+    q0s_format::write_q0s_v2_with_level(&project, 0)
+        .map_err(|error| format!("serialize fast preview q0s: {error}"))
 }
 
 /// Atomically publish a self-contained runtime q0s and verify the bytes after
@@ -283,6 +309,12 @@ mod tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![asset],
@@ -298,9 +330,11 @@ mod tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "L".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: vec![Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 0,
                         target: Target::Asset(1),
@@ -483,14 +517,17 @@ mod tests {
         let bytes = export_to_q0s_bytes(&project).expect("export");
         assert!(q0s_format::is_q0s_v2(&bytes));
         let parsed = q0s_format::parse_q0s_v2(&bytes).expect("parse");
-        assert_eq!(parsed, project);
+        // An exported movie always carries its scene table explicitly.
+        let mut expected = project.clone();
+        expected.runtime.scenes = project.scenes();
+        assert_eq!(parsed, expected);
     }
 
     #[test]
     fn export_v2_is_dramatically_smaller_than_a_bitmap_snapshot_would_be() {
         // Sanity: vector .q0s should be tiny compared to even a single
         // pre-baked frame bitmap (stage_w*stage_h*4 = 16384 bytes for
-        // 64Г—64). One asset + one placement is well under 200 bytes.
+        // 64×64). One asset + one placement is well under 200 bytes.
         let project = one_red_square_project();
         let bytes = export_to_q0s_bytes(&project).expect("export");
         let bitmap_per_frame = (64 * 64 * 4) as usize;

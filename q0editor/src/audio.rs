@@ -1,10 +1,9 @@
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::Cursor;
 use std::path::Path;
 
 use q0s_format::v2::{Asset, AudioClip, ProjectV2, Target};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink};
 
 pub const EDITOR_AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const EDITOR_AUDIO_CHANNELS: u16 = 2;
@@ -63,32 +62,15 @@ pub fn library_item_is_audio_only(project: &ProjectV2, item: crate::state::Libra
 }
 
 pub fn transcode_audio_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|error| format!("open audio file: {error}"))?;
-    let decoder = Decoder::new(BufReader::new(file))
-        .map_err(|error| format!("decode audio file: {error}"))?;
-    let input_channels = decoder.channels();
-    let input_sample_rate = decoder.sample_rate();
-    if input_channels == 0 || input_sample_rate == 0 {
-        return Err("audio decoder returned an invalid stream format".to_string());
+    let length = std::fs::metadata(path)
+        .map_err(|error| format!("open audio file: {error}"))?
+        .len();
+    if length > MAX_IMPORTED_Q0V_BYTES as u64 {
+        return Err("audio import exceeds the 240 MiB project media limit".into());
     }
-
-    // The project media ceiling applies to the final q0v PCM payload. Keep the
-    // temporary decode bounded too, so a malformed or gigantic file cannot make
-    // the import worker allocate without limit before conversion.
-    let max_input_samples = MAX_IMPORTED_Q0V_BYTES / std::mem::size_of::<i16>();
-    let mut input = Vec::new();
-    for sample in decoder {
-        if input.len() >= max_input_samples {
-            return Err("audio import exceeds the 240 MiB project media limit".to_string());
-        }
-        input.push(sample);
-    }
-    if input.is_empty() {
-        return Err("audio file contains no decodable samples".to_string());
-    }
-
-    let pcm = resample_to_editor_stereo(&input, input_channels, input_sample_rate)?;
-    let frames = pcm.len() / usize::from(EDITOR_AUDIO_CHANNELS);
+    let source = std::fs::read(path).map_err(|error| format!("read audio file: {error}"))?;
+    let decoded = q0video::audio::decode_source(&source)?;
+    let frames = decoded.samples_per_channel();
     let timeline_frames = u32::try_from(frames)
         .map_err(|_| "audio is too long for the q0v timeline clock".to_string())?;
     if timeline_frames == 0 {
@@ -98,69 +80,48 @@ pub fn transcode_audio_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
     let spec = q0video::q0v::Q0vSpec {
         width: 0,
         height: 0,
-        fps: EDITOR_AUDIO_SAMPLE_RATE,
+        fps: decoded.sample_rate,
         timeline_frames,
         video: false,
         audio: true,
-        audio_sample_rate: EDITOR_AUDIO_SAMPLE_RATE,
-        audio_channels: EDITOR_AUDIO_CHANNELS,
+        audio_sample_rate: decoded.sample_rate,
+        audio_channels: decoded.channels,
     };
-    let mut writer = q0video::q0v::Q0vWriter::new(Cursor::new(Vec::new()), spec)?;
-    writer.write_audio_pcm_i16(&pcm)?;
+    let mut writer = q0video::q0v::Q0vWriter::new_compressed(Cursor::new(Vec::new()), spec)?;
+    let compressed_source = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mp3", "ogg", "flac"]
+                .iter()
+                .any(|kind| extension.eq_ignore_ascii_case(kind))
+        });
+    if compressed_source {
+        writer.write_audio_encoded(&source, frames)?;
+    } else {
+        for bytes in decoded
+            .pcm_le_bytes
+            .chunks(16_384 * usize::from(decoded.channels))
+        {
+            let samples: Vec<i16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|raw| i16::from_le_bytes([raw[0], raw[1]]))
+                .collect();
+            writer.write_audio_pcm_i16(&samples)?;
+        }
+    }
     let bytes = writer.finish()?.into_inner();
     if bytes.len() > MAX_IMPORTED_Q0V_BYTES {
         return Err("audio import exceeds the 240 MiB project media limit".to_string());
     }
-    let parsed = q0video::q0v::Q0vFile::parse(bytes.clone())?;
+    q0video::q0v::validate_bytes(&bytes)?;
+    let parsed = q0video::q0v::probe_header(&bytes)?;
     if parsed.spec != spec || parsed.audio_samples_per_channel != u64::from(timeline_frames) {
         return Err("audio q0v parse-back changed the stream specification".to_string());
     }
     Ok(bytes)
-}
-
-fn resample_to_editor_stereo(
-    input: &[i16],
-    input_channels: u16,
-    input_sample_rate: u32,
-) -> Result<Vec<i16>, String> {
-    let channels = usize::from(input_channels);
-    if channels == 0 || !input.len().is_multiple_of(channels) {
-        return Err("decoded audio is not aligned to whole channel frames".to_string());
-    }
-    let input_frames = input.len() / channels;
-    if input_frames == 0 {
-        return Ok(Vec::new());
-    }
-    let output_frames = (u64::try_from(input_frames)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
-        .div_ceil(u64::from(input_sample_rate))) as usize;
-    let max_output_frames =
-        MAX_IMPORTED_Q0V_BYTES / std::mem::size_of::<i16>() / usize::from(EDITOR_AUDIO_CHANNELS);
-    if output_frames > max_output_frames {
-        return Err("audio import exceeds the 240 MiB project media limit".to_string());
-    }
-
-    let mut output = Vec::with_capacity(output_frames.saturating_mul(2));
-    for out_frame in 0..output_frames {
-        let numerator = (out_frame as u64).saturating_mul(u64::from(input_sample_rate));
-        let source_index = (numerator / u64::from(EDITOR_AUDIO_SAMPLE_RATE)) as usize;
-        let remainder = numerator % u64::from(EDITOR_AUDIO_SAMPLE_RATE);
-        let fraction = remainder as f32 / EDITOR_AUDIO_SAMPLE_RATE as f32;
-        let next_index = (source_index + 1).min(input_frames - 1);
-        for output_channel in 0..2 {
-            let input_channel = if channels == 1 {
-                0
-            } else {
-                output_channel.min(channels - 1)
-            };
-            let a = input[source_index.min(input_frames - 1) * channels + input_channel] as f32;
-            let b = input[next_index * channels + input_channel] as f32;
-            let value = a + (b - a) * fraction;
-            output.push(value.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
-        }
-    }
-    Ok(output)
 }
 
 #[derive(Debug)]
@@ -168,6 +129,7 @@ pub struct AudioWaveformBuilder {
     waveform: AudioWaveform,
     source_frames: usize,
     next_bin: usize,
+    decoded_pcm: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl AudioWaveformBuilder {
@@ -192,6 +154,7 @@ impl AudioWaveformBuilder {
             },
             source_frames,
             next_bin: 0,
+            decoded_pcm: audio.decoded_pcm(),
         })
     }
 
@@ -209,16 +172,28 @@ impl AudioWaveformBuilder {
         if self.is_complete() || max_bins == 0 {
             return self.is_complete();
         }
-        let Ok(audio) = q0video::q0v::audio_view(bytes) else {
+        let Ok(header) = q0video::q0v::probe_header(bytes) else {
             return false;
         };
-        if audio.spec.audio_channels != self.waveform.channels
-            || audio.samples_per_channel != self.waveform.samples_per_channel
+        if header.spec.audio_channels != self.waveform.channels
+            || header.audio_samples_per_channel != self.waveform.samples_per_channel
         {
             return false;
         }
         let channels = usize::from(self.waveform.channels);
-        let pcm = audio.pcm_le_bytes();
+        let audio = if self.decoded_pcm.is_none() {
+            q0video::q0v::audio_view(bytes).ok()
+        } else {
+            None
+        };
+        let Some(pcm) = self
+            .decoded_pcm
+            .as_ref()
+            .map(|pcm| pcm.as_slice())
+            .or_else(|| audio.as_ref().map(|audio| audio.pcm_le_bytes()))
+        else {
+            return false;
+        };
         let bin_count = self.waveform.bins.len();
         let end_bin = self.next_bin.saturating_add(max_bins).min(bin_count);
         for bin in self.next_bin..end_bin {
@@ -249,6 +224,122 @@ pub fn waveform_from_q0v_bytes(bytes: &[u8]) -> Option<AudioWaveform> {
     Some(builder.waveform)
 }
 
+pub struct AudioWaveformCache {
+    source: std::sync::Weak<Vec<u8>>,
+    waveform: AudioWaveform,
+    receiver: Option<std::sync::mpsc::Receiver<Option<AudioWaveform>>>,
+}
+
+impl AudioWaveformCache {
+    pub fn new(bytes: std::sync::Arc<Vec<u8>>) -> Option<Self> {
+        let source = std::sync::Arc::downgrade(&bytes);
+        let header = q0video::q0v::probe_header(&bytes).ok()?;
+        if !header.spec.audio {
+            return None;
+        }
+        let waveform = AudioWaveform {
+            bins: Vec::new(),
+            samples_per_channel: header.audio_samples_per_channel,
+            channels: header.spec.audio_channels,
+            sample_rate: header.spec.audio_sample_rate,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("q0editor-audio-waveform".into())
+            .spawn(move || {
+                let _ = sender.send(waveform_from_q0v_bytes(&bytes));
+            })
+            .ok()?;
+        Some(Self {
+            source,
+            waveform,
+            receiver: Some(receiver),
+        })
+    }
+
+    pub fn matches_source(&self, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
+        std::ptr::eq(self.source.as_ptr(), std::sync::Arc::as_ptr(bytes))
+    }
+
+    pub fn source_alive(&self) -> bool {
+        self.source.strong_count() != 0
+    }
+
+    pub fn poll(&mut self) -> (&AudioWaveform, bool) {
+        if let Some(receiver) = &self.receiver {
+            match receiver.try_recv() {
+                Ok(waveform) => {
+                    if let Some(waveform) = waveform {
+                        self.waveform = waveform;
+                    }
+                    self.receiver = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.receiver = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        (&self.waveform, self.receiver.is_none())
+    }
+}
+
+/// Split or stop a specific audio clip at `frame`.
+/// `continue_audio == true` splits into two clips preserving the source
+/// position; `continue_audio == false` stops/trims the clip at `frame`.
+pub fn keyframe_audio_clip(
+    project: &mut ProjectV2,
+    clip_idx: usize,
+    frame: u16,
+    continue_audio: bool,
+) -> bool {
+    let Some(reference) = audio_clip_ref(project, clip_idx) else {
+        return false;
+    };
+    if frame < reference.start_frame || frame >= reference.end_frame_exclusive {
+        return false;
+    }
+    let source = project.audio_clips[clip_idx];
+    if frame == source.start_frame {
+        if continue_audio {
+            return false;
+        }
+        project.audio_clips.remove(clip_idx);
+    } else {
+        let elapsed = u64::from(frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
+            / u64::from(project.meta.fps.max(1))
+            - u64::from(source.start_frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
+                / u64::from(project.meta.fps.max(1));
+        let left = &mut project.audio_clips[clip_idx];
+        left.duration_frames = Some(frame - source.start_frame);
+        if continue_audio {
+            left.fade_out_ms = 0;
+            let mut right = source;
+            right.start_frame = frame;
+            right.source_offset_samples = right.source_offset_samples.saturating_add(elapsed);
+            right.duration_frames = source
+                .duration_frames
+                .map(|dur| dur.saturating_sub(frame - source.start_frame).max(1));
+            right.fade_in_ms = 0;
+            project.audio_clips.push(right);
+        }
+    }
+    true
+}
+
+/// Split at a timeline key. F6 preserves the source position in the new clip;
+/// a blank key stops the left clip without discarding the source recording.
+pub fn keyframe_audio(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    continue_audio: bool,
+) -> bool {
+    let Some(reference) = audio_clip_at_frame(project, q0rg_id, layer_id, frame) else {
+        return false;
+    };
+    keyframe_audio_clip(project, reference.clip_idx, frame, continue_audio)
+}
+
 pub fn audio_clip_ref(project: &ProjectV2, clip_idx: usize) -> Option<AudioClipRef> {
     let clip = *project.audio_clips.get(clip_idx)?;
     let end_frame_exclusive = q0s_format::v2::audio_clip_end_frame(project, clip)?;
@@ -260,20 +351,141 @@ pub fn audio_clip_ref(project: &ProjectV2, clip_idx: usize) -> Option<AudioClipR
     })
 }
 
-pub fn audio_clip_at_frame(
+/// All audio clips active at `(q0rg_id, layer_id, frame)` (including overlapping
+/// clips), ordered deterministically by `(start_frame, clip_idx)`.
+pub fn audio_clips_at_frame(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
     frame: u16,
-) -> Option<AudioClipRef> {
-    project
+) -> Vec<AudioClipRef> {
+    let mut clips: Vec<AudioClipRef> = project
         .audio_clips
         .iter()
         .enumerate()
         .filter(|(_, clip)| clip.q0rg_id == q0rg_id && clip.layer_id == layer_id)
         .filter_map(|(clip_idx, _)| audio_clip_ref(project, clip_idx))
         .filter(|clip| clip.start_frame <= frame && frame < clip.end_frame_exclusive)
-        .max_by_key(|clip| clip.start_frame)
+        .collect();
+    clips.sort_by_key(|clip| (clip.start_frame, clip.clip_idx));
+    clips
+}
+
+fn audio_clip_end_frame_from_spec(
+    fps: u16,
+    clip: q0s_format::v2::AudioClip,
+    audio_sample_rate: u32,
+    audio_samples_per_channel: u64,
+) -> Option<u16> {
+    let source_samples = audio_samples_per_channel
+        .saturating_mul(48_000)
+        .div_ceil(u64::from(audio_sample_rate.max(1)));
+    let remaining = source_samples.checked_sub(clip.source_offset_samples)?;
+    if remaining == 0 {
+        return None;
+    }
+    let frames = remaining
+        .saturating_mul(u64::from(fps.max(1)))
+        .div_ceil(48_000)
+        .max(1);
+    let duration = clip
+        .duration_frames
+        .map(u64::from)
+        .unwrap_or(frames)
+        .min(frames);
+    let end = u64::from(clip.start_frame).saturating_add(duration);
+    Some(end.min(u64::from(u16::MAX)) as u16)
+}
+
+/// Packs all clips on `(q0rg_id, layer_id)` into non-overlapping horizontal
+/// visual sub-lanes for timeline drawing and hit-testing. Non-overlapping layers
+/// use 1 lane (full row height); overlapping clips split the row cleanly.
+pub fn audio_clip_lanes_for_layer(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    max_frame: u16,
+) -> (Vec<(AudioClipRef, usize)>, usize) {
+    let mut matching_indices = Vec::new();
+    let mut needed_assets = std::collections::HashSet::new();
+    for (clip_idx, clip) in project.audio_clips.iter().enumerate() {
+        if clip.q0rg_id == q0rg_id && clip.layer_id == layer_id {
+            matching_indices.push(clip_idx);
+            needed_assets.insert(clip.asset_id);
+        }
+    }
+    if matching_indices.is_empty() {
+        return (Vec::new(), 1);
+    }
+    let mut specs: std::collections::HashMap<u16, (u32, u64)> =
+        std::collections::HashMap::with_capacity(needed_assets.len());
+    for asset in &project.assets {
+        if let Asset::Q0v(media) = asset {
+            if needed_assets.contains(&media.asset_id) {
+                if let Ok(header) = q0video::q0v::probe_header(&media.bytes) {
+                    if header.spec.audio && !header.spec.video {
+                        specs.insert(
+                            media.asset_id,
+                            (
+                                header.spec.audio_sample_rate,
+                                header.audio_samples_per_channel,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut clips: Vec<AudioClipRef> = matching_indices
+        .into_iter()
+        .filter_map(|clip_idx| {
+            let clip = *project.audio_clips.get(clip_idx)?;
+            let &(sample_rate, samples_per_channel) = specs.get(&clip.asset_id)?;
+            let end_frame_exclusive = audio_clip_end_frame_from_spec(
+                project.meta.fps,
+                clip,
+                sample_rate,
+                samples_per_channel,
+            )?;
+            (end_frame_exclusive.min(max_frame) > clip.start_frame).then_some(AudioClipRef {
+                clip_idx,
+                asset_id: clip.asset_id,
+                start_frame: clip.start_frame,
+                end_frame_exclusive,
+            })
+        })
+        .collect();
+    clips.sort_by_key(|clip| (clip.start_frame, clip.clip_idx));
+    let mut lane_ends: Vec<u16> = Vec::new();
+    let mut placed = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let end = clip.end_frame_exclusive.min(max_frame);
+        let lane = if let Some(lane) = lane_ends
+            .iter()
+            .position(|&lane_end| lane_end <= clip.start_frame)
+        {
+            lane_ends[lane] = end;
+            lane
+        } else {
+            let lane = lane_ends.len();
+            lane_ends.push(end);
+            lane
+        };
+        placed.push((clip, lane));
+    }
+    let lane_count = lane_ends.len().max(1);
+    (placed, lane_count)
+}
+
+pub fn audio_clip_at_frame(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+) -> Option<AudioClipRef> {
+    audio_clips_at_frame(project, q0rg_id, layer_id, frame)
+        .into_iter()
+        .max_by_key(|clip| (clip.start_frame, clip.clip_idx))
 }
 
 pub fn audio_range_intersects(
@@ -307,36 +519,16 @@ pub fn visual_content_conflicts_with_audio_range(
     let Some(layer) = project
         .q0rgs
         .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
     else {
         return true;
     };
-    if layer
-        .keyframe_frames()
-        .into_iter()
-        .any(|frame| (start_frame..end_frame_exclusive).contains(&frame))
-    {
-        return true;
-    }
-    if let Some(previous_key) = layer
-        .keyframe_frames()
-        .into_iter()
-        .filter(|frame| *frame < start_frame)
-        .max()
-    {
-        if layer
-            .placements
-            .iter()
-            .any(|placement| placement.frame == previous_key)
-        {
-            return true;
-        }
-    }
     layer
         .placements
         .iter()
-        .any(|placement| (start_frame..end_frame_exclusive).contains(&placement.frame))
+        .any(|p| (start_frame..end_frame_exclusive).contains(&p.frame))
+        || !q0s_format::raster::active_placement_states_at(layer, start_frame).is_empty()
 }
 
 /// Convert the short-lived v19 editor representation where audio was stored as
@@ -374,6 +566,7 @@ pub fn migrate_legacy_audio_placements(project: &mut ProjectV2) -> usize {
                     asset_id,
                     gain: placement.fx.audio_gain.clamp(0.0, 4.0),
                     muted: placement.fx.audio_muted,
+                    ..Default::default()
                 });
             }
             layer.placements = visual;
@@ -397,21 +590,23 @@ const PLAYBACK_CHUNK_SAMPLE_FRAMES: usize = EDITOR_AUDIO_SAMPLE_RATE as usize / 
 const PLAYBACK_QUEUE_CHUNKS: usize = 3;
 
 pub fn has_audible_timeline_audio(project: &ProjectV2, q0rg_id: u16) -> bool {
-    project
+    let needed: std::collections::HashSet<u16> = project
         .audio_clips
         .iter()
         .filter(|clip| clip.q0rg_id == q0rg_id && !clip.muted && clip.gain > 0.0)
-        .any(|clip| {
-            project
-                .assets
-                .iter()
-                .find(|asset| asset.id() == clip.asset_id)
-                .and_then(|asset| match asset {
-                    Asset::Q0v(media) => q0video::q0v::probe_header(&media.bytes).ok(),
-                    _ => None,
-                })
+        .map(|clip| clip.asset_id)
+        .collect();
+    if needed.is_empty() {
+        return false;
+    }
+    project.assets.iter().any(|asset| match asset {
+        Asset::Q0v(media) if needed.contains(&media.asset_id) => {
+            q0video::q0v::probe_header(&media.bytes)
+                .ok()
                 .is_some_and(|header| header.spec.audio && !header.spec.video)
-        })
+        }
+        _ => false,
+    })
 }
 
 fn timeline_total_sample_frames(project: &ProjectV2, q0rg_id: u16) -> Option<u64> {
@@ -425,7 +620,7 @@ fn timeline_total_sample_frames(project: &ProjectV2, q0rg_id: u16) -> Option<u64
     )
 }
 
-fn pcm_sample(view: q0video::q0v::Q0vAudioView<'_>, frame: u64, channel: u16) -> f32 {
+fn pcm_sample(view: &q0video::q0v::Q0vAudioView<'_>, frame: u64, channel: u16) -> f32 {
     if frame >= view.samples_per_channel || view.spec.audio_channels == 0 {
         return 0.0;
     }
@@ -450,7 +645,7 @@ fn pcm_sample(view: q0video::q0v::Q0vAudioView<'_>, frame: u64, channel: u16) ->
 }
 
 fn sample_audio_view_at_editor_frame(
-    view: q0video::q0v::Q0vAudioView<'_>,
+    view: &q0video::q0v::Q0vAudioView<'_>,
     output_frame: u64,
     output_channel: u16,
 ) -> f32 {
@@ -470,71 +665,145 @@ fn sample_audio_view_at_editor_frame(
     a + (b - a) * fraction
 }
 
-fn audio_view_duration_at_editor_rate(view: q0video::q0v::Q0vAudioView<'_>) -> u64 {
+fn audio_view_duration_at_editor_rate(view: &q0video::q0v::Q0vAudioView<'_>) -> u64 {
     view.samples_per_channel
         .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
         .div_ceil(u64::from(view.spec.audio_sample_rate.max(1)))
 }
 
-fn mix_timeline_audio_chunk(
+pub(crate) fn mix_timeline_audio_chunk(
     project: &ProjectV2,
     q0rg_id: u16,
     start_sample_frame: u64,
     sample_frames: usize,
 ) -> Option<Vec<f32>> {
+    mix_timeline_audio_chunk_inner(project, q0rg_id, start_sample_frame, sample_frames, false)
+}
+
+fn mix_timeline_audio_chunk_inner(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    start_sample_frame: u64,
+    sample_frames: usize,
+    looped: bool,
+) -> Option<Vec<f32>> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let host_fps = u64::from(project.meta.fps.max(1));
     let total_sample_frames = timeline_total_sample_frames(project, q0rg_id)?;
-    let mut output =
-        vec![0.0_f32; sample_frames.saturating_mul(usize::from(EDITOR_AUDIO_CHANNELS))];
-    let mut found_audio = false;
+    let chunk_end = start_sample_frame.saturating_add(sample_frames as u64);
 
+    let mut active_clips = Vec::new();
+    let mut needed_assets = std::collections::HashSet::new();
     for clip in project
         .audio_clips
         .iter()
         .filter(|clip| clip.q0rg_id == q0rg_id && !clip.muted && clip.gain > 0.0)
     {
-        let Some(Asset::Q0v(media)) = project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == clip.asset_id)
-        else {
-            continue;
-        };
-        let Ok(view) = q0video::q0v::audio_view(&media.bytes) else {
-            continue;
-        };
-        if view.spec.video || !view.spec.audio {
-            continue;
-        }
-        found_audio = true;
         let clip_start = u64::from(clip.start_frame)
             .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
             / host_fps;
-        let boundary_frame =
-            q0s_format::v2::audio_clip_end_frame(project, *clip).unwrap_or(q0rg.frame_count);
+        if !looped && clip_start >= chunk_end {
+            continue;
+        }
+        active_clips.push((*clip, clip_start));
+        needed_assets.insert(clip.asset_id);
+    }
+    if active_clips.is_empty() {
+        return None;
+    }
+
+    let mut views_by_asset: std::collections::HashMap<u16, q0video::q0v::Q0vAudioView<'_>> =
+        std::collections::HashMap::with_capacity(needed_assets.len());
+    for asset in &project.assets {
+        if let Asset::Q0v(media) = asset {
+            if needed_assets.contains(&media.asset_id) {
+                if let Ok(view) = q0video::q0v::audio_view_shared(&media.bytes) {
+                    if view.spec.audio && !view.spec.video {
+                        views_by_asset.insert(media.asset_id, view);
+                    }
+                }
+            }
+        }
+    }
+    if views_by_asset.is_empty() {
+        return None;
+    }
+
+    let mut output =
+        vec![0.0_f32; sample_frames.saturating_mul(usize::from(EDITOR_AUDIO_CHANNELS))];
+    let mut found_audio = false;
+
+    for (clip, clip_start) in active_clips {
+        let Some(view) = views_by_asset.get(&clip.asset_id) else {
+            continue;
+        };
+        found_audio = true;
+        let boundary_frame = audio_clip_end_frame_from_spec(
+            project.meta.fps,
+            clip,
+            view.spec.audio_sample_rate,
+            view.samples_per_channel,
+        )
+        .unwrap_or(q0rg.frame_count);
         let boundary_sample = u64::from(boundary_frame)
             .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
             / host_fps;
         let clip_end = clip_start
-            .saturating_add(audio_view_duration_at_editor_rate(view))
+            .saturating_add(
+                audio_view_duration_at_editor_rate(view).saturating_sub(clip.source_offset_samples),
+            )
             .min(boundary_sample)
             .min(total_sample_frames);
         if clip_end <= clip_start {
             continue;
         }
-        let gain = clip.gain.clamp(0.0, 4.0);
-        for output_frame in 0..sample_frames {
-            let timeline_frame =
-                start_sample_frame.saturating_add(output_frame as u64) % total_sample_frames;
+        let (first, last) = if looped {
+            let overlaps = sample_frames as u64 >= total_sample_frames
+                || (start_sample_frame < clip_end
+                    && clip_start < chunk_end.min(total_sample_frames))
+                || (chunk_end > total_sample_frames
+                    && clip_start < chunk_end % total_sample_frames);
+            if !overlaps {
+                continue;
+            }
+            (0, sample_frames)
+        } else {
+            if clip_end <= start_sample_frame || clip_start >= chunk_end {
+                continue;
+            }
+            (
+                clip_start
+                    .saturating_sub(start_sample_frame)
+                    .min(sample_frames as u64) as usize,
+                clip_end
+                    .saturating_sub(start_sample_frame)
+                    .min(sample_frames as u64) as usize,
+            )
+        };
+        for output_frame in first..last {
+            let sample = start_sample_frame.saturating_add(output_frame as u64);
+            let timeline_frame = if looped {
+                sample % total_sample_frames
+            } else {
+                sample
+            };
             if timeline_frame < clip_start || timeline_frame >= clip_end {
                 continue;
             }
             let local_frame = timeline_frame - clip_start;
             let base = output_frame * usize::from(EDITOR_AUDIO_CHANNELS);
             for channel in 0..EDITOR_AUDIO_CHANNELS {
-                output[base + usize::from(channel)] +=
-                    sample_audio_view_at_editor_frame(view, local_frame, channel) * gain;
+                output[base + usize::from(channel)] += sample_audio_view_at_editor_frame(
+                    view,
+                    local_frame + clip.source_offset_samples,
+                    channel,
+                ) * q0s_format::v2::audio_clip_channel_gain(
+                    clip,
+                    local_frame,
+                    clip_end - clip_start,
+                    EDITOR_AUDIO_SAMPLE_RATE,
+                    channel,
+                );
             }
         }
     }
@@ -547,6 +816,35 @@ fn mix_timeline_audio_chunk(
     Some(output)
 }
 
+/// Plays UI sounds on their own sink so timeline playback and scrubbing
+/// do not start, pause or replace them.
+#[derive(Default)]
+pub(crate) struct NotificationAudio {
+    output: Option<(OutputStream, OutputStreamHandle)>,
+    sink: Option<Sink>,
+}
+
+impl NotificationAudio {
+    pub(crate) fn play(&mut self, path: &Path) -> Result<(), String> {
+        use std::io::BufReader;
+
+        let file = std::fs::File::open(path).map_err(|error| format!("open sound: {error}"))?;
+        let source = rodio::Decoder::new(BufReader::new(file))
+            .map_err(|error| format!("decode sound: {error}"))?;
+        if self.output.is_none() {
+            self.output = Some(
+                OutputStream::try_default()
+                    .map_err(|error| format!("open default audio output: {error}"))?,
+            );
+        }
+        let (_, handle) = self.output.as_ref().expect("audio output was opened");
+        let sink = Sink::try_new(handle).map_err(|error| format!("play sound: {error}"))?;
+        sink.append(source);
+        self.sink = Some(sink);
+        Ok(())
+    }
+}
+
 pub struct EditorAudioPlayback {
     _stream: OutputStream,
     handle: OutputStreamHandle,
@@ -554,6 +852,7 @@ pub struct EditorAudioPlayback {
     q0rg_id: Option<u16>,
     next_sample_frame: u64,
     total_sample_frames: u64,
+    last_scrub: Option<std::time::Instant>,
 }
 
 impl EditorAudioPlayback {
@@ -567,6 +866,7 @@ impl EditorAudioPlayback {
             q0rg_id: None,
             next_sample_frame: 0,
             total_sample_frames: 0,
+            last_scrub: None,
         })
     }
 
@@ -612,9 +912,13 @@ impl EditorAudioPlayback {
             return;
         }
         let start = self.next_sample_frame;
-        let Some(samples) =
-            mix_timeline_audio_chunk(project, q0rg_id, start, PLAYBACK_CHUNK_SAMPLE_FRAMES)
-        else {
+        let Some(samples) = mix_timeline_audio_chunk_inner(
+            project,
+            q0rg_id,
+            start,
+            PLAYBACK_CHUNK_SAMPLE_FRAMES,
+            true,
+        ) else {
             return;
         };
         let Some(sink) = self.sink.as_ref() else {
@@ -627,6 +931,47 @@ impl EditorAudioPlayback {
         ));
         self.next_sample_frame =
             start.saturating_add(PLAYBACK_CHUNK_SAMPLE_FRAMES as u64) % self.total_sample_frames;
+    }
+
+    pub fn scrub(&mut self, project: &ProjectV2, q0rg_id: u16, frame: u16) -> Result<(), String> {
+        let now = std::time::Instant::now();
+        if self
+            .last_scrub
+            .is_some_and(|last| now.duration_since(last).as_millis() < 30)
+        {
+            return Ok(());
+        }
+        self.stop();
+        self.last_scrub = Some(now);
+        let start = u64::from(frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
+            / u64::from(project.meta.fps.max(1));
+        let frames = (EDITOR_AUDIO_SAMPLE_RATE as usize / usize::from(project.meta.fps.max(1)))
+            .clamp(
+                EDITOR_AUDIO_SAMPLE_RATE as usize / 40,
+                EDITOR_AUDIO_SAMPLE_RATE as usize / 12,
+            );
+        let Some(mut samples) = mix_timeline_audio_chunk(project, q0rg_id, start, frames) else {
+            return Ok(());
+        };
+        // Tiny ramps avoid clicks when replacing snippets during a scrub.
+        let ramp = (EDITOR_AUDIO_SAMPLE_RATE as usize / 500)
+            .min(frames / 2)
+            .max(1);
+        for i in 0..frames {
+            let envelope = (i as f32 / ramp as f32).min(1.0)
+                * ((frames - 1 - i) as f32 / ramp as f32).min(1.0);
+            for channel in 0..usize::from(EDITOR_AUDIO_CHANNELS) {
+                samples[i * usize::from(EDITOR_AUDIO_CHANNELS) + channel] *= envelope;
+            }
+        }
+        let sink = Sink::try_new(&self.handle).map_err(|e| format!("audio scrub: {e}"))?;
+        sink.append(rodio::buffer::SamplesBuffer::new(
+            EDITOR_AUDIO_CHANNELS,
+            EDITOR_AUDIO_SAMPLE_RATE,
+            samples,
+        ));
+        self.sink = Some(sink);
+        Ok(())
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -680,9 +1025,18 @@ mod tests {
                 fps: 24,
                 stage_width: 640,
                 stage_height: 480,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
-            assets: vec![Asset::Q0v(Q0vAsset { asset_id: 7, bytes })],
+            assets: vec![Asset::Q0v(Q0vAsset {
+                asset_id: 7,
+                bytes: bytes.into(),
+            })],
             asset_names: HashMap::new(),
             asset_appearances: HashMap::new(),
             layer_metadata: HashMap::new(),
@@ -693,6 +1047,7 @@ mod tests {
                 asset_id: 7,
                 gain: 1.0,
                 muted: false,
+                ..Default::default()
             }],
             runtime: Default::default(),
             q0rgs: vec![Q0rg {
@@ -702,6 +1057,7 @@ mod tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "sound".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: Vec::new(),
@@ -745,10 +1101,61 @@ mod tests {
         let media = q0video::q0v::Q0vFile::parse(bytes).expect("parse imported q0v");
         assert!(media.spec.audio);
         assert!(!media.spec.video);
-        assert_eq!(media.spec.audio_sample_rate, EDITOR_AUDIO_SAMPLE_RATE);
-        assert_eq!(media.spec.audio_channels, EDITOR_AUDIO_CHANNELS);
-        assert!(media.audio_samples_per_channel > 0);
+        assert_eq!(media.spec.audio_sample_rate, 24_000);
+        assert_eq!(media.spec.audio_channels, 1);
+        assert_eq!(media.audio_samples_per_channel, samples.len() as u64);
+        let restored: Vec<i16> = media
+            .audio_pcm_le_bytes()
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|raw| i16::from_le_bytes([raw[0], raw[1]]))
+            .collect();
+        assert_eq!(restored, samples);
         std::fs::remove_file(path).expect("cleanup wav fixture");
+    }
+
+    #[test]
+    fn compressed_import_keeps_the_original_bitstream_and_plays_at_editor_rate() {
+        for extension in ["mp3", "ogg", "flac"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../q0video/tests/fixtures/tone.{extension}"));
+            let original = std::fs::read(&path).unwrap();
+            let bytes = transcode_audio_to_q0v(&path).unwrap();
+            assert_eq!(bytes.len(), original.len() + 80);
+            assert_eq!(&bytes[80..], original);
+            let media = q0video::q0v::Q0vFile::parse(bytes.clone()).unwrap();
+            assert_eq!(media.audio_codec(), q0video::q0v::AudioCodec::Source);
+            assert_eq!(media.spec.audio_sample_rate, 44_100);
+            assert_eq!(media.spec.audio_channels, 1);
+            let project = project_with_audio(bytes, 1);
+            let chunk = mix_timeline_audio_chunk(&project, 1, 2000, 12_000).unwrap();
+            assert!(chunk.iter().any(|sample| sample.abs() > 0.05));
+            assert!(chunk
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0] == pair[1]));
+            let waveform = waveform_from_q0v_bytes(&media_bytes_arc(&project)).unwrap();
+            assert!(waveform.bins.iter().any(|(_, max)| *max > 0.05));
+            let first = q0video::q0v::audio_view_shared(&media_bytes_arc(&project))
+                .unwrap()
+                .decoded_pcm()
+                .unwrap();
+            let second = q0video::q0v::audio_view_shared(&media_bytes_arc(&project))
+                .unwrap()
+                .decoded_pcm()
+                .unwrap();
+            assert!(std::sync::Arc::ptr_eq(&first, &second));
+        }
+    }
+
+    fn media_bytes_arc(project: &ProjectV2) -> std::sync::Arc<Vec<u8>> {
+        let Asset::Q0v(media) = &project.assets[0] else {
+            panic!("audio fixture")
+        };
+        std::sync::Arc::clone(&media.bytes)
     }
 
     #[test]
@@ -845,6 +1252,7 @@ mod tests {
         project.q0rgs[0].layers[0]
             .placements
             .push(q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 3,
                 target: Target::Asset(7),

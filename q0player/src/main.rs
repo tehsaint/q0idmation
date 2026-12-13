@@ -7,9 +7,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use q0player::ui::PlayerApp;
-
-include!(concat!(env!("OUT_DIR"), "/window_icon.rs"));
+use q0player::ui::app::PreviewOptions;
+use q0player::ui::launch::{self, Launch};
 
 #[derive(Debug, PartialEq, Eq)]
 enum StartupAction {
@@ -28,29 +27,78 @@ fn startup_action(argument: Option<OsString>) -> StartupAction {
 
 fn print_help() {
     println!(
-        "q0player {}\n\nUsage: q0player [MOVIE.q0s]\n\nOptions:\n  -h, --help       Show this help\n  -V, --version    Show version",
+        "q0player {}\n\nUsage: q0player [OPTIONS] [MOVIE.q0s]\n\nOptions:\n  -h, --help       Show this help\n  -V, --version    Show version\n  --preview       Play the scene without player panels (Esc closes)\n  --all-scenes    Play document scenes in order in preview mode\n  --delete-after-load  Remove an editor-owned temporary preview after loading\n  --qir FILE      Run a QIR bundle as its app would (Q0Build test runs)",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-fn native_options() -> eframe::NativeOptions {
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([640.0, 420.0])
-        .with_title("q0player")
-        .with_icon(q0_window_icon());
-    eframe::NativeOptions {
-        viewport,
-        // Match q0editor: lyon emits one fill mesh and the native framebuffer
-        // resolves triangle-edge coverage. This gives smooth vector edges
-        // without painting a second translucent outline or creating dark halos.
-        multisampling: 4,
-        ..Default::default()
-    }
+/// The app this program carries, when a QIR bundle is attached, or the
+/// bundle `--qir file` names.
+fn qir_bundle(
+    arguments: &[OsString],
+) -> Option<Result<q0qir::Bundle, q0player::ui::qir_app::QirErrorInfo>> {
+    let path = match arguments {
+        [flag, path, ..] if flag == "--qir" => PathBuf::from(path),
+        _ => {
+            let exe = std::env::current_exe().ok()?;
+            // Only the tail is read: a plain q0player has no bundle there.
+            let mut file = std::fs::File::open(&exe).ok()?;
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::End(-(q0qir::TRAILER_LEN as i64)))
+                .ok()?;
+            let mut tail = [0_u8; q0qir::TRAILER_LEN];
+            file.read_exact(&mut tail).ok()?;
+            q0qir::Trailer::read(&tail).ok()?;
+            exe
+        }
+    };
+    let bundle = match q0qir::Bundle::read_from_file(&path, false) {
+        Ok(bundle) if bundle.manifest.diagnostics.verify_on_start => {
+            q0qir::Bundle::read_from_file(&path, true)
+        }
+        other => other,
+    };
+    Some(bundle.map_err(|error| q0player::ui::qir_app::QirErrorInfo::from_bundle_error(&error)))
 }
 
 fn main() -> Result<(), eframe::Error> {
-    let initial_file = match startup_action(std::env::args_os().nth(1)) {
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(bundle) = qir_bundle(&arguments) {
+        let skip = usize::from(arguments.first().is_some_and(|flag| flag == "--qir")) * 2;
+        let args = arguments
+            .iter()
+            .skip(skip)
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        return launch::run(Launch {
+            qir: Some(bundle),
+            args,
+            ..Launch::default()
+        });
+    }
+    let mut preview = PreviewOptions::default();
+    let mut file = None;
+    for argument in std::env::args_os().skip(1) {
+        match argument.to_str() {
+            Some("--preview") => preview.enabled = true,
+            Some("--all-scenes") => preview.all_scenes = true,
+            Some("--delete-after-load") => preview.delete_after_load = true,
+            Some("--help" | "-h" | "--version" | "-V") => {
+                file = Some(argument);
+                break;
+            }
+            Some(flag) if flag.starts_with('-') => {
+                eprintln!("unknown option: {flag}");
+                return Ok(());
+            }
+            _ if file.is_none() => file = Some(argument),
+            _ => {
+                eprintln!("only one movie path can be opened");
+                return Ok(());
+            }
+        }
+    }
+    let initial_file = match startup_action(file) {
         StartupAction::Launch(path) => path,
         StartupAction::Help => {
             print_help();
@@ -62,11 +110,11 @@ fn main() -> Result<(), eframe::Error> {
         }
     };
 
-    eframe::run_native(
-        "q0player",
-        native_options(),
-        Box::new(move |cc| Box::new(PlayerApp::new(initial_file, &cc.egui_ctx))),
-    )
+    launch::run(Launch {
+        initial_file,
+        preview,
+        ..Launch::default()
+    })
 }
 
 #[cfg(test)]
@@ -87,16 +135,22 @@ mod tests {
 
     #[test]
     fn native_window_uses_the_q0player_icon() {
-        let options = native_options();
+        let options = launch::native_options(launch::PREFERRED_MULTISAMPLING);
         let icon = options.viewport.icon.expect("q0player viewport icon");
         assert_eq!((icon.width, icon.height), (48, 48));
         assert_eq!(icon.rgba.len(), 48 * 48 * 4);
-        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(icon
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0));
     }
 
     #[test]
     fn native_window_matches_q0editor_four_sample_msaa() {
-        assert_eq!(native_options().multisampling, 4);
+        assert_eq!(launch::PREFERRED_MULTISAMPLING, 4);
+        assert_eq!(launch::native_options(4).multisampling, 4);
     }
 
     #[test]

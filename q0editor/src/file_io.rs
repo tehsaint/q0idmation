@@ -5,17 +5,80 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use q0s_format::v2::{
-    parse as parse_v2, wire_equivalent, write as write_v2, ProjectV2, Q1S_V2_MAGIC,
+    parse as parse_v2, wire_equivalent, write_packed as write_v2, ProjectV2, Q1S_V2_MAGIC,
 };
 use q0s_format::{migrate_v1_to_v2, parse_q1s, Q1S_MAGIC};
 
 pub const Q1S_EXTENSION: &str = "q1s";
 pub const Q0LANG_EXTENSIONS: &[&str] = &["q0l", "q0lang"];
 pub const MAX_Q0LANG_BYTES: u64 = 8 * 1024 * 1024;
-/// Refuse unexpectedly large projects before allocating a matching buffer.
-/// Normal beta projects are far smaller; 256 MiB still leaves ample room for
-/// embedded raster assets while preventing accidental multi-gigabyte loads.
+/// Large legacy projects are mapped on Windows rather than copied into RAM.
+/// The format parser interns repeated media and bounds unique payload memory.
+#[cfg(windows)]
+pub const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(not(windows))]
 pub const MAX_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+const BUFFERED_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+
+enum ProjectBytes {
+    Buffered(Vec<u8>),
+    #[cfg(windows)]
+    Mapped {
+        mapping: memmap2::Mmap,
+        _file: File,
+    },
+}
+
+impl AsRef<[u8]> for ProjectBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Buffered(bytes) => bytes,
+            #[cfg(windows)]
+            Self::Mapped { mapping, .. } => mapping,
+        }
+    }
+}
+
+fn read_project_bytes(path: &Path) -> Result<ProjectBytes, FileError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow other readers, but hold off writers and deletion for the entire
+        // mapping lifetime. The unsafe mapping therefore sees immutable bytes.
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let file = options.open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_PROJECT_BYTES {
+        return Err(FileError::TooLarge {
+            size,
+            max: MAX_PROJECT_BYTES,
+        });
+    }
+    #[cfg(windows)]
+    if size > BUFFERED_PROJECT_BYTES {
+        // SAFETY: the live file handle denies writes/deletion on Windows and
+        // is retained with the mapping until all parsing has finished.
+        let mapping = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        return Ok(ProjectBytes::Mapped {
+            mapping,
+            _file: file,
+        });
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(BUFFERED_PROJECT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > BUFFERED_PROJECT_BYTES {
+        return Err(FileError::TooLarge {
+            size: bytes.len() as u64,
+            max: BUFFERED_PROJECT_BYTES,
+        });
+    }
+    Ok(ProjectBytes::Buffered(bytes))
+}
 
 static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -55,20 +118,8 @@ impl From<q0s_format::Error> for FileError {
 }
 
 pub fn load_project(path: &Path) -> Result<ProjectV2, FileError> {
-    let size = fs::metadata(path)?.len();
-    if size > MAX_PROJECT_BYTES {
-        return Err(FileError::TooLarge {
-            size,
-            max: MAX_PROJECT_BYTES,
-        });
-    }
-    let bytes = fs::read(path)?;
-    if bytes.len() as u64 > MAX_PROJECT_BYTES {
-        return Err(FileError::TooLarge {
-            size: bytes.len() as u64,
-            max: MAX_PROJECT_BYTES,
-        });
-    }
+    let storage = read_project_bytes(path)?;
+    let bytes = storage.as_ref();
     if bytes.len() < 6 {
         return Err(FileError::Empty);
     }
@@ -77,17 +128,22 @@ pub fn load_project(path: &Path) -> Result<ProjectV2, FileError> {
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
 
     if magic == Q1S_MAGIC && version == 1 {
-        let v1 = parse_q1s(&bytes)?;
+        let v1 = parse_q1s(bytes)?;
         let mut project = migrate_v1_to_v2(v1)?;
         q0s_format::v2::assign_missing_instance_ids(&mut project)?;
         Ok(project)
     } else if magic == Q1S_V2_MAGIC {
-        let mut project = parse_v2(&bytes)?;
+        let mut project = parse_v2(bytes)?;
         if version < q0s_format::v2::Q1S_VERSION_RIGGING {
             q0s_format::v2::assign_missing_instance_ids(&mut project)?;
         }
         if version == q0s_format::v2::Q1S_VERSION_AUDIO_CLIP_FX {
             crate::audio::migrate_legacy_audio_placements(&mut project);
+            q0s_format::v2::validate(&project)?;
+        }
+        // Symbols duplicated by older editors each copied their videos and
+        // sounds; they share one copy now.
+        if crate::library_transfer::merge_duplicate_media(&mut project) > 0 {
             q0s_format::v2::validate(&project)?;
         }
         Ok(project)
@@ -97,6 +153,10 @@ pub fn load_project(path: &Path) -> Result<ProjectV2, FileError> {
 }
 
 pub fn save_project(path: &Path, project: &ProjectV2) -> Result<(), FileError> {
+    // Graphics nothing uses stay in the open project, where undo and the
+    // clipboard may still want them, but are not written.
+    let lean = crate::graphics::lean_for_save(project);
+    let project = lean.as_ref().unwrap_or(project);
     let bytes = write_v2(project)?;
     // Do not put bytes on disk unless the writer's result can be parsed back
     // as a complete project. The staged file is also read back byte-for-byte
@@ -296,13 +356,42 @@ pub fn save_q0lang_document(path: &Path, text: &str) -> io::Result<()> {
     write_bytes_atomic(path, text.as_bytes())
 }
 
-pub fn pick_open_path() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("q0editor documents", &["q1s", "q0l", "q0lang"])
+pub(crate) fn open_dialog() -> crate::platform::FileDialog {
+    crate::platform::FileDialog::new()
+        .add_filter(
+            "q0editor documents",
+            &["q1s", "fla", "xfl", "q0l", "q0lang", "qx", "q0ex"],
+        )
         .add_filter("q0s project (.q1s)", &[Q1S_EXTENSION])
+        .add_filter(
+            "Adobe Animate or Flash (.fla, .xfl, .swf)",
+            q0fla::IMPORT_EXTENSIONS,
+        )
         .add_filter("q0lang source (.q0l, .q0lang)", Q0LANG_EXTENSIONS)
+        .add_filter("q0ex plugin (.qx, .q0ex)", &q0ex::EXTENSIONS)
         .add_filter("any", &["*"])
-        .pick_file()
+}
+
+pub(crate) fn fla_import_dialog() -> crate::platform::FileDialog {
+    crate::platform::FileDialog::new().add_filter(
+        "Adobe Animate or Flash (.fla, .xfl, .swf)",
+        q0fla::IMPORT_EXTENSIONS,
+    )
+}
+
+pub fn pick_q0fla_save_path(source: &Path) -> Option<PathBuf> {
+    let default_name = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| format!("{stem}.q1s"))
+        .unwrap_or_else(|| "imported.q1s".to_string());
+    let mut dialog = crate::platform::FileDialog::new()
+        .add_filter("q0s project (.q1s)", &[Q1S_EXTENSION])
+        .set_file_name(default_name);
+    if let Some(parent) = source.parent() {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.save_file()
 }
 
 pub fn pick_q0lang_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
@@ -310,7 +399,7 @@ pub fn pick_q0lang_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .unwrap_or("script.q0l");
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::platform::FileDialog::new()
         .add_filter("q0lang source (.q0l, .q0lang)", Q0LANG_EXTENSIONS)
         .set_file_name(default_name);
     if let Some(parent) = suggested.and_then(Path::parent) {
@@ -319,14 +408,16 @@ pub fn pick_q0lang_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
     dialog.save_file()
 }
 
-pub fn pick_bitmap_import_path() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("bitmap image", &["png", "jpg", "jpeg", "webp"])
-        .pick_file()
+pub(crate) fn bitmap_import_dialog() -> crate::platform::FileDialog {
+    crate::platform::FileDialog::new().add_filter("bitmap image", &["png", "jpg", "jpeg", "webp"])
 }
 
-pub fn pick_media_import_path() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+pub(crate) fn model_import_dialog() -> crate::platform::FileDialog {
+    crate::platform::FileDialog::new().add_filter("3D model", q0model::EXTENSIONS)
+}
+
+pub(crate) fn media_import_dialog() -> crate::platform::FileDialog {
+    crate::platform::FileDialog::new()
         .add_filter(
             "q0editor media",
             &[
@@ -336,7 +427,6 @@ pub fn pick_media_import_path() -> Option<PathBuf> {
         .add_filter("video", &["mp4", "q0v"])
         .add_filter("audio", &["wav", "mp3", "ogg", "flac"])
         .add_filter("bitmap image", &["png", "jpg", "jpeg", "webp"])
-        .pick_file()
 }
 
 pub fn is_supported_video_import_path(path: &Path) -> bool {
@@ -348,11 +438,11 @@ pub fn is_supported_video_import_path(path: &Path) -> bool {
 }
 
 pub fn pick_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::platform::FileDialog::new()
         .add_filter("q0s project (.q1s)", &[Q1S_EXTENSION])
         .set_file_name("untitled.q1s");
     if let Some(p) = suggested {
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             dialog = dialog.set_directory(parent);
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -372,7 +462,7 @@ pub fn pick_export_q0s_path(suggested: Option<&Path>) -> Option<PathBuf> {
         .and_then(|s| s.to_str())
         .map(|s| format!("{s}.q0s"))
         .unwrap_or_else(|| "movie.q0s".to_string());
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::platform::FileDialog::new()
         .add_filter("q0s movie (.q0s)", &["q0s"])
         .set_file_name(&default_name);
     if let Some(parent) = suggested.and_then(|p| p.parent()) {
@@ -457,6 +547,7 @@ mod tests {
         project.q0rgs[0].frame_count = 5;
         project.q0rgs[0].layers[0].placements = vec![
             q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 4,
                 target: q0s_format::v2::Target::Asset(1),
@@ -465,6 +556,7 @@ mod tests {
                 fx: Default::default(),
             },
             q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 0,
                 target: q0s_format::v2::Target::Asset(2),
@@ -530,6 +622,8 @@ mod tests {
         let file = File::create(&path).expect("create sparse project");
         file.set_len(MAX_PROJECT_BYTES + 1)
             .expect("grow sparse project");
+        // Loading denies concurrent writers, so the writing handle must be gone.
+        drop(file);
 
         assert!(matches!(
             load_project(&path),
@@ -587,6 +681,7 @@ mod tests {
         project.q0rgs[0].layers[0]
             .placements
             .push(q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 123,
                 frame: 0,
                 target: q0s_format::v2::Target::Asset(77),

@@ -8,7 +8,14 @@ use std::sync::{mpsc, Arc};
 use image::{DynamicImage, ImageBuffer, ImageOutputFormat, RgbaImage};
 use q0s_format::v2::ProjectV2;
 
+#[cfg(target_os = "android")]
+use crate::platform::Mp4Encoder;
+#[cfg(any(windows, all(unix, not(target_os = "android"))))]
+use q0video::mp4::Mp4Encoder;
+
 const MAX_RENDER_ALLOCATION_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RENDER_DIMENSION: u32 = 16_384;
+pub const MIN_RENDER_SCALE: f32 = 1.0;
 pub const MEDIA_TICKS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +180,9 @@ pub struct ExportOptions {
 
 impl ExportOptions {
     pub fn validate(&self, project: &ProjectV2) -> Result<(), String> {
+        if self.format == ExportFormat::Q0s && !project.is_scene_root(self.source_q0rg_id) {
+            return Err("choose a starting scene from this project".to_string());
+        }
         if !project
             .q0rgs
             .iter()
@@ -180,24 +190,25 @@ impl ExportOptions {
         {
             return Err("export source q0rg is missing".to_string());
         }
-        if self.format != ExportFormat::Q0s {
-            if self.width == 0 || self.height == 0 {
-                return Err("export size must be greater than zero".to_string());
-            }
-            if !matches!(self.supersampling, 1 | 2 | 4) {
-                return Err("supersampling must be 1x, 2x, or 4x".to_string());
-            }
-            let render_bytes = u64::from(self.width)
-                .checked_mul(u64::from(self.height))
-                .and_then(|pixels| pixels.checked_mul(u64::from(self.supersampling).pow(2)))
-                .and_then(|pixels| pixels.checked_mul(4))
-                .ok_or_else(|| "render size overflows the allocation limit".to_string())?;
-            if render_bytes > MAX_RENDER_ALLOCATION_BYTES {
-                return Err(format!(
-                    "render buffer would use more than {} mb",
-                    MAX_RENDER_ALLOCATION_BYTES / (1024 * 1024)
-                ));
-            }
+        if self.format == ExportFormat::Q0s {
+            return Ok(());
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err("export size must be greater than zero".to_string());
+        }
+        if !matches!(self.supersampling, 1 | 2 | 4) {
+            return Err("supersampling must be 1x, 2x, or 4x".to_string());
+        }
+        let render_bytes = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|pixels| pixels.checked_mul(u64::from(self.supersampling).pow(2)))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "render size overflows the allocation limit".to_string())?;
+        if render_bytes > MAX_RENDER_ALLOCATION_BYTES {
+            return Err(format!(
+                "render buffer would use more than {} mb",
+                MAX_RENDER_ALLOCATION_BYTES / (1024 * 1024)
+            ));
         }
         if self.first_frame > self.last_frame {
             return Err("first frame must not be after last frame".to_string());
@@ -333,11 +344,13 @@ pub struct Q0EncState {
     pub open: bool,
     pub selected_format: ExportFormat,
     pub source_q0rg_id: u16,
+    pub starting_scene_q0rg_id: u16,
     pub entire_timeline: bool,
     pub first_frame: u16,
     pub last_frame: u16,
     pub width: u32,
     pub height: u32,
+    pub render_scale: f32,
     pub supersampling: u8,
     pub transparent: bool,
     pub image_codec: ImageCodec,
@@ -368,11 +381,13 @@ impl Default for Q0EncState {
             open: false,
             selected_format: ExportFormat::Q0s,
             source_q0rg_id: 1,
+            starting_scene_q0rg_id: 1,
             entire_timeline: true,
             first_frame: 0,
             last_frame: 0,
             width: u32::from(crate::state::DEFAULT_STAGE_WIDTH),
             height: u32::from(crate::state::DEFAULT_STAGE_HEIGHT),
+            render_scale: MIN_RENDER_SCALE,
             supersampling: 2,
             transparent: false,
             image_codec: ImageCodec::Png,
@@ -398,6 +413,26 @@ impl Default for Q0EncState {
     }
 }
 
+pub fn max_render_scale(project: &ProjectV2) -> f32 {
+    let largest_dimension =
+        u32::from(project.meta.stage_width.max(project.meta.stage_height)).max(1);
+    (MAX_RENDER_DIMENSION as f32 / largest_dimension as f32).max(MIN_RENDER_SCALE)
+}
+
+fn sanitize_render_scale(project: &ProjectV2, scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_RENDER_SCALE, max_render_scale(project))
+    } else {
+        MIN_RENDER_SCALE
+    }
+}
+
+fn scaled_render_dimension(base: u16, scale: f32) -> u32 {
+    (f64::from(base) * f64::from(scale))
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
 impl Q0EncState {
     pub fn apply_persisted_preferences(
         &mut self,
@@ -416,20 +451,13 @@ impl Q0EncState {
         self.open = true;
         self.source_project_path = file_path.map(Path::to_path_buf);
         self.source_q0rg_id = project.meta.entry_q0rg_id;
-        self.width = u32::from(project.meta.stage_width);
-        self.height = u32::from(project.meta.stage_height);
+        self.starting_scene_q0rg_id = project.meta.entry_q0rg_id;
+        self.render_scale = MIN_RENDER_SCALE;
+        self.sync_render_dimensions(project);
         self.first_frame = 0;
         self.last_frame = source_last_frame(project, self.source_q0rg_id);
         self.sequence_subfolder = format!("{}-frames", project_stem(file_path));
         self.refresh_output_for_format(file_path);
-    }
-
-    pub fn toggle_for_project(&mut self, project: &ProjectV2, file_path: Option<&Path>) {
-        if self.open {
-            self.open = false;
-        } else {
-            self.open_for_project(project, file_path);
-        }
     }
 
     pub fn select_format(&mut self, format: ExportFormat, file_path: Option<&Path>) {
@@ -448,9 +476,8 @@ impl Q0EncState {
     }
 
     fn refresh_output_for_format(&mut self, file_path: Option<&Path>) {
-        let directory = self
-            .last_export_directory
-            .clone()
+        let directory = crate::platform::exports_dir()
+            .or_else(|| self.last_export_directory.clone())
             .or_else(|| file_path.and_then(Path::parent).map(Path::to_path_buf))
             .unwrap_or_default();
         if self.selected_format == ExportFormat::PngSequence {
@@ -475,7 +502,20 @@ impl Q0EncState {
         self.output_text = output.display().to_string();
     }
 
+    pub fn set_render_scale(&mut self, project: &ProjectV2, scale: f32) {
+        self.render_scale = sanitize_render_scale(project, scale);
+        self.sync_render_dimensions(project);
+    }
+
+    fn sync_render_dimensions(&mut self, project: &ProjectV2) {
+        self.width = scaled_render_dimension(project.meta.stage_width, self.render_scale);
+        self.height = scaled_render_dimension(project.meta.stage_height, self.render_scale);
+    }
+
     pub fn reconcile_with_project(&mut self, project: &ProjectV2) {
+        if !project.is_scene_root(self.starting_scene_q0rg_id) {
+            self.starting_scene_q0rg_id = project.meta.entry_q0rg_id;
+        }
         if !project
             .q0rgs
             .iter()
@@ -489,8 +529,8 @@ impl Q0EncState {
         if self.selected_format == ExportFormat::Image {
             self.last_frame = self.first_frame;
         }
-        self.width = self.width.max(1);
-        self.height = self.height.max(1);
+        self.render_scale = sanitize_render_scale(project, self.render_scale);
+        self.sync_render_dimensions(project);
         self.supersampling = match self.supersampling {
             1 | 2 | 4 => self.supersampling,
             _ => 2,
@@ -503,7 +543,11 @@ impl Q0EncState {
     pub fn current_options(&self) -> ExportOptions {
         ExportOptions {
             format: self.selected_format,
-            source_q0rg_id: self.source_q0rg_id,
+            source_q0rg_id: if self.selected_format == ExportFormat::Q0s {
+                self.starting_scene_q0rg_id
+            } else {
+                self.source_q0rg_id
+            },
             entire_timeline: self.entire_timeline,
             first_frame: self.first_frame,
             last_frame: self.last_frame,
@@ -514,7 +558,9 @@ impl Q0EncState {
             image_codec: self.image_codec,
             jpeg_quality: self.jpeg_quality,
             sequence_prefix: self.sequence_prefix.clone(),
-            sequence_create_subfolder: self.sequence_create_subfolder,
+            // Frames copied out of the app go as one folder.
+            sequence_create_subfolder: self.sequence_create_subfolder
+                || crate::platform::EXPORTS_IN_APP,
             gif_loop: self.gif_loop,
             gif_speed: self.gif_speed,
             mp4_bitrate: self.mp4_bitrate,
@@ -543,8 +589,13 @@ impl Q0EncState {
         self.current_validation(project)?;
         let mut output_path = PathBuf::from(self.output_text.trim());
         if self.selected_format == ExportFormat::PngSequence {
-            if self.sequence_create_subfolder {
+            if self.sequence_create_subfolder || crate::platform::EXPORTS_IN_APP {
                 output_path = output_path.join(self.sequence_subfolder.trim());
+            }
+            if crate::platform::EXPORTS_IN_APP && output_path.is_dir() {
+                // The frames of an earlier export, already copied out or given up.
+                std::fs::remove_dir_all(&output_path)
+                    .map_err(|error| format!("clear the previous frames: {error}"))?;
             }
         } else {
             let expected_extension = match self.selected_format {
@@ -563,6 +614,14 @@ impl Q0EncState {
         };
         let id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
+        let mut snapshot = project.clone();
+        if options.format == ExportFormat::Q0s
+            && options.source_q0rg_id != snapshot.meta.entry_q0rg_id
+        {
+            // Each scene keeps its own 2D camera when another one starts the
+            // movie. 3D camera setups already carry their own timeline ids.
+            snapshot.set_entry_scene(options.source_q0rg_id);
+        }
         self.queue.push(ExportJob {
             id,
             output_path,
@@ -571,7 +630,7 @@ impl Q0EncState {
             completed_units: 0,
             total_units,
             phase: "waiting".to_string(),
-            snapshot: project.clone(),
+            snapshot,
             source_project_path: self.source_project_path.clone(),
         });
         Ok(id)
@@ -590,6 +649,12 @@ impl Q0EncState {
 
     pub fn has_active_job(&self) -> bool {
         self.active_job_id.is_some()
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.active_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
 
     pub fn cancel_job(&mut self, id: u64) {
@@ -649,10 +714,18 @@ impl Q0EncState {
                             job.state = JobState::Completed;
                             job.completed_units = job.total_units;
                             job.phase = "completed".to_string();
+                            let delivered = if format == ExportFormat::PngSequence
+                                && crate::platform::EXPORTS_IN_APP
+                            {
+                                sequence_zip_path(&path)
+                            } else {
+                                path.clone()
+                            };
+                            crate::platform::export_finished(&delivered);
                             statuses.push(format!(
                                 "q0enc exported {}: {}",
                                 format.label(),
-                                path.display()
+                                delivered.display()
                             ));
                         }
                         Ok(WorkerOutcome::Cancelled) => {
@@ -895,28 +968,38 @@ fn export_q0v(
             timeline_frames: total,
             video: job.options.q0v_streams.video,
             audio: job.options.q0v_streams.audio,
-            audio_sample_rate: 48_000,
-            audio_channels: 2,
+            // A file without audio records no audio format, and the
+            // parse-back check below compares against what was recorded.
+            audio_sample_rate: if job.options.q0v_streams.audio {
+                48_000
+            } else {
+                0
+            },
+            audio_channels: if job.options.q0v_streams.audio { 2 } else { 0 },
         };
-        let mut writer = q0video::q0v::Q0vWriter::new(file, spec)?;
+        let mut writer = q0video::q0v::Q0vWriter::new_compressed(file, spec)?;
         if spec.video {
+            // Held drawings render the same frame again; those skip encoding.
+            let mut previous: Option<Vec<u8>> = None;
             for (offset, frame_number) in range.clone().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(WorkerOutcome::Cancelled);
                 }
                 progress(offset as u32, total, "encoding q0v video frames");
                 let rgba = render_frame(job.snapshot(), &job.options, frame_number);
-                let png = encode_image(
-                    &rgba,
-                    job.options.width,
-                    job.options.height,
-                    ImageCodec::Png,
-                    100,
-                )?;
-                writer.write_video_frame(
-                    (offset as u64).saturating_mul(MEDIA_TICKS_PER_SECOND) / u64::from(spec.fps),
-                    &png,
-                )?;
+                let pts =
+                    (offset as u64).saturating_mul(MEDIA_TICKS_PER_SECOND) / u64::from(spec.fps);
+                if previous.as_ref() == Some(&rgba) {
+                    writer.repeat_video_frame(pts)?;
+                } else {
+                    let png = q0video::q0v::encode_frame_png(
+                        &rgba,
+                        job.options.width,
+                        job.options.height,
+                    )?;
+                    writer.write_video_frame(pts, &png)?;
+                    previous = Some(rgba);
+                }
                 progress(offset as u32 + 1, total, "writing q0v video frames");
             }
         }
@@ -927,13 +1010,34 @@ fn export_q0v(
             progress(
                 if spec.video { total } else { 0 },
                 total,
-                "writing q0v pcm audio",
+                "compressing q0v audio",
             );
-            // q0s/q1s does not have audio timeline assets yet. The container
-            // is fully audio-capable now; until those assets land, an enabled
-            // stream is explicit, duration-correct silence rather than fake
-            // data masquerading as mixed timeline sound.
-            writer.write_silence(spec.expected_audio_samples_per_channel())?;
+            let source_start = u64::from(*range.start()) * 48_000 / u64::from(spec.fps);
+            let samples = spec.expected_audio_samples_per_channel();
+            let mut written = 0_u64;
+            while written < samples {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(WorkerOutcome::Cancelled);
+                }
+                let frames = (samples - written).min(12_000) as usize;
+                let mixed = crate::audio::mix_timeline_audio_chunk(
+                    job.snapshot(),
+                    job.options.source_q0rg_id,
+                    source_start + written,
+                    frames,
+                )
+                .unwrap_or_else(|| vec![0.0; frames * 2]);
+                let pcm = mixed
+                    .into_iter()
+                    .map(|sample| {
+                        (sample * 32767.0)
+                            .round()
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                    })
+                    .collect::<Vec<_>>();
+                writer.write_audio_pcm_i16(&pcm)?;
+                written += frames as u64;
+            }
         }
         let mut file = writer.finish()?;
         file.flush()
@@ -970,7 +1074,91 @@ fn export_q0v(
     result
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
+fn mp4_render_workers(options: &ExportOptions, total: u32) -> usize {
+    let pixels = u64::from(h264_encoded_dimension(options.width))
+        * u64::from(h264_encoded_dimension(options.height));
+    // Account for a supersampled stage plus an isolation surface, RGBA,
+    // NV12 and one look-ahead NV12 buffer per worker. Larger exports still
+    // use fewer workers, whichever limit (memory or CPU) they reach first.
+    let working_bytes = pixels * (8 * u64::from(options.supersampling).pow(2) + 8);
+    let memory_workers = (768 * 1024 * 1024 / working_bytes.max(1)).max(1) as usize;
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .clamp(1, 8)
+        .min(memory_workers)
+        .min(total.max(1) as usize)
+}
+
+/// Prepare independent frames concurrently, consume in timeline order.
+/// Each worker can prepare the frame after its queued result while the
+/// encoder waits for an earlier frame. A slow frame cannot cause an unbounded
+/// backlog, and dropping all receivers releases workers on cancellation or error.
+#[cfg(any(windows, unix, test))]
+fn ordered_render_frames<T: Send>(
+    range: RangeInclusive<u16>,
+    workers: usize,
+    cancel: &AtomicBool,
+    render: impl Fn(u16) -> Result<T, String> + Sync,
+    mut consume: impl FnMut(u32, T) -> Result<(), String>,
+) -> Result<WorkerOutcome, String> {
+    let stopped = AtomicBool::new(false);
+    let first = u32::from(*range.start());
+    let count = range.count();
+    let workers = workers.max(1).min(count.max(1));
+    std::thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            receivers.push(receiver);
+            let (render, stopped) = (&render, &stopped);
+            scope.spawn(move || {
+                for offset in (worker..count).step_by(workers) {
+                    if cancel.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let frame = (first + offset as u32) as u16;
+                    let rendered =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(frame)))
+                            .unwrap_or_else(|_| Err("frame renderer panicked".to_string()));
+                    let failed = rendered.is_err();
+                    if sender.send(rendered).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        }
+        let result = (|| {
+            for offset in 0..count {
+                let received = loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(WorkerOutcome::Cancelled);
+                    }
+                    match receivers[offset % workers]
+                        .recv_timeout(std::time::Duration::from_millis(50))
+                    {
+                        Ok(item) => break Ok(item),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break Err(()),
+                    }
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(WorkerOutcome::Cancelled);
+                }
+                let frame = received.map_err(|()| "frame renderer disconnected".to_string())??;
+                consume(offset as u32, frame)?;
+            }
+            Ok(WorkerOutcome::Completed)
+        })();
+        stopped.store(true, Ordering::Release);
+        drop(receivers);
+        result
+    })
+}
+
+#[cfg(any(windows, unix))]
 fn export_mp4(
     job: &ExportJob,
     cancel: &AtomicBool,
@@ -978,6 +1166,9 @@ fn export_mp4(
 ) -> Result<WorkerOutcome, String> {
     let range = job.options.frame_range(job.snapshot())?;
     let total = job.options.total_frames(job.snapshot())?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(WorkerOutcome::Cancelled);
+    }
     ensure_parent(&job.output_path)?;
     let staging = media_staging_path(&job.output_path, job.id, "mp4");
     if staging.exists() {
@@ -993,22 +1184,82 @@ fn export_mp4(
             fps: u32::from(job.snapshot().meta.fps.max(1)),
             bitrate: job.options.mp4_bitrate,
         };
-        let mut encoder = q0video::mp4::Mp4Encoder::create(&staging, spec)?;
-        for (offset, frame_number) in range.enumerate() {
-            if cancel.load(Ordering::Acquire) {
-                return Ok(WorkerOutcome::Cancelled);
-            }
-            progress(offset as u32, total, "encoding h.264 frames");
-            let rgba = render_frame(job.snapshot(), &job.options, frame_number);
-            let encoded = pad_rgba_to_even(
-                &rgba,
-                job.options.width,
-                job.options.height,
-                encoded_width,
-                encoded_height,
-            );
-            encoder.write_rgba_frame(&encoded)?;
-            progress(offset as u32 + 1, total, "writing mp4 samples");
+        #[cfg(not(target_os = "android"))]
+        let has_audio =
+            crate::audio::has_audible_timeline_audio(job.snapshot(), job.options.source_q0rg_id);
+        #[cfg(not(target_os = "android"))]
+        let mut encoder = Mp4Encoder::create_with_audio(
+            &staging,
+            spec,
+            has_audio.then(q0video::mp4::Mp4AudioSpec::default),
+        )?;
+        #[cfg(target_os = "android")]
+        let mut encoder = Mp4Encoder::create(&staging, spec)?;
+        #[cfg(not(target_os = "android"))]
+        let source_start = u64::from(*range.start())
+            * u64::from(crate::audio::EDITOR_AUDIO_SAMPLE_RATE)
+            / u64::from(spec.fps);
+        #[cfg(not(target_os = "android"))]
+        let mut audio_written = 0_u64;
+        progress(0, total, "rendering and encoding h.264 frames");
+        let project = job.snapshot();
+        let rasterizer = q0s_format::raster::FrameRasterizer::new(project);
+        let bg = project.meta.background_color;
+        let outcome = ordered_render_frames(
+            range,
+            mp4_render_workers(&job.options, total),
+            cancel,
+            |frame_number| {
+                let rgba = rasterizer.render_scaled(
+                    job.options.source_q0rg_id,
+                    frame_number,
+                    job.options.width,
+                    job.options.height,
+                    u32::from(job.options.supersampling),
+                    [bg.r, bg.g, bg.b, 255],
+                );
+                let encoded = pad_rgba_to_even(
+                    &rgba,
+                    job.options.width,
+                    job.options.height,
+                    encoded_width,
+                    encoded_height,
+                );
+                q0video::mp4::rgba_to_nv12(&encoded, encoded_width, encoded_height)
+            },
+            |offset, nv12| {
+                encoder.write_nv12_frame(&nv12)?;
+                #[cfg(not(target_os = "android"))]
+                if has_audio {
+                    let audio_end = (u64::from(offset + 1)
+                        * u64::from(crate::audio::EDITOR_AUDIO_SAMPLE_RATE))
+                    .div_ceil(u64::from(spec.fps));
+                    let frames = (audio_end - audio_written) as usize;
+                    let mixed = crate::audio::mix_timeline_audio_chunk(
+                        job.snapshot(),
+                        job.options.source_q0rg_id,
+                        source_start + audio_written,
+                        frames,
+                    )
+                    .ok_or("cannot mix mp4 timeline audio")?;
+                    let pcm: Vec<i16> = mixed
+                        .iter()
+                        .map(|sample| {
+                            (sample * 32768.0)
+                                .round()
+                                .clamp(i16::MIN as f32, i16::MAX as f32)
+                                as i16
+                        })
+                        .collect();
+                    encoder.write_audio_pcm_i16(&pcm)?;
+                    audio_written = audio_end;
+                }
+                progress(offset + 1, total, "rendering and encoding h.264 frames");
+                Ok(())
+            },
+        )?;
+        if matches!(outcome, WorkerOutcome::Cancelled) {
+            return Ok(outcome);
         }
         if cancel.load(Ordering::Acquire) {
             return Ok(WorkerOutcome::Cancelled);
@@ -1027,13 +1278,13 @@ fn export_mp4(
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn export_mp4(
     _job: &ExportJob,
     _cancel: &AtomicBool,
     _progress: impl FnMut(u32, u32, &str),
 ) -> Result<WorkerOutcome, String> {
-    Err("mp4 export currently requires the windows media foundation backend".to_string())
+    Err("mp4 export is not supported on this platform".to_string())
 }
 
 fn export_png_sequence(
@@ -1109,6 +1360,16 @@ fn export_png_sequence(
     match result {
         Ok(WorkerOutcome::Completed) if job.options.sequence_create_subfolder => {
             match std::fs::rename(&staging, &job.output_path) {
+                // A phone saves one file far more reliably than a folder:
+                // Android's folder picker refuses Download and the storage
+                // root, and copies hundreds of files one by one. The frames
+                // leave the app as one zip that unpacks into the folder.
+                Ok(()) if crate::platform::EXPORTS_IN_APP => {
+                    progress(total, total, "packing the frames into one zip");
+                    let packed = pack_sequence_zip(&job.output_path, &filenames);
+                    let _ = std::fs::remove_dir_all(&job.output_path);
+                    packed.map(|()| WorkerOutcome::Completed)
+                }
                 Ok(()) => Ok(WorkerOutcome::Completed),
                 Err(error) => {
                     let _ = std::fs::remove_dir_all(&staging);
@@ -1142,7 +1403,8 @@ fn render_frame(project: &ProjectV2, options: &ExportOptions, frame: u16) -> Vec
     let background = if transparent {
         [0, 0, 0, 0]
     } else {
-        [255, 255, 255, 255]
+        let bg = project.meta.background_color;
+        [bg.r, bg.g, bg.b, 255]
     };
     q0s_format::raster::rasterize_q0rg_frame_scaled(
         project,
@@ -1249,9 +1511,9 @@ fn pad_rgba_to_even(
     height: u32,
     encoded_width: u32,
     encoded_height: u32,
-) -> Vec<u8> {
+) -> std::borrow::Cow<'_, [u8]> {
     if width == encoded_width && height == encoded_height {
-        return rgba.to_vec();
+        return std::borrow::Cow::Borrowed(rgba);
     }
     let mut output = vec![255_u8; encoded_width as usize * encoded_height as usize * 4];
     for y in 0..height as usize {
@@ -1260,7 +1522,7 @@ fn pad_rgba_to_even(
         output[target_start..target_start + width as usize * 4]
             .copy_from_slice(&rgba[source_start..source_start + width as usize * 4]);
     }
-    output
+    std::borrow::Cow::Owned(output)
 }
 
 fn sync_existing_file(path: &Path) -> Result<(), String> {
@@ -1276,7 +1538,7 @@ fn sync_existing_file(path: &Path) -> Result<(), String> {
 fn verify_mp4(path: &Path) -> Result<(), String> {
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat mp4: {error}"))?;
     if metadata.len() < 32 {
-        return Err("media foundation produced an unexpectedly small mp4".to_string());
+        return Err("the encoder produced an unexpectedly small mp4".to_string());
     }
     let mut file =
         File::open(path).map_err(|error| format!("open mp4 for verification: {error}"))?;
@@ -1357,6 +1619,48 @@ fn media_staging_path(target: &Path, job_id: u64, extension: &str) -> PathBuf {
             ".{name}.q0enc-{}-{job_id}.tmp.{extension}",
             std::process::id()
         ))
+}
+
+/// The zip a PNG sequence in `folder` is packed into: beside it, named after it.
+pub(crate) fn sequence_zip_path(folder: &Path) -> PathBuf {
+    let name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "frames".to_string());
+    folder.with_file_name(format!("{name}.zip"))
+}
+
+/// Packs the frames `filenames` of `folder` into [`sequence_zip_path`], under
+/// a folder of the same name. PNGs are compressed already, so they are stored.
+fn pack_sequence_zip(folder: &Path, filenames: &[String]) -> Result<(), String> {
+    let zip_path = sequence_zip_path(folder);
+    let folder_name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "frames".to_string());
+    let file = File::create(&zip_path).map_err(|error| format!("create the zip: {error}"))?;
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+    let options = zip::write::FileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    let result = (|| {
+        for filename in filenames {
+            let bytes = std::fs::read(folder.join(filename))
+                .map_err(|error| format!("read {filename}: {error}"))?;
+            zip.start_file(format!("{folder_name}/{filename}"), options)
+                .map_err(|error| format!("pack {filename}: {error}"))?;
+            zip.write_all(&bytes)
+                .map_err(|error| format!("pack {filename}: {error}"))?;
+        }
+        zip.finish()
+            .and_then(|mut writer| writer.flush().map_err(Into::into))
+            .map_err(|error| format!("finish the zip: {error}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&zip_path);
+    }
+    result
 }
 
 fn sequence_staging_path(target: &Path, job_id: u64) -> PathBuf {
@@ -1467,9 +1771,10 @@ mod tests {
             asset_id: 1,
             width: 1,
             height: 1,
-            rgba: vec![255, 0, 0, 255],
+            rgba: vec![255, 0, 0, 255].into(),
         }));
-        project.q0rgs[0].layers[0].placements.push(Placement {
+        project.q0rgs[0].layers[0].push_placement(Placement {
+            pivot: None,
             instance_id: 0,
             frame: 0,
             target: Target::Asset(1),
@@ -1496,11 +1801,143 @@ mod tests {
     }
 
     #[test]
+    fn parallel_frames_preserve_order_and_bound_render_ahead() {
+        use std::sync::atomic::AtomicUsize;
+        let cancel = AtomicBool::new(false);
+        let started = AtomicUsize::new(0);
+        let mut seen = Vec::new();
+        let workers = 4;
+        let outcome = ordered_render_frames(
+            25..=48,
+            workers,
+            &cancel,
+            |frame| {
+                started.fetch_add(1, Ordering::SeqCst);
+                if frame == 25 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(frame)
+            },
+            |offset, frame| {
+                assert_eq!(frame, 25 + offset as u16);
+                // Each worker has one queued frame and one in preparation.
+                let consumed = offset as usize + 1;
+                assert!(started.load(Ordering::SeqCst) <= consumed + workers * 2);
+                seen.push(frame);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, WorkerOutcome::Completed));
+        assert_eq!(seen, (25..=48).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parallel_frames_release_waiting_workers_on_cancel_and_error() {
+        for stop in ["cancel", "render", "encode", "panic"] {
+            let cancel = AtomicBool::new(false);
+            let mut seen = Vec::new();
+            let result = ordered_render_frames(
+                0..=30,
+                4,
+                &cancel,
+                |frame| {
+                    if frame == 3 && stop == "render" {
+                        return Err("render failed".into());
+                    }
+                    assert!(!(frame == 3 && stop == "panic"), "simulated renderer panic");
+                    Ok(frame)
+                },
+                |_, frame| {
+                    seen.push(frame);
+                    if frame == 2 && stop == "cancel" {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    if frame == 2 && stop == "encode" {
+                        return Err("encode failed".into());
+                    }
+                    Ok(())
+                },
+            );
+            if stop == "cancel" {
+                assert!(matches!(result, Ok(WorkerOutcome::Cancelled)));
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(seen, vec![0, 1, 2]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_mp4_preserves_destination_and_removes_staging() {
+        let project = visual_project(12);
+        let output = unique_output("cancel-movie").with_extension("mp4");
+        std::fs::write(&output, b"existing movie").unwrap();
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+        state.select_format(ExportFormat::Mp4, None);
+        state.width = 64;
+        state.height = 64;
+        state.output_text = output.display().to_string();
+        state.enqueue(&project).unwrap();
+        let cancel = AtomicBool::new(false);
+        let job = &state.queue[0];
+        let outcome = export_mp4(job, &cancel, |completed, _, _| {
+            if completed == 2 {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+        assert!(matches!(outcome, WorkerOutcome::Cancelled));
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing movie");
+        assert!(!media_staging_path(&output, job.id, "mp4").exists());
+        std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
     fn q0enc_defaults_match_the_new_project_stage() {
         let project = crate::state::default_project();
         let state = Q0EncState::default();
         assert_eq!(state.width, u32::from(project.meta.stage_width));
         assert_eq!(state.height, u32::from(project.meta.stage_height));
+        assert_eq!(state.render_scale, 1.0);
+    }
+
+    #[test]
+    fn upscale_factor_drives_pixel_export_dimensions() {
+        let mut project = crate::state::default_project();
+        project.meta.stage_width = 640;
+        project.meta.stage_height = 360;
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+
+        state.set_render_scale(&project, 2.5);
+        assert_eq!(state.render_scale, 2.5);
+        assert_eq!((state.width, state.height), (1600, 900));
+
+        for format in [
+            ExportFormat::Mp4,
+            ExportFormat::Q0v,
+            ExportFormat::PngSequence,
+            ExportFormat::Gif,
+            ExportFormat::Image,
+        ] {
+            state.selected_format = format;
+            let options = state.current_options();
+            assert_eq!((options.width, options.height), (1600, 900));
+        }
+    }
+
+    #[test]
+    fn q0s_validation_does_not_require_pixel_dimensions() {
+        let project = crate::state::default_project();
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+        state.selected_format = ExportFormat::Q0s;
+        state.width = 0;
+        state.height = 0;
+        assert!(state.current_options().validate(&project).is_ok());
     }
 
     #[test]
@@ -1597,17 +2034,62 @@ mod tests {
     }
 
     #[test]
+    fn q0s_starts_at_the_selected_scene_from_the_queued_snapshot() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::default();
+        app.handle(&ctx, crate::app::Action::AddScene);
+        let source = app.session.current_q0rg_id;
+        let project = &mut app.state.project;
+        project.q0rgs[0].frame_count = 8;
+        project.q0rgs[1].frame_count = 1;
+        project.runtime.camera.enabled = true;
+        let old_camera = project.default_camera_state();
+        project.runtime.camera.insert_key(6, old_camera);
+        project
+            .runtime
+            .scene3d
+            .setup_mut(source, project.meta.stage_width, project.meta.stage_height)
+            .camera
+            .enabled = true;
+        let output = unique_output("starting-scene").with_extension("q0s");
+
+        app.handle(&ctx, crate::app::Action::OpenQ0Enc);
+        assert_eq!(app.q0enc.starting_scene_q0rg_id, source);
+        let project = &app.state.project;
+        let state = &mut app.q0enc;
+        state.output_text = output.display().to_string();
+        state.enqueue(project).expect("queue the second scene");
+        state.starting_scene_q0rg_id = project.meta.entry_q0rg_id;
+        state.start_queue();
+        let statuses = wait_for_queue(state);
+        assert!(
+            matches!(state.queue[0].state, JobState::Completed),
+            "{statuses:?}"
+        );
+        let parsed = q0s_format::parse_q0s_v2(&std::fs::read(&output).expect("read exported q0s"))
+            .expect("parse exported q0s");
+        assert_eq!(parsed.meta.entry_q0rg_id, source);
+        assert_eq!(parsed.scenes(), project.scenes());
+        assert_eq!(parsed.runtime.scene3d, project.runtime.scene3d);
+        assert_eq!(parsed.runtime.camera, Default::default());
+        assert_eq!(project.meta.entry_q0rg_id, 1);
+        assert!(project.runtime.camera.has_keyframe(6));
+        std::fs::remove_file(output).expect("cleanup q0s");
+    }
+
+    #[test]
     fn q0s_job_accepts_equivalent_noncanonical_editor_order() {
         let mut project = visual_project(8);
         project.assets.push(Asset::Bitmap(BitmapAsset {
             asset_id: 2,
             width: 1,
             height: 1,
-            rgba: vec![0, 255, 0, 255],
+            rgba: vec![0, 255, 0, 255].into(),
         }));
         project.assets.swap(0, 1);
         let layer = &mut project.q0rgs[0].layers[0];
-        layer.placements.push(Placement {
+        layer.push_placement(Placement {
+            pivot: None,
             instance_id: 0,
             frame: 6,
             target: Target::Asset(1),
@@ -1805,6 +2287,35 @@ mod tests {
     }
 
     #[test]
+    fn opaque_still_uses_document_background_color() {
+        let mut project = crate::state::default_project();
+        project.meta.stage_width = 1;
+        project.meta.stage_height = 1;
+        project.meta.background_color = q0s_format::v2::Rgba {
+            r: 18,
+            g: 52,
+            b: 86,
+            a: 255,
+        };
+        project.q0rgs[0].frame_count = 1;
+        let output = unique_output("document-background").with_extension("png");
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+        state.select_format(ExportFormat::Image, None);
+        state.width = 1;
+        state.height = 1;
+        state.supersampling = 1;
+        state.transparent = false;
+        state.output_text = output.display().to_string();
+        state.enqueue(&project).expect("enqueue opaque still");
+        state.start_queue();
+        wait_for_queue(&mut state);
+
+        let decoded = image::open(&output).expect("open opaque still").to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [18, 52, 86, 255]);
+        std::fs::remove_file(output).expect("cleanup opaque still");
+    }
+    #[test]
     fn cancelled_sequence_removes_its_private_staging_folder() {
         let project = visual_project(3);
         let output = unique_output("cancelled-frames");
@@ -1843,6 +2354,30 @@ mod tests {
         assert!(matches!(outcome, WorkerOutcome::Cancelled));
         assert!(!output.exists());
         assert!(!sequence_staging_path(&output, job.id).exists());
+    }
+
+    #[test]
+    fn png_sequences_pack_into_one_zip_of_their_folder() {
+        let root = std::env::temp_dir().join(format!("q0enc-zip-{}", std::process::id()));
+        let folder = root.join("walk-frames");
+        std::fs::create_dir_all(&folder).unwrap();
+        let names = ["walk_0001.png".to_string(), "walk_0002.png".to_string()];
+        for (index, name) in names.iter().enumerate() {
+            std::fs::write(folder.join(name), [index as u8; 3]).unwrap();
+        }
+        pack_sequence_zip(&folder, &names).unwrap();
+        let zip_path = sequence_zip_path(&folder);
+        assert_eq!(zip_path, root.join("walk-frames.zip"));
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 2);
+        for (index, name) in names.iter().enumerate() {
+            let mut entry = archive.by_index(index).unwrap();
+            assert_eq!(entry.name(), format!("walk-frames/{name}"));
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, vec![index as u8; 3]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1891,6 +2426,37 @@ mod tests {
     }
 
     #[test]
+    fn q0v_job_without_audio_completes() {
+        let project = visual_project(2);
+        let output = unique_output("silent").with_extension("q0v");
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+        state.select_format(ExportFormat::Q0v, None);
+        state.width = 2;
+        state.height = 2;
+        state.supersampling = 1;
+        state.q0v_streams = Q0vStreams {
+            video: true,
+            audio: false,
+        };
+        state.output_text = output.display().to_string();
+        state.enqueue(&project).expect("enqueue q0v");
+        state.start_queue();
+        wait_for_queue(&mut state);
+
+        assert!(
+            matches!(state.queue[0].state, JobState::Completed),
+            "{:?}",
+            state.queue[0].state
+        );
+        let parsed = q0video::q0v::Q0vFile::parse(std::fs::read(&output).unwrap())
+            .expect("parse exported q0v");
+        assert!(parsed.spec.video && !parsed.spec.audio);
+        assert_eq!(parsed.frames.len(), 2);
+        std::fs::remove_file(output).expect("cleanup q0v");
+    }
+
+    #[test]
     fn q0v_job_contains_seekable_video_and_duration_correct_pcm() {
         let project = visual_project(2);
         let output = unique_output("media").with_extension("q0v");
@@ -1914,6 +2480,10 @@ mod tests {
             .expect("parse exported q0v");
         assert!(parsed.spec.video && parsed.spec.audio);
         assert_eq!(parsed.frames.len(), 2);
+        assert_eq!(
+            parsed.frames[0].offset, parsed.frames[1].offset,
+            "the held frame is stored once"
+        );
         assert_eq!(
             parsed.audio_samples_per_channel,
             parsed.spec.expected_audio_samples_per_channel()
@@ -1945,7 +2515,58 @@ mod tests {
             state.queue[0].state
         );
         verify_mp4(&output).expect("verify exported mp4");
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(!bytes.windows(4).any(|data| data == b"mp4a"));
         std::fs::remove_file(output).expect("cleanup mp4");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp4_job_exports_compressed_timeline_audio_and_omits_muted_audio() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../q0video/tests/fixtures/tone.mp3");
+        let bytes = crate::audio::transcode_audio_to_q0v(&source).unwrap();
+        for muted in [false, true] {
+            let mut project = visual_project(24);
+            project
+                .assets
+                .push(q0s_format::v2::Asset::Q0v(q0s_format::v2::Q0vAsset {
+                    asset_id: 77,
+                    bytes: bytes.clone().into(),
+                }));
+            project.audio_clips.push(q0s_format::v2::AudioClip {
+                q0rg_id: 1,
+                layer_id: 1,
+                asset_id: 77,
+                start_frame: 6,
+                gain: 0.5,
+                muted,
+                ..Default::default()
+            });
+            let output = unique_output(if muted { "muted-audio" } else { "aac-audio" })
+                .with_extension("mp4");
+            let mut state = Q0EncState::default();
+            state.open_for_project(&project, None);
+            state.select_format(ExportFormat::Mp4, None);
+            state.width = 64;
+            state.height = 64;
+            state.supersampling = 1;
+            state.entire_timeline = false;
+            state.first_frame = 6;
+            state.last_frame = 17;
+            state.output_text = output.display().to_string();
+            state.enqueue(&project).unwrap();
+            state.start_queue();
+            wait_for_queue(&mut state);
+            assert!(
+                matches!(state.queue[0].state, JobState::Completed),
+                "{:?}",
+                state.queue[0].state
+            );
+            let bytes = std::fs::read(&output).unwrap();
+            assert_eq!(bytes.windows(4).any(|data| data == b"mp4a"), !muted);
+            std::fs::remove_file(output).unwrap();
+        }
     }
 
     #[test]

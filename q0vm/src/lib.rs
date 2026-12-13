@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const BYTECODE_MAGIC: [u8; 4] = *b"QVM\0";
-pub const BYTECODE_VERSION: u16 = 1;
+// Version 2 adds range iteration, version 3 host queries and the layer and
+// window channels. Older chunks remain readable; older players reject new
+// chunks at the header instead of misreading instructions.
+pub const BYTECODE_VERSION: u16 = 3;
 pub const DEFAULT_INSTRUCTION_BUDGET: usize = 100_000;
 pub const DEFAULT_STACK_LIMIT: usize = 4_096;
 pub const DEFAULT_CALL_DEPTH_LIMIT: usize = 128;
@@ -80,6 +83,40 @@ pub enum HostAction {
     ShellCommand { command: String, args: Vec<Value> },
     RigCommand { command: String, args: Vec<Value> },
     SceneCommand { command: String, args: Vec<Value> },
+    PhysicsCommand { command: String, args: Vec<Value> },
+    ParticlesCommand { command: String, args: Vec<Value> },
+    LightCommand { command: String, args: Vec<Value> },
+    LayerCommand { command: String, args: Vec<Value> },
+    WindowCommand { command: String, args: Vec<Value> },
+}
+
+/// Answers calls the host owns, such as `q0layer.touches(...)`, while a
+/// script runs. `vars` are the shared variables as they stand right then, so
+/// an answer can see where the script has just moved something.
+pub trait HostQuery {
+    fn query(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<Value, String>;
+}
+
+/// The host of a program that answers nothing, such as the editor's
+/// analysis or q0shell.
+pub struct NoHost;
+
+impl HostQuery for NoHost {
+    fn query(
+        &mut self,
+        name: &str,
+        _args: &[Value],
+        _vars: &BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        Err(format!(
+            "`{name}` is answered by q0player while the movie plays"
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +192,15 @@ pub enum Opcode {
     CallUser = 35,
     Return = 36,
     Scene = 37,
+    RangeStart = 38,
+    RangeNext = 39,
+    RangeEnd = 40,
+    Physics = 41,
+    Particles = 42,
+    Light = 43,
+    CallHost = 44,
+    Layer = 45,
+    Window = 46,
 }
 
 impl TryFrom<u8> for Opcode {
@@ -200,6 +246,15 @@ impl TryFrom<u8> for Opcode {
             35 => Self::CallUser,
             36 => Self::Return,
             37 => Self::Scene,
+            41 => Self::Physics,
+            42 => Self::Particles,
+            43 => Self::Light,
+            44 => Self::CallHost,
+            45 => Self::Layer,
+            46 => Self::Window,
+            38 => Self::RangeStart,
+            39 => Self::RangeNext,
+            40 => Self::RangeEnd,
             _ => return Err(()),
         })
     }
@@ -334,7 +389,7 @@ impl Chunk {
             return Err(BytecodeError::Malformed("bad qvm bytecode magic"));
         }
         let version = cursor.read_u16()?;
-        if version != BYTECODE_VERSION {
+        if !(1..=BYTECODE_VERSION).contains(&version) {
             return Err(BytecodeError::UnsupportedVersion(version));
         }
         let constant_count = cursor.read_u32()? as usize;
@@ -424,9 +479,19 @@ pub struct Vm {
     pub state: VmState,
     stack: Vec<Value>,
     locals: Vec<BTreeMap<String, Value>>,
+    ranges: Vec<RangeState>,
     ip: usize,
     stack_limit: usize,
     call_depth_limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RangeState {
+    current: f64,
+    stop: f64,
+    step: f64,
+    started: bool,
+    call_depth: usize,
 }
 
 impl Default for Vm {
@@ -441,6 +506,7 @@ impl Vm {
             state: VmState::default(),
             stack: Vec::new(),
             locals: Vec::new(),
+            ranges: Vec::new(),
             ip: 0,
             stack_limit: DEFAULT_STACK_LIMIT,
             call_depth_limit: DEFAULT_CALL_DEPTH_LIMIT,
@@ -463,16 +529,118 @@ impl Vm {
     }
 
     pub fn execute(&mut self, chunk: &Chunk, instruction_budget: usize) -> ExecutionReport {
+        self.execute_with_host(chunk, instruction_budget, &mut NoHost)
+    }
+
+    pub fn execute_with_host(
+        &mut self,
+        chunk: &Chunk,
+        instruction_budget: usize,
+        host: &mut dyn HostQuery,
+    ) -> ExecutionReport {
         let mut report = ExecutionReport::default();
         self.stack.clear();
         self.locals.clear();
+        self.ranges.clear();
         self.ip = 0;
         let budget = instruction_budget.max(1);
-        let result = self.run_range(chunk, chunk.code.len(), budget, &mut report);
+        let result = self.run_range(chunk, chunk.code.len(), budget, &mut report, host);
         if let Err((line, message)) = result {
             report.diagnostics.push(Diagnostic::new(line, message));
         }
         report
+    }
+
+    /// Dispatch one registered event to a snapshot of its q0lang handlers.
+    /// Handlers run against the same VM state and share one instruction budget.
+    pub fn dispatch_event(
+        &mut self,
+        event: &str,
+        args: &[Value],
+        instruction_budget: usize,
+    ) -> ExecutionReport {
+        self.dispatch_event_with_host(event, args, instruction_budget, &mut NoHost)
+    }
+
+    pub fn dispatch_event_with_host(
+        &mut self,
+        event: &str,
+        args: &[Value],
+        instruction_budget: usize,
+        host: &mut dyn HostQuery,
+    ) -> ExecutionReport {
+        let mut report = ExecutionReport::default();
+        let handlers = self.state.listeners.get(event).cloned().unwrap_or_default();
+        let budget = instruction_budget.max(1);
+        for handler in handlers {
+            if report.instructions_executed >= budget {
+                report.diagnostics.push(Diagnostic::new(
+                    0,
+                    format!("qvm instruction budget exceeded ({budget})"),
+                ));
+                break;
+            }
+            if let Err((line, message)) =
+                self.invoke_function(&handler, args, budget, &mut report, host)
+            {
+                report.diagnostics.push(Diagnostic::new(line, message));
+            }
+        }
+        report
+    }
+
+    fn invoke_function(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        budget: usize,
+        report: &mut ExecutionReport,
+        host: &mut dyn HostQuery,
+    ) -> Result<(), (usize, String)> {
+        let function = self
+            .state
+            .functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| (0, format!("unknown q0lang event handler `{name}`")))?;
+        if function.signature.params.len() != args.len() {
+            return Err((
+                0,
+                format!(
+                    "event handler `{name}` expects {} argument(s), got {}",
+                    function.signature.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        if self.locals.len() >= self.call_depth_limit {
+            return Err((
+                0,
+                format!("qvm call depth limit exceeded ({})", self.call_depth_limit),
+            ));
+        }
+
+        self.stack.clear();
+        self.locals.clear();
+        self.ranges.clear();
+        let locals = function
+            .signature
+            .params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect::<BTreeMap<_, _>>();
+        self.locals.push(locals);
+        self.ip = function.entry;
+        let result = self.run_range(&function.chunk, function.end, budget, report, host);
+        self.locals.clear();
+        self.stack.clear();
+        self.ranges.clear();
+        self.ip = 0;
+        match result {
+            Ok(RunSignal::Return(_) | RunSignal::Halt) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn run_range(
@@ -481,6 +649,7 @@ impl Vm {
         end: usize,
         budget: usize,
         report: &mut ExecutionReport,
+        host: &mut dyn HostQuery,
     ) -> Result<RunSignal, (usize, String)> {
         while self.ip < end {
             if report.instructions_executed >= budget {
@@ -533,12 +702,18 @@ impl Vm {
                     self.op_ordered_compare(CompareKind::GreaterEqual, report, line)
                 }
                 Opcode::CallMath => self.op_call_math(chunk, report, line),
-                Opcode::CallUser => self.op_call_user(chunk, budget, report, line),
+                Opcode::CallUser => self.op_call_user(chunk, budget, report, line, host),
+                Opcode::CallHost => self.op_call_host(chunk, report, line, host),
                 Opcode::GoRun => self.op_timeline(true, report),
                 Opcode::GoStop => self.op_timeline(false, report),
                 Opcode::Shell => self.op_host_call(chunk, HostChannel::Shell, report),
                 Opcode::Rig => self.op_host_call(chunk, HostChannel::Rig, report),
                 Opcode::Scene => self.op_host_call(chunk, HostChannel::Scene, report),
+                Opcode::Physics => self.op_host_call(chunk, HostChannel::Physics, report),
+                Opcode::Particles => self.op_host_call(chunk, HostChannel::Particles, report),
+                Opcode::Light => self.op_host_call(chunk, HostChannel::Light, report),
+                Opcode::Layer => self.op_host_call(chunk, HostChannel::Layer, report),
+                Opcode::Window => self.op_host_call(chunk, HostChannel::Window, report),
                 Opcode::Listen => self.op_listener(chunk, false),
                 Opcode::Unlisten => self.op_listener(chunk, true),
                 Opcode::Import => self.op_import(chunk),
@@ -547,6 +722,9 @@ impl Vm {
                 Opcode::Pop => self.pop().map(|_| ()),
                 Opcode::Jump => self.op_jump(chunk),
                 Opcode::JumpIfFalse => self.op_jump_if_false(chunk),
+                Opcode::RangeStart => self.op_range_start(),
+                Opcode::RangeNext => self.op_range_next(chunk),
+                Opcode::RangeEnd => self.op_range_end(),
             };
             result.map_err(|message| (line, message))?;
         }
@@ -561,6 +739,92 @@ impl Vm {
             .cloned()
             .ok_or_else(|| "qvm constant index outside pool".to_string())?;
         self.push(value)
+    }
+
+    fn op_range_start(&mut self) -> Result<(), String> {
+        let step = self.pop()?;
+        let stop = self.pop()?;
+        let start = self.pop()?;
+        let finite_number = |value: Value, argument: &str| match value {
+            Value::Number(number) if number.is_finite() => Ok(number),
+            _ => Err(format!("range {argument} must be a finite number")),
+        };
+        let start = finite_number(start, "start")?;
+        let stop = finite_number(stop, "stop")?;
+        let step = finite_number(step, "step")?;
+        if step == 0.0 {
+            return Err("range step must not be zero".to_string());
+        }
+        if self.ranges.len() >= self.stack_limit {
+            return Err(format!(
+                "qvm range nesting limit exceeded ({})",
+                self.stack_limit
+            ));
+        }
+        self.ranges.push(RangeState {
+            current: start,
+            stop,
+            step,
+            started: false,
+            call_depth: self.locals.len(),
+        });
+        Ok(())
+    }
+
+    fn op_range_next(&mut self, chunk: &Chunk) -> Result<(), String> {
+        let name = self.read_named_constant(chunk)?;
+        let local = match self.read_u8(chunk)? {
+            0 => false,
+            1 => true,
+            _ => return Err("invalid qvm range variable scope".to_string()),
+        };
+        let exit = self.read_u32(chunk)? as usize;
+        if chunk.code.get(exit) != Some(&(Opcode::RangeEnd as u8)) {
+            return Err("qvm range exit must point to range end".to_string());
+        }
+        let range = self
+            .ranges
+            .last_mut()
+            .filter(|range| range.call_depth == self.locals.len())
+            .ok_or_else(|| "qvm range iteration outside range".to_string())?;
+        if range.started {
+            let next = range.current + range.step;
+            if next == range.current {
+                return Err("range step is too small to advance the counter".to_string());
+            }
+            // Overflow in the direction of the finite stop simply exhausts
+            // the range; an infinite counter is never exposed to the script.
+            range.current = next;
+        }
+        if (range.step > 0.0 && range.current >= range.stop)
+            || (range.step < 0.0 && range.current <= range.stop)
+        {
+            self.ip = exit;
+            return Ok(());
+        }
+        range.started = true;
+        let value = Value::Number(range.current);
+        if local {
+            self.locals
+                .last_mut()
+                .ok_or_else(|| "qvm local range outside function".to_string())?
+                .insert(name, value);
+        } else {
+            self.state.vars.insert(name, value);
+        }
+        Ok(())
+    }
+
+    fn op_range_end(&mut self) -> Result<(), String> {
+        if !self
+            .ranges
+            .last()
+            .is_some_and(|range| range.call_depth == self.locals.len())
+        {
+            return Err("qvm range end outside range".to_string());
+        }
+        self.ranges.pop();
+        Ok(())
     }
 
     fn op_push_raw(&mut self, chunk: &Chunk) -> Result<(), String> {
@@ -766,12 +1030,32 @@ impl Vm {
         }
     }
 
+    fn op_call_host(
+        &mut self,
+        chunk: &Chunk,
+        report: &mut ExecutionReport,
+        line: usize,
+        host: &mut dyn HostQuery,
+    ) -> Result<(), String> {
+        let name = self.read_named_constant(chunk)?;
+        let argc = self.read_u8(chunk)? as usize;
+        let args = self.pop_args(argc)?;
+        match host.query(&name, &args, &self.state.vars) {
+            Ok(value) => self.push(value),
+            Err(message) => {
+                report.diagnostics.push(Diagnostic::new(line, message));
+                self.push(Value::Null)
+            }
+        }
+    }
+
     fn op_call_user(
         &mut self,
         chunk: &Chunk,
         budget: usize,
         report: &mut ExecutionReport,
         line: usize,
+        host: &mut dyn HostQuery,
     ) -> Result<(), String> {
         let name = self.read_named_constant(chunk)?;
         let argc = self.read_u8(chunk)? as usize;
@@ -809,12 +1093,14 @@ impl Vm {
             .collect::<BTreeMap<_, _>>();
         let return_ip = self.ip;
         let stack_base = self.stack.len();
+        let range_base = self.ranges.len();
         self.locals.push(locals);
         self.ip = function.entry;
-        let nested = self.run_range(&function.chunk, function.end, budget, report);
+        let nested = self.run_range(&function.chunk, function.end, budget, report, host);
         self.locals.pop();
         self.ip = return_ip;
         self.stack.truncate(stack_base);
+        self.ranges.truncate(range_base);
 
         match nested {
             Ok(RunSignal::Return(value)) => self.push(value),
@@ -851,6 +1137,11 @@ impl Vm {
             HostChannel::Shell => HostAction::ShellCommand { command, args },
             HostChannel::Rig => HostAction::RigCommand { command, args },
             HostChannel::Scene => HostAction::SceneCommand { command, args },
+            HostChannel::Physics => HostAction::PhysicsCommand { command, args },
+            HostChannel::Particles => HostAction::ParticlesCommand { command, args },
+            HostChannel::Light => HostAction::LightCommand { command, args },
+            HostChannel::Layer => HostAction::LayerCommand { command, args },
+            HostChannel::Window => HostAction::WindowCommand { command, args },
         });
         Ok(())
     }
@@ -1008,6 +1299,11 @@ enum HostChannel {
     Shell,
     Rig,
     Scene,
+    Physics,
+    Particles,
+    Light,
+    Layer,
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,6 +1475,108 @@ mod tests {
         let decoded = Chunk::decode(&bytes).expect("decode");
         assert_eq!(decoded, chunk);
         assert_eq!(decoded.encode().expect("re-encode"), bytes);
+    }
+
+    #[test]
+    fn version_one_chunks_remain_readable_and_future_versions_are_rejected() {
+        let mut chunk = Chunk::new();
+        chunk.emit_op(Opcode::Halt, 1);
+        let mut bytes = chunk.encode().unwrap();
+        bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(Chunk::decode(&bytes).unwrap(), chunk);
+        bytes[4..6].copy_from_slice(&4_u16.to_le_bytes());
+        assert_eq!(
+            Chunk::decode(&bytes),
+            Err(BytecodeError::UnsupportedVersion(4))
+        );
+    }
+
+    struct Touching;
+
+    impl HostQuery for Touching {
+        fn query(
+            &mut self,
+            name: &str,
+            args: &[Value],
+            vars: &BTreeMap<String, Value>,
+        ) -> Result<Value, String> {
+            match name {
+                "q0layer.touches" => Ok(Value::Bool(
+                    args.len() == 2 && vars.get("soul.x") == Some(&Value::Number(5.0)),
+                )),
+                _ => Err(format!("unknown `{name}`")),
+            }
+        }
+    }
+
+    #[test]
+    fn host_queries_answer_with_the_variables_as_they_stand() {
+        let mut chunk = Chunk::new();
+        let five = chunk.add_constant(Value::Number(5.0)).unwrap();
+        let soul_x = string_constant(&mut chunk, "soul.x");
+        let layer = chunk.add_constant(Value::String("bones".into())).unwrap();
+        let thing = chunk.add_constant(Value::String("soul".into())).unwrap();
+        let touches = string_constant(&mut chunk, "q0layer.touches");
+        let hit = string_constant(&mut chunk, "hit");
+        let missing = string_constant(&mut chunk, "q0layer.nope");
+        chunk.emit_op(Opcode::Constant, 1);
+        chunk.emit_u32(five);
+        chunk.emit_op(Opcode::StoreGlobal, 1);
+        chunk.emit_u32(soul_x);
+        chunk.emit_op(Opcode::Constant, 2);
+        chunk.emit_u32(layer);
+        chunk.emit_op(Opcode::Constant, 2);
+        chunk.emit_u32(thing);
+        chunk.emit_op(Opcode::CallHost, 2);
+        chunk.emit_u32(touches);
+        chunk.emit_u8(2);
+        chunk.emit_op(Opcode::StoreGlobal, 2);
+        chunk.emit_u32(hit);
+        chunk.emit_op(Opcode::CallHost, 3);
+        chunk.emit_u32(missing);
+        chunk.emit_u8(0);
+        chunk.emit_op(Opcode::Pop, 3);
+        chunk.emit_op(Opcode::Halt, 3);
+        let mut vm = Vm::new();
+        let report = vm.execute_with_host(&chunk, 100, &mut Touching);
+        assert_eq!(vm.state.vars.get("hit"), Some(&Value::Bool(true)));
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].line, 3);
+        let report = Vm::new().execute(&chunk, 100);
+        assert!(report.diagnostics[0]
+            .message
+            .contains("answered by q0player"));
+    }
+
+    #[test]
+    fn malformed_range_instructions_report_errors_without_panicking() {
+        for (scope, exit, expected) in [
+            (2, 0, "invalid qvm range variable scope"),
+            (0, u32::MAX, "range exit must point to range end"),
+            (0, 10, "range iteration outside range"),
+        ] {
+            let mut chunk = Chunk::new();
+            let name = string_constant(&mut chunk, "i");
+            chunk.emit_op(Opcode::RangeNext, 7);
+            chunk.emit_u32(name);
+            chunk.emit_u8(scope);
+            chunk.emit_u32(exit);
+            chunk.emit_op(Opcode::RangeEnd, 7);
+            let report = Vm::new().execute(&chunk, 100);
+            assert_eq!(report.diagnostics[0].line, 7);
+            assert!(
+                report.diagnostics[0].message.contains(expected),
+                "{:?}",
+                report.diagnostics
+            );
+        }
+        for opcode in [Opcode::RangeStart, Opcode::RangeNext, Opcode::RangeEnd] {
+            let mut chunk = Chunk::new();
+            chunk.emit_op(opcode, 8);
+            let report = Vm::new().execute(&chunk, 100);
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(report.diagnostics[0].line, 8);
+        }
     }
 
     #[test]

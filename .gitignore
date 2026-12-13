@@ -4,3 +4,12 @@
 /.vscode/
 /.idea/
 /maskeraser/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/player/build/
+/android/player/src/main/jniLibs/
+/android/local.properties
+__pycache__/
+*.pyc

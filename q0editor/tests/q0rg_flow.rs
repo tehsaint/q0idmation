@@ -50,6 +50,7 @@ fn seed_simple_shape(app: &mut EditorApp) -> u16 {
             },
             width: 1.0,
             cap: q0s_format::geom::CapShape::Round,
+            join: q0s_format::geom::JoinShape::Bevel,
         }),
     }));
     let q0rg_id = app.session.current_q0rg_id;
@@ -66,7 +67,8 @@ fn seed_simple_shape(app: &mut EditorApp) -> u16 {
         .iter_mut()
         .find(|l| l.layer_id == layer_id)
         .unwrap();
-    layer.placements.push(Placement {
+    layer.push_placement(Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(asset_id),
@@ -121,19 +123,32 @@ fn raw_graphics_ctrl_g_shortcut_reaches_convert_action() {
 
     invoke_shortcut(&mut app, egui::Key::G, egui::Modifiers::COMMAND);
 
-    let layer = app
-        .state
-        .project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .unwrap()
-        .layers
-        .iter()
-        .find(|layer| layer.layer_id == layer_id)
-        .unwrap();
+    let placements = |app: &EditorApp| {
+        app.state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .unwrap()
+            .placements
+            .clone()
+    };
+    // Ctrl+G asks for the symbol's name and folder first: nothing is made
+    // until the prompt is confirmed, which runs the convert action.
     assert!(matches!(
-        layer.placements.as_slice(),
+        placements(&app).as_slice(),
+        [Placement {
+            target: Target::Asset(_),
+            ..
+        }]
+    ));
+    drive_one(&mut app, Action::ConvertSelectionToQ0rg);
+    assert!(matches!(
+        placements(&app).as_slice(),
         [Placement {
             target: Target::Q0rg(_),
             ..
@@ -241,6 +256,7 @@ fn convert_to_q0rg_keeps_vector_appearance_attached_to_the_asset() {
         material_source: Vec::new(),
         clip_mask: Vec::new(),
         field_transform: q0s_format::transform::Affine::IDENTITY,
+        fill_gradient: None,
     };
     app.state
         .project
@@ -256,7 +272,16 @@ fn convert_to_q0rg_keeps_vector_appearance_attached_to_the_asset() {
 
     invoke_convert(&mut app);
 
-    assert_eq!(app.state.project.asset_appearances[&asset_id], appearance);
+    // The appearance stays with its drawing, moved with it into the symbol.
+    let kept = &app.state.project.asset_appearances[&asset_id];
+    assert_eq!(kept.material, appearance.material);
+    assert_eq!(
+        kept.erase_mask,
+        vec![moved_into_symbol(
+            &appearance.erase_mask[0],
+            registration(&app)
+        )]
+    );
     let outer = app
         .state
         .project
@@ -326,9 +351,11 @@ fn convert_clicked_raw_glow_to_q0rg_preserves_material_state() {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: q0s_format::transform::Affine::IDENTITY,
+            fill_gradient: None,
         },
     );
     app.state.project.q0rgs[0].layers[0].placements = vec![Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(asset_id),
@@ -440,9 +467,11 @@ fn convert_raw_area_to_q0rg_preserves_resolved_glow_pixels() {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: q0s_format::transform::Affine::IDENTITY,
+            fill_gradient: None,
         },
     );
     app.state.project.q0rgs[0].layers[0].placements = vec![Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(asset_id),
@@ -475,6 +504,7 @@ fn convert_raw_area_to_q0rg_preserves_resolved_glow_pixels() {
         objects: Vec::new(),
         bounds_min: Vec2::new(0.0, 0.0),
         bounds_max: Vec2::new(100.0, 100.0),
+        clip_region: None,
     };
     invoke_convert(&mut app);
 
@@ -575,9 +605,11 @@ fn convert_halo_only_raw_area_to_q0rg_preserves_visible_glow_without_loss() {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: q0s_format::transform::Affine::IDENTITY,
+            fill_gradient: None,
         },
     );
     app.state.project.q0rgs[0].layers[0].placements = vec![Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(asset_id),
@@ -605,6 +637,7 @@ fn convert_halo_only_raw_area_to_q0rg_preserves_visible_glow_without_loss() {
         objects: Vec::new(),
         bounds_min: Vec2::new(24.0, 40.0),
         bounds_max: Vec2::new(29.0, 60.0),
+        clip_region: None,
     };
     invoke_convert(&mut app);
 
@@ -622,7 +655,12 @@ fn convert_halo_only_raw_area_to_q0rg_preserves_visible_glow_without_loss() {
     let mut max_alpha_diff = 0u8;
     let mut sum_before = 0u64;
     let mut sum_after = 0u64;
-    for (before_px, after_px) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+    for (before_px, after_px) in before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
+    {
         if before_px != after_px {
             differing += 1;
         }
@@ -798,6 +836,7 @@ fn place_q0rg_instance_adds_placement_at_stage_center() {
         script: String::new(),
         layers: vec![q0s_format::v2::Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "Layer 1".to_string(),
             explicit_keyframes: Vec::new(),
             placements: Vec::new(),
@@ -837,9 +876,11 @@ fn place_q0rg_instance_rejects_indirect_cycle() {
         script: String::new(),
         layers: vec![q0s_format::v2::Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "Layer 1".to_string(),
             explicit_keyframes: Vec::new(),
             placements: vec![Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 0,
                 target: Target::Q0rg(root_id),
@@ -885,6 +926,7 @@ fn enter_then_breadcrumb_jump_returns_to_root() {
         script: String::new(),
         layers: vec![q0s_format::v2::Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "Layer 1".to_string(),
             explicit_keyframes: Vec::new(),
             placements: Vec::new(),
@@ -938,6 +980,7 @@ fn convert_full_marquee_real_bezier_raw_fill_to_q0rg_preserves_curve_handles_exa
         objects: Vec::new(),
         bounds_min,
         bounds_max,
+        clip_region: None,
     };
 
     invoke_convert(&mut app);
@@ -974,7 +1017,8 @@ fn convert_full_marquee_real_bezier_raw_fill_to_q0rg_preserves_curve_handles_exa
         })
         .expect("converted marquee vector curve");
     assert_eq!(
-        converted, &original,
+        converted,
+        &moved_into_symbol(&original, registration(&app)),
         "full marquee Convert to q0rg changed cubic anchors/handles and polygonized the curve"
     );
 }
@@ -1044,7 +1088,8 @@ fn convert_real_bezier_raw_fill_to_q0rg_preserves_curve_handles_exactly() {
         })
         .expect("converted vector curve");
     assert_eq!(
-        converted, &original,
+        converted,
+        &moved_into_symbol(&original, registration(&app)),
         "Convert to q0rg changed cubic anchors/handles and polygonized the curve"
     );
 }
@@ -1092,6 +1137,7 @@ fn convert_selected_raw_fill_to_q0rg_preserves_neighbouring_graphics() {
     app.state.project.q0rgs[0].layers[0]
         .placements
         .push(Placement {
+            pivot: None,
             instance_id: 0,
             frame: 0,
             target: Target::Asset(1),
@@ -1212,6 +1258,7 @@ fn delete_action_removes_selected_raw_fill_but_keeps_its_neighbour() {
     app.state.project.q0rgs[0].layers[0]
         .placements
         .push(Placement {
+            pivot: None,
             instance_id: 0,
             frame: 0,
             target: Target::Asset(1),
@@ -1305,9 +1352,11 @@ fn seed_mixed_raw_area(app: &mut EditorApp) -> (u16, u16, usize, usize) {
         script: String::new(),
         layers: vec![q0s_format::v2::Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "Layer 1".to_string(),
             explicit_keyframes: Vec::new(),
             placements: vec![Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 0,
                 target: Target::Asset(raw_asset_id),
@@ -1332,7 +1381,8 @@ fn seed_mixed_raw_area(app: &mut EditorApp) -> (u16, u16, usize, usize) {
         .find(|layer| layer.layer_id == layer_id)
         .unwrap();
     let raw_idx = layer.placements.len();
-    layer.placements.push(Placement {
+    layer.push_placement(Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(raw_asset_id),
@@ -1341,7 +1391,8 @@ fn seed_mixed_raw_area(app: &mut EditorApp) -> (u16, u16, usize, usize) {
         fx: Default::default(),
     });
     let object_idx = layer.placements.len();
-    layer.placements.push(Placement {
+    layer.push_placement(Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Q0rg(child_q0rg_id),
@@ -1376,6 +1427,7 @@ fn select_mixed_raw_area(
         }],
         bounds_min: Vec2::new(0.0, 0.0),
         bounds_max: Vec2::new(10.0, 10.0),
+        clip_region: None,
     };
 }
 
@@ -1470,9 +1522,11 @@ fn copy_paste_raw_glow_carries_appearance_with_fresh_asset_id() {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: q0s_format::transform::Affine::IDENTITY,
+            fill_gradient: None,
         },
     );
     app.state.project.q0rgs[0].layers[0].placements = vec![Placement {
+        pivot: None,
         instance_id: 0,
         frame: 0,
         target: Target::Asset(asset_id),
@@ -1491,6 +1545,9 @@ fn copy_paste_raw_glow_carries_appearance_with_fresh_asset_id() {
     let clipboard = app.session.clipboard.as_ref().expect("raw glow clipboard");
     assert_eq!(clipboard.raw_vectors.len(), 1);
     assert!(clipboard.raw_vectors[0].appearance.is_some());
+    let cursor = Vec2::new(180.0, 140.0);
+    let expected_delta = q0editor::selection_edit::paste_offset_for_target(clipboard, cursor);
+    app.session.stage_cursor = Some(cursor);
     drive_one(&mut app, Action::Paste);
 
     let layer = &app.state.project.q0rgs[0].layers[0];
@@ -1506,8 +1563,21 @@ fn copy_paste_raw_glow_carries_appearance_with_fresh_asset_id() {
         .get(&pasted_asset_id)
         .expect("pasted raw glow appearance");
     assert!(!pasted.material_source.is_empty());
-    assert!((pasted.field_transform.tx - 10.0).abs() < 1.0e-6);
-    assert!((pasted.field_transform.ty - 10.0).abs() < 1.0e-6);
+    assert!((pasted.field_transform.tx - expected_delta.x).abs() < 1.0e-6);
+    assert!((pasted.field_transform.ty - expected_delta.y).abs() < 1.0e-6);
+    let pasted_vector = app
+        .state
+        .project
+        .assets
+        .iter()
+        .find_map(|asset| match asset {
+            Asset::Vector(vector) if vector.asset_id == pasted_asset_id => Some(vector),
+            _ => None,
+        })
+        .expect("pasted raw glow vector");
+    let first = pasted_vector.paths[0].anchors[0].point;
+    assert!((first.x - (20.0 + expected_delta.x)).abs() < 1.0e-6);
+    assert!((first.y - (20.0 + expected_delta.y)).abs() < 1.0e-6);
     q0s_format::v2::validate(&app.state.project).expect("pasted raw glow validates");
 }
 
@@ -1575,6 +1645,7 @@ fn convert_dotted_raw_area_without_objects_to_q0rg() {
         objects: Vec::new(),
         bounds_min: Vec2::new(0.0, 0.0),
         bounds_max: Vec2::new(10.0, 10.0),
+        clip_region: None,
     };
 
     invoke_convert(&mut app);
@@ -1609,18 +1680,65 @@ fn edit_cut_removes_mixed_selection_and_paste_restores_both_kinds() {
     );
     assert!(app.session.clipboard.is_some());
 
-    drive_one(&mut app, Action::Paste);
+    drive_one(&mut app, Action::PasteInPlace);
     let root_layer = &app.state.project.q0rgs[0].layers[0];
     assert_eq!(
         root_layer.placements.len(),
         3,
         "remainder + pasted raw + pasted q0rg"
     );
-    assert!(root_layer
+    let pasted_q0rg = root_layer
         .placements
         .iter()
-        .any(|placement| matches!(placement.target, Target::Q0rg(_))));
-    q0s_format::v2::validate(&app.state.project).expect("cut/paste validates");
+        .find(|placement| matches!(placement.target, Target::Q0rg(_)))
+        .expect("pasted q0rg");
+    assert!((pasted_q0rg.transform.tx - 5.0).abs() < 1.0e-6);
+    assert!((pasted_q0rg.transform.ty - 0.0).abs() < 1.0e-6);
+    match &app.session.selection {
+        Selection::RawArea {
+            bounds_min,
+            bounds_max,
+            objects,
+            ..
+        } => {
+            assert_eq!(*bounds_min, Vec2::new(0.0, 0.0));
+            assert_eq!(*bounds_max, Vec2::new(10.0, 10.0));
+            assert_eq!(objects.len(), 1);
+        }
+        other => panic!("paste in place should select restored mixed area, got {other:?}"),
+    }
+    q0s_format::v2::validate(&app.state.project).expect("cut/paste-in-place validates");
+}
+
+/// Where the instance Convert to Symbol made on the stage sits: the new
+/// symbol's registration point, at the art's top-left.
+fn registration(app: &EditorApp) -> (f32, f32) {
+    app.state.project.q0rgs[0]
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.placements)
+        .find(|placement| matches!(placement.target, Target::Q0rg(_)))
+        .map(|placement| (placement.transform.tx, placement.transform.ty))
+        .expect("the converted instance")
+}
+
+/// `path` as it is kept inside a symbol whose registration is `at`.
+fn moved_into_symbol(path: &VPath, at: (f32, f32)) -> VPath {
+    let shift = |point: &mut Vec2| {
+        point.x += -at.0;
+        point.y += -at.1;
+    };
+    let mut path = path.clone();
+    for anchor in &mut path.anchors {
+        shift(&mut anchor.point);
+        if let Some(handle) = &mut anchor.in_handle {
+            shift(handle);
+        }
+        if let Some(handle) = &mut anchor.out_handle {
+            shift(handle);
+        }
+    }
+    path
 }
 
 // ---- internal: dispatch actions through the public action queue ----
@@ -1643,14 +1761,24 @@ fn invoke_breadcrumb_jump(app: &mut EditorApp, depth: usize) {
 
 fn invoke_shortcut(app: &mut EditorApp, key: egui::Key, modifiers: egui::Modifiers) {
     let ctx = egui::Context::default();
-    ctx.begin_frame(egui::RawInput {
-        events: vec![egui::Event::Key {
+    let event = if modifiers.command && key == egui::Key::C {
+        egui::Event::Copy
+    } else if modifiers.command && key == egui::Key::X {
+        egui::Event::Cut
+    } else if modifiers.command && key == egui::Key::V {
+        egui::Event::Paste("native clipboard payload".to_string())
+    } else {
+        egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers,
-        }],
+        }
+    };
+    ctx.begin_frame(egui::RawInput {
+        modifiers,
+        events: vec![event],
         ..Default::default()
     });
     q0editor::panels::menu::handle_global_shortcuts(app, &ctx);

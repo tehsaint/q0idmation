@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use egui::{FontId, TextStyle};
 use serde::{Deserialize, Serialize};
 
-use super::theme::{ColorRgb, Theme};
+use super::theme::Theme;
 
 const MAX_RECENT_FILES: usize = 10;
 
@@ -23,8 +23,8 @@ pub struct Settings {
     pub viewport_h: u32,
     pub recent: Vec<PathBuf>,
     pub loop_playback: bool,
-    pub show_left_panel: bool,
-    pub show_right_panel: bool,
+    /// Keep the bottom playback bar visible for movies without q0lang.
+    pub pin_transport: bool,
     /// Global UI text size in points. egui's stock 14pt was too small
     /// for q0player's dense panels, so the player owns this as a first-class
     /// setting instead of relying on OS scaling alone.
@@ -68,8 +68,7 @@ impl Default for Settings {
             viewport_h: 360,
             recent: Vec::new(),
             loop_playback: true,
-            show_left_panel: true,
-            show_right_panel: true,
+            pin_transport: false,
             text_size_points: default_text_size_points(),
             auto_resolution: true,
             supersample: 2,
@@ -84,9 +83,6 @@ impl Settings {
             Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             None => Self::default(),
         };
-        if settings.theme.accent == ColorRgb::new(0x0F, 0x84, 0xCE) {
-            settings.theme.accent = ColorRgb::new(0xC8, 0x10, 0x2E);
-        }
         settings.normalize();
         settings
     }

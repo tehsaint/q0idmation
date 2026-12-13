@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use geo::{BooleanOps, Buffer, Contains, Coord, LineString, MultiPolygon, Point, Polygon};
 use q0s_format::transform::Affine;
 use q0s_format::v2::{
-    Asset, Path as VPath, ProjectV2, Rgba, Target, Transform2D, Tween, Vec2, VectorAppearance,
+    Anchor, Asset, Path as VPath, ProjectV2, Rgba, Target, Transform2D, Vec2, VectorAppearance,
     VectorAsset, VectorMaterial,
 };
 
@@ -22,6 +22,7 @@ pub fn default_brush_appearance() -> VectorAppearance {
         material_source: Vec::new(),
         clip_mask: Vec::new(),
         field_transform: Affine::IDENTITY,
+        fill_gradient: None,
     }
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn merged_brush_appearance(
         material_source: Vec::new(),
         clip_mask: Vec::new(),
         field_transform: Affine::IDENTITY,
+        fill_gradient: None,
     }
 }
 
@@ -76,7 +78,7 @@ pub(crate) fn partition_appearance(
     } else {
         original.material_source.clone()
     };
-    let material_geometry = paths_to_coverage(&material_source);
+    let material_geometry = rendered_curve_paths_surface(&material_source);
     if material_geometry.0.is_empty() {
         return None;
     }
@@ -95,8 +97,9 @@ pub(crate) fn partition_appearance(
         material: original.material,
         erase_mask: original.erase_mask.clone(),
         material_source: material_source.clone(),
-        clip_mask: crate::brush::coverage_to_paths(&clip),
+        clip_mask: crate::brush::coverage_to_linear_paths(&clip),
         field_transform: original.field_transform,
+        fill_gradient: original.fill_gradient.clone(),
     };
     Some((make(source_clip), make(selected_clip)))
 }
@@ -118,7 +121,7 @@ pub(crate) fn partition_unclipped_appearance_by_source_subset(
         return None;
     }
     let inverse_field = original.field_transform.inverse()?;
-    let selected_source = paths_to_coverage(selected_paths);
+    let selected_source = rendered_curve_paths_surface(selected_paths);
     if selected_source.0.is_empty() {
         return None;
     }
@@ -136,7 +139,7 @@ pub(crate) fn partition_unclipped_appearance_by_source_subset(
     };
 
     let mut remainder = original.clone();
-    remainder.erase_mask = crate::brush::coverage_to_paths(&remainder_erase);
+    remainder.erase_mask = crate::brush::coverage_to_linear_paths(&remainder_erase);
 
     let material_source = if original.material_source.is_empty() {
         original_paths.to_vec()
@@ -147,8 +150,9 @@ pub(crate) fn partition_unclipped_appearance_by_source_subset(
         material: original.material,
         erase_mask: original.erase_mask.clone(),
         material_source,
-        clip_mask: crate::brush::coverage_to_paths(&selected_support),
+        clip_mask: crate::brush::coverage_to_linear_paths(&selected_support),
         field_transform: original.field_transform,
+        fill_gradient: original.fill_gradient.clone(),
     };
     Some((remainder, selected))
 }
@@ -274,6 +278,54 @@ pub(crate) fn paths_to_coverage(paths: &[VPath]) -> MultiPolygon<f64> {
     })
 }
 
+// The canonical brush geometry intentionally uses anchors alone for fast paint
+// merging. A clipped appearance is rendered from this surface, however, so it
+// must follow the same sampled Bezier outline as an uncut vector.
+fn rendered_curve_surface(vector: &VectorAsset) -> MultiPolygon<f64> {
+    if !vector.paths.iter().any(|path| {
+        path.anchors
+            .iter()
+            .any(|anchor| anchor.in_handle.is_some() || anchor.out_handle.is_some())
+    }) {
+        return crate::brush::vector_fill_geometry(vector);
+    }
+    let flattened = VectorAsset {
+        asset_id: vector.asset_id,
+        paths: vector
+            .paths
+            .iter()
+            .map(|path| VPath {
+                anchors: crate::render::flatten_path(path)
+                    .into_iter()
+                    .map(|point| Anchor {
+                        point,
+                        in_handle: None,
+                        out_handle: None,
+                    })
+                    .collect(),
+                closed: path.closed,
+            })
+            .collect(),
+        fill: vector.fill,
+        stroke: None,
+    };
+    crate::brush::vector_fill_geometry(&flattened)
+}
+
+fn rendered_curve_paths_surface(paths: &[VPath]) -> MultiPolygon<f64> {
+    rendered_curve_surface(&VectorAsset {
+        asset_id: 0,
+        paths: paths.to_vec(),
+        fill: Some(Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        }),
+        stroke: None,
+    })
+}
+
 pub(crate) fn mask_paths_to_coverage(paths: &[VPath]) -> MultiPolygon<f64> {
     paths_to_coverage(paths)
 }
@@ -284,7 +336,31 @@ pub(crate) fn material_support(
 ) -> MultiPolygon<f64> {
     match material {
         VectorMaterial::Solid => source.clone(),
-        VectorMaterial::SoftHalo { radius, .. } => source.buffer(f64::from(radius.max(0.0))),
+        VectorMaterial::SoftHalo { radius, .. } => {
+            use geo::algorithm::buffer::{BufferStyle, LineJoin};
+            use geo::Simplify;
+            let r = f64::from(radius.max(0.0));
+            if r <= 1.0e-6 || source.0.is_empty() {
+                return source.clone();
+            }
+            let vertex_count: usize = source
+                .0
+                .iter()
+                .map(|p| {
+                    p.exterior().0.len() + p.interiors().iter().map(|i| i.0.len()).sum::<usize>()
+                })
+                .sum();
+            let style =
+                BufferStyle::new(r).line_join(LineJoin::Round(std::f64::consts::TAU / 16.0));
+            if vertex_count > 192 {
+                let tol = (r * 0.04).clamp(0.15, 2.0);
+                let simplified = source.simplify(tol);
+                if !simplified.0.is_empty() {
+                    return simplified.buffer_with_style(style);
+                }
+            }
+            source.buffer_with_style(style)
+        }
     }
 }
 fn point_segment_distance_sq(point: Point<f64>, a: Coord<f64>, b: Coord<f64>) -> f64 {
@@ -399,7 +475,12 @@ pub(crate) fn prepare_visible_material_hit_tester(
     let inverse_field = appearance.field_transform.inverse()?;
     let support_is_post_material_clip = !appearance.clip_mask.is_empty();
     let support = if support_is_post_material_clip {
-        mask_paths_to_coverage(&appearance.clip_mask)
+        let clip = mask_paths_to_coverage(&appearance.clip_mask);
+        if appearance.material == VectorMaterial::Solid {
+            material_source_surface(vector, appearance).intersection(&clip)
+        } else {
+            clip
+        }
     } else {
         material_source_surface(vector, appearance)
     };
@@ -445,7 +526,7 @@ fn path_anchor_bounds(paths: &[VPath]) -> Option<(f32, f32, f32, f32)> {
     found.then_some((min_x, min_y, max_x, max_y))
 }
 
-fn transform_bounds(
+pub(crate) fn transform_bounds(
     bounds: (f32, f32, f32, f32),
     transform: Affine,
 ) -> Option<(f32, f32, f32, f32)> {
@@ -493,6 +574,24 @@ fn intersect_bounds(
 /// cutouts are ignored for the outer box unless they provably erase the complete
 /// finite envelope. Hit-testing remains exact while the transform UI stays cheap.
 pub(crate) fn fast_visible_material_bounds_for_paths(
+    vector: &VectorAsset,
+    appearance: Option<&VectorAppearance>,
+    path_indices: &[usize],
+) -> Option<(f32, f32, f32, f32)> {
+    if let Some(appearance) = appearance.filter(|appearance| is_masked_solid(appearance)) {
+        let visible = visible_material_surface_for_paths(vector, Some(appearance), path_indices);
+        let bounds = geo::BoundingRect::bounding_rect(&visible)?;
+        return Some((
+            bounds.min().x as f32,
+            bounds.min().y as f32,
+            bounds.max().x as f32,
+            bounds.max().y as f32,
+        ));
+    }
+    conservative_visible_material_bounds_for_paths(vector, appearance, path_indices)
+}
+
+fn conservative_visible_material_bounds_for_paths(
     vector: &VectorAsset,
     appearance: Option<&VectorAppearance>,
     path_indices: &[usize],
@@ -649,11 +748,12 @@ pub(crate) fn material_source_surface(
     vector: &VectorAsset,
     appearance: &VectorAppearance,
 ) -> MultiPolygon<f64> {
-    if appearance.material_source.is_empty() {
-        crate::brush::vector_fill_geometry(vector)
+    let source = if appearance.material_source.is_empty() {
+        vector
     } else {
-        paths_to_coverage(&appearance.material_source)
-    }
+        return rendered_curve_paths_surface(&appearance.material_source);
+    };
+    rendered_curve_surface(source)
 }
 
 fn clip_surface(surface: MultiPolygon<f64>, appearance: &VectorAppearance) -> MultiPolygon<f64> {
@@ -675,7 +775,7 @@ pub(crate) fn visible_source_surface_for_vector(
     vector: &VectorAsset,
     appearance: Option<&VectorAppearance>,
 ) -> MultiPolygon<f64> {
-    let source = crate::brush::vector_fill_geometry(vector);
+    let source = rendered_curve_surface(vector);
     let Some(appearance) = appearance else {
         return source;
     };
@@ -700,7 +800,7 @@ pub(crate) fn canonical_visible_source_surface_for_vector(
     appearance: &VectorAppearance,
 ) -> Option<MultiPolygon<f64>> {
     let inverse_field = appearance.field_transform.inverse()?;
-    let source = transform_surface(&crate::brush::vector_fill_geometry(vector), inverse_field);
+    let source = transform_surface(&rendered_curve_surface(vector), inverse_field);
     let clipped = if appearance.clip_mask.is_empty() {
         source
     } else {
@@ -717,6 +817,63 @@ pub(crate) fn canonical_visible_source_surface_for_vector(
 /// Full selectable visual support. Split fragments keep a frozen material
 /// source and a post-material clip, so moving a cut piece carries the exact
 /// resolved slice instead of generating a fresh glow along the cut edge.
+/// Computes the exact canonical-space intersection between `region` (in stage space)
+/// and the asset's visible material support without buffering the entire stroke.
+/// For `SoftHalo { radius }`, only source geometry within `radius` of `canonical_region`
+/// can contribute to `buffer(source, radius) ∩ canonical_region`.
+fn canonical_erase_cut_for_region(
+    vector: &VectorAsset,
+    appearance: &VectorAppearance,
+    region: &MultiPolygon<f64>,
+) -> Option<MultiPolygon<f64>> {
+    let inverse_field = appearance.field_transform.inverse()?;
+    let canonical_region = transform_surface(region, inverse_field);
+    let region_rect = geo::BoundingRect::bounding_rect(&canonical_region)?;
+    let local_support = if appearance.clip_mask.is_empty() {
+        match appearance.material {
+            VectorMaterial::Solid => {
+                material_source_surface(vector, appearance).intersection(&canonical_region)
+            }
+            VectorMaterial::SoftHalo { radius, .. } => {
+                let pad = f64::from(radius.max(0.0)) + 2.0;
+                let window = geo::Rect::new(
+                    geo::coord! {
+                        x: region_rect.min().x - pad,
+                        y: region_rect.min().y - pad,
+                    },
+                    geo::coord! {
+                        x: region_rect.max().x + pad,
+                        y: region_rect.max().y + pad,
+                    },
+                )
+                .to_polygon();
+                let local_source =
+                    material_source_surface(vector, appearance).intersection(&window);
+                if local_source.0.is_empty() {
+                    return None;
+                }
+                material_support(&local_source, appearance.material).intersection(&canonical_region)
+            }
+        }
+    } else if appearance.material == VectorMaterial::Solid {
+        material_source_surface(vector, appearance)
+            .intersection(&mask_paths_to_coverage(&appearance.clip_mask))
+            .intersection(&canonical_region)
+    } else {
+        mask_paths_to_coverage(&appearance.clip_mask).intersection(&canonical_region)
+    };
+    if local_support.0.is_empty() {
+        return None;
+    }
+    let mask = mask_paths_to_coverage(&appearance.erase_mask);
+    let canonical_cut = if mask.0.is_empty() {
+        local_support
+    } else {
+        local_support.difference(&mask)
+    };
+    (!canonical_cut.0.is_empty()).then_some(canonical_cut)
+}
+
 pub(crate) fn visible_material_surface_for_vector(
     vector: &VectorAsset,
     appearance: Option<&VectorAppearance>,
@@ -730,6 +887,9 @@ pub(crate) fn visible_material_surface_for_vector(
     let clipped = if appearance.clip_mask.is_empty() {
         let material_source = material_source_surface(vector, appearance);
         material_support(&material_source, appearance.material)
+    } else if appearance.material == VectorMaterial::Solid {
+        material_source_surface(vector, appearance)
+            .intersection(&mask_paths_to_coverage(&appearance.clip_mask))
     } else {
         mask_paths_to_coverage(&appearance.clip_mask)
     };
@@ -742,11 +902,38 @@ pub(crate) fn visible_material_surface_for_vector(
     transform_surface(&canonical_visible, appearance.field_transform)
 }
 
+pub(crate) fn is_masked_solid(appearance: &VectorAppearance) -> bool {
+    appearance.material == VectorMaterial::Solid
+        && (!appearance.clip_mask.is_empty() || !appearance.erase_mask.is_empty())
+}
+
+pub(crate) fn solid_masked_surface(
+    vector: &VectorAsset,
+    appearance: Option<&VectorAppearance>,
+) -> Option<MultiPolygon<f64>> {
+    let appearance = appearance.filter(|appearance| is_masked_solid(appearance))?;
+    Some(visible_material_surface_for_vector(
+        vector,
+        Some(appearance),
+    ))
+}
+
 pub(crate) fn visible_material_surface_for_paths(
     vector: &VectorAsset,
     appearance: Option<&VectorAppearance>,
     path_indices: &[usize],
 ) -> MultiPolygon<f64> {
+    if let Some(appearance) = appearance {
+        let all_closed_selected = vector
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.closed)
+            .all(|(index, _)| path_indices.contains(&index));
+        if all_closed_selected {
+            return visible_material_surface_for_vector(vector, Some(appearance));
+        }
+    }
     let subset = VectorAsset {
         asset_id: vector.asset_id,
         paths: path_indices
@@ -756,19 +943,10 @@ pub(crate) fn visible_material_surface_for_paths(
         fill: vector.fill,
         stroke: None,
     };
-    let subset_source = crate::brush::vector_fill_geometry(&subset);
+    let subset_source = rendered_curve_surface(&subset);
     let Some(appearance) = appearance else {
         return subset_source;
     };
-    let all_closed_selected = vector
-        .paths
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| path.closed)
-        .all(|(index, _)| path_indices.contains(&index));
-    if all_closed_selected {
-        return visible_material_surface_for_vector(vector, Some(appearance));
-    }
     let Some(inverse_field) = appearance.field_transform.inverse() else {
         return MultiPolygon(Vec::new());
     };
@@ -827,12 +1005,54 @@ pub(crate) fn asset_visible_material_bounds(
 /// footprint is intersected with the finite material support and then unioned
 /// into the asset-local mask. No radius is added to the eraser region.
 pub fn erase_visible_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> bool {
-    if region.0.is_empty() {
+    let mut changed = std::collections::HashSet::new();
+    let mut touches_named_or_filed = false;
+    erase_visible_region_impl(
+        app,
+        region,
+        true,
+        None,
+        &mut changed,
+        &mut touches_named_or_filed,
+    )
+}
+
+pub(crate) fn erase_visible_region_with_patch(
+    app: &mut EditorApp,
+    region: MultiPolygon<f64>,
+    patch: Option<&mut crate::state::LayerPatch>,
+    changed_out: &mut std::collections::HashSet<u16>,
+    touches_named_or_filed_out: &mut bool,
+) -> bool {
+    erase_visible_region_impl(
+        app,
+        region,
+        false,
+        patch,
+        changed_out,
+        touches_named_or_filed_out,
+    )
+}
+
+fn erase_visible_region_impl(
+    app: &mut EditorApp,
+    region: MultiPolygon<f64>,
+    snapshot: bool,
+    mut external_patch: Option<&mut crate::state::LayerPatch>,
+    changed_out: &mut std::collections::HashSet<u16>,
+    touches_named_or_filed_out: &mut bool,
+) -> bool {
+    if region.0.is_empty() || app.state.project.asset_appearances.is_empty() {
         return false;
     }
     let q0rg_id = app.session.current_q0rg_id;
     let layer_id = app.session.current_layer_id;
     let frame = app.session.current_frame;
+    if !app.state.project.layer_is_visible(q0rg_id, layer_id)
+        || app.state.project.layer_is_locked(q0rg_id, layer_id)
+    {
+        return false;
+    }
     let Some(layer) = app
         .state
         .project
@@ -844,42 +1064,101 @@ pub fn erase_visible_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> b
         return false;
     };
 
-    let mut hit_asset_ids = BTreeSet::new();
+    let Some(region_bounds) = geo::BoundingRect::bounding_rect(&region) else {
+        return false;
+    };
+    let mut candidate_ids = std::collections::HashSet::new();
     for (placement_idx, _) in crate::render::active_placements_at(layer, frame) {
         let Some(placement) = layer.placements.get(placement_idx) else {
             continue;
         };
-        if placement.transform != Transform2D::IDENTITY || !matches!(placement.tween, Tween::None) {
+        if placement.transform != Transform2D::IDENTITY || placement.tween.is_motion() {
             continue;
         }
         let Target::Asset(asset_id) = placement.target else {
             continue;
         };
-        let Some(appearance) = app.state.project.asset_appearances.get(&asset_id) else {
-            continue;
-        };
-        let Some(Asset::Vector(vector)) = app
-            .state
-            .project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == asset_id)
-        else {
-            continue;
-        };
-        if vector.fill.is_none() || vector.stroke.is_some() {
-            continue;
-        }
-        let visible_support = visible_material_surface_for_vector(vector, Some(appearance));
-        if !visible_support.intersection(&region).0.is_empty() {
-            hit_asset_ids.insert(asset_id);
+        if app.state.project.asset_appearances.contains_key(&asset_id) {
+            candidate_ids.insert(asset_id);
         }
     }
-    if hit_asset_ids.is_empty() {
+    if candidate_ids.is_empty() {
+        return false;
+    }
+    let mut cuts_by_asset = std::collections::BTreeMap::new();
+    let mut seen = 0_usize;
+    for asset in &app.state.project.assets {
+        let asset_id = asset.id();
+        if !candidate_ids.contains(&asset_id) {
+            continue;
+        }
+        seen += 1;
+        if let Asset::Vector(vector) = asset {
+            if vector.fill.is_some() && vector.stroke.is_none() {
+                if let Some(appearance) = app.state.project.asset_appearances.get(&asset_id) {
+                    let indices: Vec<_> = (0..vector.paths.len()).collect();
+                    if let Some((min_x, min_y, max_x, max_y)) =
+                        conservative_visible_material_bounds_for_paths(
+                            vector,
+                            Some(appearance),
+                            &indices,
+                        )
+                    {
+                        if !(f64::from(max_x) < region_bounds.min().x
+                            || f64::from(min_x) > region_bounds.max().x
+                            || f64::from(max_y) < region_bounds.min().y
+                            || f64::from(min_y) > region_bounds.max().y)
+                        {
+                            if let Some(canonical_cut) =
+                                canonical_erase_cut_for_region(vector, appearance, &region)
+                            {
+                                cuts_by_asset.insert(asset_id, canonical_cut);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if seen == candidate_ids.len() {
+            break;
+        }
+    }
+    if cuts_by_asset.is_empty() {
         return false;
     }
 
-    app.history.snapshot(&app.state.project);
+    let writable_asset_ids = cuts_by_asset.keys().copied().collect::<BTreeSet<_>>();
+    let pivot_before = app.session.history_pivot_state();
+    let mut own_patch = if snapshot {
+        crate::state::LayerPatch::capture_layers(&app.state.project, &[(q0rg_id, layer_id)])
+    } else {
+        None
+    };
+    if snapshot && own_patch.is_none() {
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
+    }
+    if let Some(patch) = own_patch.as_mut().or(external_patch.as_deref_mut()) {
+        patch.record_assets_before(&app.state.project, writable_asset_ids.iter().copied());
+    }
+    for &asset_id in &writable_asset_ids {
+        if app
+            .state
+            .project
+            .runtime
+            .library_item_folders
+            .contains_key(&q0s_format::v2::LibraryItemReference::Asset(asset_id))
+            || !crate::graphics::plain_name(
+                app.state
+                    .project
+                    .asset_names
+                    .get(&asset_id)
+                    .map(String::as_str),
+            )
+        {
+            *touches_named_or_filed_out = true;
+        }
+    }
     if crate::tools::materialize_layer_keyframe_for_edit(
         &mut app.state.project,
         q0rg_id,
@@ -895,11 +1174,20 @@ pub fn erase_visible_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> b
         q0rg_id,
         layer_id,
         frame,
-        &hit_asset_ids,
+        &writable_asset_ids,
     );
+    let mut cloned_count: isize = 0;
+    for (&original_id, &new_id) in &writable {
+        if new_id != original_id {
+            cloned_count += 1;
+            if let Some(patch) = own_patch.as_mut().or(external_patch.as_deref_mut()) {
+                patch.record_new_asset(new_id);
+            }
+        }
+    }
 
     let mut changed = false;
-    for original_asset_id in hit_asset_ids {
+    for (original_asset_id, canonical_cut) in cuts_by_asset {
         let asset_id = writable
             .get(&original_asset_id)
             .copied()
@@ -907,44 +1195,39 @@ pub fn erase_visible_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> b
         let Some(appearance) = app.state.project.asset_appearances.get(&asset_id).cloned() else {
             continue;
         };
-        let Some(Asset::Vector(vector)) = app
-            .state
-            .project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == asset_id)
-        else {
-            continue;
-        };
-        let support = visible_material_surface_for_vector(vector, Some(&appearance));
-        let visible_cut = support.intersection(&region);
-        if visible_cut.0.is_empty() {
-            continue;
-        }
-        let Some(inverse_field) = appearance.field_transform.inverse() else {
-            continue;
-        };
-        let canonical_cut = transform_surface(&visible_cut, inverse_field);
         let old_mask = mask_paths_to_coverage(&appearance.erase_mask);
         let new_mask = if old_mask.0.is_empty() {
             canonical_cut
         } else {
             old_mask.union(&canonical_cut)
         };
-        let new_paths = crate::brush::coverage_to_paths(&new_mask);
+        let new_paths = crate::brush::coverage_to_linear_paths(&new_mask);
         if new_paths != appearance.erase_mask {
             if let Some(entry) = app.state.project.asset_appearances.get_mut(&asset_id) {
                 entry.erase_mask = new_paths;
+                changed_out.insert(asset_id);
                 changed = true;
             }
         }
     }
 
     if changed {
-        app.textures.invalidate();
         app.session.selection = crate::state::Selection::None;
         app.session.status = "Appearance mask erased".to_string();
-        app.state.dirty = true;
+        if snapshot {
+            if let Some(patch) = own_patch {
+                app.history
+                    .push_layer_patch_with_pivot(patch, Some(pivot_before));
+            }
+            app.mark_raw_drawing_changed(
+                q0rg_id,
+                layer_id,
+                changed_out,
+                false,
+                cloned_count,
+                *touches_named_or_filed_out,
+            );
+        }
     }
     changed
 }
@@ -952,7 +1235,7 @@ pub fn erase_visible_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> b
 #[cfg(test)]
 mod tests {
     use geo::{Area, BoundingRect, Contains, Coord, LineString, Point, Polygon};
-    use q0s_format::v2::{Anchor, Placement};
+    use q0s_format::v2::{Anchor, GradientFill, GradientKind, GradientStop, Placement};
 
     use super::*;
 
@@ -1012,19 +1295,71 @@ mod tests {
                 material_source: Vec::new(),
                 clip_mask: Vec::new(),
                 field_transform: q0s_format::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
         app.state.project.q0rgs[0].layers[0]
             .placements
             .push(Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 0,
                 target: Target::Asset(1),
                 transform: Transform2D::IDENTITY,
-                tween: Tween::None,
+                tween: q0s_format::v2::Tween::None,
                 fx: Default::default(),
             });
         app
+    }
+
+    #[test]
+    fn splitting_gradient_fill_preserves_the_same_gradient_field_on_both_fragments() {
+        let path = square_path(0.0, 0.0, 10.0, 10.0);
+        let gradient = GradientFill {
+            kind: GradientKind::Radial,
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: Rgba {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 48,
+                    },
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: Rgba {
+                        r: 0,
+                        g: 0,
+                        b: 255,
+                        a: 220,
+                    },
+                },
+            ],
+            transform: Affine {
+                a11: 5.0,
+                a12: 0.5,
+                a21: -0.25,
+                a22: 4.0,
+                tx: 5.0,
+                ty: 5.0,
+            },
+        };
+        let original = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: Vec::new(),
+            clip_mask: Vec::new(),
+            field_transform: Affine::IDENTITY,
+            fill_gradient: Some(gradient.clone()),
+        };
+        let partition = rect_region(5.0, -5.0, 15.0, 15.0);
+        let (left, right) =
+            partition_appearance(&original, std::slice::from_ref(&path), &partition)
+                .expect("gradient partition");
+        assert_eq!(left.fill_gradient.as_ref(), Some(&gradient));
+        assert_eq!(right.fill_gradient.as_ref(), Some(&gradient));
     }
 
     #[test]
@@ -1139,6 +1474,7 @@ mod tests {
             material_source: vec![canonical_path],
             clip_mask: vec![square_path(-2.0, -2.0, 13.0, 22.0)],
             field_transform: field,
+            fill_gradient: None,
         };
 
         let current = visible_source_surface_for_vector(&vector, Some(&appearance));
@@ -1177,6 +1513,7 @@ mod tests {
             material_source: Vec::new(),
             clip_mask: Vec::new(),
             field_transform: Affine::IDENTITY,
+            fill_gradient: None,
         };
         // Exercise pre-existing mask content too: both partition paths must retain
         // the same already-erased pixels while assigning the selected glow support.

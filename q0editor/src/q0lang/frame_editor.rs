@@ -2,6 +2,7 @@ use egui::{FontFamily, FontId, RichText, TextEdit};
 use q0s_format::v2::FrameScript;
 
 use crate::app::{Action, EditorApp};
+use crate::ui::FitToScreen;
 
 pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(mut draft) = app.session.frame_script_editor.clone() else {
@@ -35,8 +36,20 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
         app.settings.q0lang_font_size.0.clamp(8.0, 72.0),
         FontFamily::Name(super::fonts::Q0LANG_FAMILY.into()),
     );
-    let parsed = super::parser::parse(&draft.source);
-    let diagnostics = parsed.diagnostics.clone();
+    let analysis = super::authoring::analyze(ctx, &draft.source);
+    let diagnostics = &analysis.diagnostics;
+    let text_edit_id = egui::Id::new((
+        "frame_script_source",
+        draft.q0rg_id,
+        draft.layer_id,
+        draft.frame,
+    ));
+    super::editor::edit_shortcuts(
+        ctx,
+        text_edit_id,
+        &mut draft.source,
+        app.settings.q0lang_tab_width.max(1) as usize,
+    );
     let had_existing = app
         .state
         .project
@@ -49,12 +62,14 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                 && script.frame == draft.frame
         });
 
+    let mut simple = app.settings.q0lang_simple;
+    let names = super::blocks::Names::of_project(&app.state.project, draft.q0rg_id);
     let mut open = true;
     let mut save = false;
     let mut remove = false;
     let mut close = false;
-    egui::Window::new(format!(
-        "Frame Code - {} / {} / {}",
+    crate::dialog::Dialog::new(format!(
+        "frame code - {} / {} / {}",
         q0rg_name,
         layer_name,
         draft.frame + 1
@@ -64,8 +79,11 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     .default_width(640.0)
     .default_height(480.0)
     .resizable(true)
+    .fit_to_screen(ctx)
     .show(ctx, |ui| {
         ui.horizontal(|ui| {
+            super::blocks::mode_switch(ui, &mut simple);
+            ui.separator();
             ui.label(RichText::new("q0lang frame code").strong());
             ui.separator();
             ui.label(
@@ -96,29 +114,54 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
         });
         ui.separator();
 
-        let theme_for_layouter = theme.clone();
-        let font_for_layouter = font_id.clone();
-        let mut layouter = move |ui: &egui::Ui, text: &str, wrap_width: f32| {
-            let job = super::syntax::layout_line(
-                text,
-                &theme_for_layouter,
-                font_for_layouter.clone(),
-                wrap_width,
-            );
-            ui.fonts(|fonts| fonts.layout_job(job))
-        };
-        ui.add_sized(
-            [
-                ui.available_width(),
-                (ui.available_height() - 115.0).max(180.0),
-            ],
-            TextEdit::multiline(&mut draft.source)
-                .id_source("frame_script_source")
-                .desired_width(f32::INFINITY)
-                .desired_rows(18)
-                .font(font_id.clone())
-                .layouter(&mut layouter),
-        );
+        if simple {
+            let issues = diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.line)
+                .collect::<Vec<_>>();
+            let height = (ui.available_height() - 115.0).max(220.0);
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                ui.set_min_height(height);
+                super::blocks::show(
+                    ui,
+                    text_edit_id.with("blocks"),
+                    &mut draft.source,
+                    &names,
+                    &issues,
+                );
+            });
+        } else {
+            super::authoring::tools_ui(ui, text_edit_id, &mut draft.source);
+            ui.separator();
+
+            let theme_for_layouter = theme.clone();
+            let font_for_layouter = font_id.clone();
+            let mut layouter = move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+                let job = super::syntax::layout_line(
+                    text,
+                    &theme_for_layouter,
+                    font_for_layouter.clone(),
+                    f32::INFINITY,
+                );
+                ui.fonts(|fonts| fonts.layout_job(job))
+            };
+            egui::ScrollArea::both()
+                .id_source(text_edit_id.with("scroll"))
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - 115.0).max(180.0))
+                .show(ui, |ui| {
+                    let output = TextEdit::multiline(&mut draft.source)
+                        .id(text_edit_id)
+                        .desired_width(ui.available_width().max(240.0))
+                        .desired_rows(18)
+                        .font(font_id.clone())
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    super::authoring::scroll_to_selection(ui, &output);
+                });
+        }
+        let analysis = super::authoring::analyze(ctx, &draft.source);
+        let diagnostics = &analysis.diagnostics;
 
         if !diagnostics.is_empty() {
             ui.separator();
@@ -126,31 +169,42 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                 .id_source("frame_script_diagnostics")
                 .max_height(70.0)
                 .show(ui, |ui| {
-                    for diagnostic in &diagnostics {
-                        ui.label(
-                            RichText::new(format!(
-                                "line {}: {}",
-                                diagnostic.line, diagnostic.message
-                            ))
-                            .small()
-                            .color(theme.syntax_signal.to_color32()),
-                        );
+                    for diagnostic in diagnostics {
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!(
+                                    "line {}: {}",
+                                    diagnostic.line, diagnostic.message
+                                ))
+                                .small()
+                                .color(theme.syntax_signal.to_color32()),
+                            )
+                            .clicked()
+                        {
+                            super::authoring::select_line(
+                                ctx,
+                                text_edit_id,
+                                &draft.source,
+                                diagnostic.line,
+                            );
+                        }
                     }
                 });
         }
 
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
+            if ui.button("save").clicked() {
                 save = true;
             }
             if ui
-                .add_enabled(had_existing, egui::Button::new("Remove frame code"))
+                .add_enabled(had_existing, egui::Button::new("remove frame code"))
                 .clicked()
             {
                 remove = true;
             }
-            if ui.button("Close").clicked() {
+            if ui.button("close").clicked() {
                 close = true;
             }
             ui.label(
@@ -162,13 +216,28 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     });
 
     if save {
-        app.history.snapshot(&app.state.project);
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
         app.state.project.runtime.frame_scripts.retain(|script| {
             script.q0rg_id != draft.q0rg_id
                 || script.layer_id != draft.layer_id
                 || script.frame != draft.frame
         });
         if !draft.source.trim().is_empty() {
+            if let Some(layer) = app
+                .state
+                .project
+                .q0rgs
+                .iter_mut()
+                .find(|q0rg| q0rg.q0rg_id == draft.q0rg_id)
+                .and_then(|q0rg| {
+                    q0rg.layers
+                        .iter_mut()
+                        .find(|layer| layer.layer_id == draft.layer_id)
+                })
+            {
+                layer.extend_timeline_through(draft.frame);
+            }
             app.state.project.runtime.frame_scripts.push(FrameScript {
                 q0rg_id: draft.q0rg_id,
                 layer_id: draft.layer_id,
@@ -184,7 +253,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
         } else {
             app.session.status = format!("removed empty frame code from frame {}", draft.frame + 1);
         }
-        app.state.dirty = true;
+        app.state.mark_dirty();
         app.session.reset_q0lang_preview();
     }
     if remove {
@@ -196,6 +265,10 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
         close = true;
     }
 
+    if simple != app.settings.q0lang_simple {
+        app.settings.q0lang_simple = simple;
+        app.settings.save();
+    }
     if close || !open {
         app.session.frame_script_editor = None;
     } else {

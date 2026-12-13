@@ -1,4 +1,49 @@
+mod layers;
+mod live;
+mod objects;
+#[cfg(any(feature = "native-ui", feature = "browser-gpu"))]
+mod transport;
+#[cfg(any(feature = "native-ui", feature = "qir-runtime"))]
 pub mod ui;
+
+/// What scripts read as `app.*` and `save.*` (q0.app). A QIR app fills it
+/// from its manifest; a movie opened in the player from its file name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppGlobals {
+    pub name: String,
+    pub id: String,
+    pub version: String,
+    pub author: String,
+    /// Running as an app of its own, built by Q0Build.
+    pub packaged: bool,
+    pub debug: bool,
+    /// The command line after the program, separated by spaces.
+    pub args: String,
+    pub saves: std::collections::BTreeMap<String, q0s_format::q0lang::runtime::RuntimeValue>,
+}
+
+/// `app.platform`.
+pub const PLATFORM: &str = if cfg!(target_os = "android") {
+    "android"
+} else if cfg!(target_arch = "wasm32") {
+    "web"
+} else if cfg!(windows) {
+    "windows"
+} else if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
+
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
+#[cfg(all(target_arch = "wasm32", feature = "browser-gpu"))]
+#[path = "ui/render.rs"]
+mod browser_render;
+
+pub use layers::WindowInfo;
+pub use live::{LiveDraws, ParticleDraw};
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -7,7 +52,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use q0s_format::q0lang::runtime::{
-    Runtime, RuntimeAction, RuntimeDiagnostic, RuntimeValue, TimelineTarget,
+    LayerRef, Runtime, RuntimeAction, RuntimeDiagnostic, RuntimeValue, TimelineTarget,
+    WindowCommand,
 };
 use q0s_format::rig::{RigControlOverride, RigRuntimeOverrides};
 use q0s_format::runtime_scene::RuntimeSceneState;
@@ -83,6 +129,10 @@ struct PlayerInputState {
     right: bool,
     jump: bool,
     jump_pressed: bool,
+    up: bool,
+    down: bool,
+    action: bool,
+    action_pressed: bool,
 }
 
 #[derive(Clone)]
@@ -91,6 +141,10 @@ pub(crate) struct PlayerAudioClip {
     pub(crate) end_sample_frame: u64,
     pub(crate) media: Arc<Q0vFile>,
     pub(crate) gain: f32,
+    pub(crate) source_offset_samples: u64,
+    pub(crate) pan: f32,
+    pub(crate) fade_in_ms: u32,
+    pub(crate) fade_out_ms: u32,
 }
 
 #[derive(Clone)]
@@ -106,9 +160,32 @@ pub struct Player {
     initial_script_diagnostics: Vec<RuntimeDiagnostic>,
     rig_runtime_overrides: RigRuntimeOverrides,
     scene_runtime: RuntimeSceneState,
+    synced_instance_positions: HashMap<q0s_format::v2::InstanceKey, (f64, f64)>,
+    /// Physics and particles q0lang runs while the movie plays.
+    live: live::Live,
+    runtime_bounds_cache: Option<(Arc<ProjectV2>, q0s_format::raster::RuntimeBoundsCache)>,
+    object_index: Option<(Arc<ProjectV2>, objects::ObjectIndex)>,
+    /// Outlines of the movie's artwork, for q0.layer's questions.
+    collision: Option<(Arc<ProjectV2>, q0s_format::collide::CollisionCache)>,
+    /// Layers that stop an instance: `q0layer.solid! layer, instance`.
+    solids: Vec<(LayerRef, String)>,
+    /// What scripts asked of the window, for the app to pick up.
+    window_requests: Vec<WindowCommand>,
+    /// Who the app is and what it saved: `app.*` and `save.*`.
+    app: AppGlobals,
+    window: WindowInfo,
+    /// The movie's scripts read `input.up` or `input.down`: touch screens
+    /// show a four-way pad.
+    four_way: bool,
+    objects: objects::ObjectWorld,
     scene_library: HashMap<String, Arc<ProjectV2>>,
     active_scene_alias: Option<String>,
+    document_scene_sequence: Vec<u16>,
     scene_generation: u64,
+    /// Bumped whenever the timeline jumps non-sequentially (script `gorun!`/
+    /// `gostop!`/`rootrun!`/`rootstop!`, seek, loop wrap, scene switch) so the
+    /// audio sink immediately resyncs to the new frame.
+    audio_sync_generation: u64,
     input: PlayerInputState,
     audio_timeline: Option<PlayerAudioTimeline>,
     playing: bool,
@@ -147,6 +224,7 @@ fn build_q0v_audio_timeline(media: Arc<Q0vFile>) -> Option<PlayerAudioTimeline> 
     if !media.spec.audio || media.spec.audio_channels == 0 || media.spec.audio_sample_rate == 0 {
         return None;
     }
+    media.audio_pcm_le_bytes().ok()?;
     let total_sample_frames = u64::from(media.spec.timeline_frames.max(1))
         .saturating_mul(u64::from(PLAYER_AUDIO_SAMPLE_RATE))
         .div_ceil(u64::from(media.spec.fps.max(1)))
@@ -158,6 +236,10 @@ fn build_q0v_audio_timeline(media: Arc<Q0vFile>) -> Option<PlayerAudioTimeline> 
             end_sample_frame,
             media,
             gain: 1.0,
+            source_offset_samples: 0,
+            pan: 0.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
         }],
         total_sample_frames,
         start_sample_frame: 0,
@@ -190,7 +272,8 @@ fn build_project_audio_timeline(project: &ProjectV2) -> Option<PlayerAudioTimeli
             let Asset::Q0v(asset) = asset else {
                 continue;
             };
-            let parsed = Arc::new(Q0vFile::parse(asset.bytes.clone()).ok()?);
+            let parsed = Arc::new(Q0vFile::parse_shared(Arc::clone(&asset.bytes)).ok()?);
+            parsed.audio_pcm_le_bytes().ok()?;
             parsed_by_asset.insert(clip.asset_id, Arc::clone(&parsed));
             parsed
         };
@@ -205,7 +288,9 @@ fn build_project_audio_timeline(project: &ProjectV2) -> Option<PlayerAudioTimeli
             .saturating_mul(u64::from(PLAYER_AUDIO_SAMPLE_RATE))
             / host_fps;
         let end_sample_frame = start_sample_frame
-            .saturating_add(source_duration_at_player_rate(&media))
+            .saturating_add(
+                source_duration_at_player_rate(&media).saturating_sub(clip.source_offset_samples),
+            )
             .min(boundary_sample_frame)
             .min(total_sample_frames);
         if end_sample_frame > start_sample_frame {
@@ -214,6 +299,10 @@ fn build_project_audio_timeline(project: &ProjectV2) -> Option<PlayerAudioTimeli
                 end_sample_frame,
                 media,
                 gain: clip.gain.clamp(0.0, 4.0),
+                source_offset_samples: clip.source_offset_samples,
+                pan: clip.pan,
+                fade_in_ms: clip.fade_in_ms,
+                fade_out_ms: clip.fade_out_ms,
             });
         }
     }
@@ -241,13 +330,17 @@ pub(crate) fn sample_audio_timeline(
         if channels == 0 {
             continue;
         }
-        let pcm = media.audio_pcm_le_bytes();
+        let Ok(pcm) = media.audio_pcm_le_bytes() else {
+            continue;
+        };
         let source_frames = pcm.len() / 2 / channels;
         if source_frames == 0 {
             continue;
         }
         let local_output_frame = sample_frame - clip.start_sample_frame;
-        let source_numerator = local_output_frame.saturating_mul(source_rate);
+        let source_numerator = local_output_frame
+            .saturating_add(clip.source_offset_samples)
+            .saturating_mul(source_rate);
         let source_index = (source_numerator / u64::from(PLAYER_AUDIO_SAMPLE_RATE)) as usize;
         let next_index = source_index.saturating_add(1).min(source_frames - 1);
         let fraction = (source_numerator % u64::from(PLAYER_AUDIO_SAMPLE_RATE)) as f32
@@ -263,9 +356,39 @@ pub(crate) fn sample_audio_timeline(
         };
         let a = read(source_index);
         let b = read(next_index);
-        mixed += (a + (b - a) * fraction) * clip.gain;
+        let settings = q0s_format::v2::AudioClip {
+            gain: clip.gain,
+            pan: clip.pan,
+            fade_in_ms: clip.fade_in_ms,
+            fade_out_ms: clip.fade_out_ms,
+            ..Default::default()
+        };
+        let gain = q0s_format::v2::audio_clip_channel_gain(
+            settings,
+            local_output_frame,
+            clip.end_sample_frame - clip.start_sample_frame,
+            PLAYER_AUDIO_SAMPLE_RATE,
+            output_channel,
+        );
+        mixed += (a + (b - a) * fraction) * gain;
     }
     mixed.clamp(-1.0, 1.0)
+}
+
+/// Whether any script of `project` reads `input.up` or `input.down`.
+fn reads_four_way(project: &ProjectV2) -> bool {
+    let reads = |source: &str| source.contains("input.up") || source.contains("input.down");
+    project.q0rgs.iter().any(|q0rg| reads(&q0rg.script))
+        || project
+            .runtime
+            .frame_scripts
+            .iter()
+            .any(|script| reads(&script.source))
+        || project.runtime.project_graph.nodes.iter().any(|node| {
+            node.kind == ProjectDependencyKind::Q0lang
+                && matches!(&node.source, ProjectDependencySource::Embedded(bytes)
+                    if reads(&String::from_utf8_lossy(bytes)))
+        })
 }
 
 fn build_bundled_scene_library(
@@ -279,7 +402,11 @@ fn build_bundled_scene_library(
         })
     {
         match &node.source {
-            ProjectDependencySource::Embedded(bytes) => match parse_q0s_v2(bytes) {
+            ProjectDependencySource::Embedded(bytes) => match parse_q0s_v2(bytes)
+                .and_then(|mut scene| {
+                    q0s_format::v2::assign_missing_instance_ids(&mut scene)?;
+                    Ok(scene)
+                }) {
                 Ok(scene) => {
                     scenes.insert(node.alias.clone(), Arc::new(scene));
                 }
@@ -343,9 +470,22 @@ impl Player {
             initial_script_diagnostics: Vec::new(),
             rig_runtime_overrides: RigRuntimeOverrides::new(),
             scene_runtime: RuntimeSceneState::new(),
+            synced_instance_positions: HashMap::new(),
+            live: Default::default(),
+            runtime_bounds_cache: None,
+            object_index: None,
+            collision: None,
+            solids: Vec::new(),
+            window_requests: Vec::new(),
+            app: AppGlobals::default(),
+            window: WindowInfo::default(),
+            four_way: false,
+            objects: objects::ObjectWorld::default(),
             scene_library: HashMap::new(),
             active_scene_alias: None,
+            document_scene_sequence: Vec::new(),
             scene_generation: 0,
+            audio_sync_generation: 0,
             input: PlayerInputState::default(),
             audio_timeline,
             playing: true,
@@ -361,85 +501,7 @@ impl Player {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if is_q0s_v2(bytes) {
             let project = parse_q0s_v2(bytes)?;
-            let entry_q0rg_id = project.meta.entry_q0rg_id;
-            let q = project
-                .q0rgs
-                .iter()
-                .find(|q| q.q0rg_id == entry_q0rg_id)
-                .ok_or(Error::Validation("entry q0rg missing"))?;
-            let frame_count = q.frame_count.max(1);
-            let entry_script = q.script.clone();
-            let fps = project.meta.fps.max(1);
-            let startup_q0lang = project
-                .runtime
-                .project_graph
-                .nodes
-                .iter()
-                .filter(|node| {
-                    node.parent_node_id.is_none() && node.kind == ProjectDependencyKind::Q0lang
-                })
-                .map(|node| (node.node_id, node.alias.clone(), node.source.clone()))
-                .collect::<Vec<_>>();
-            let audio_timeline = build_project_audio_timeline(&project);
-            let mut initial_script_diagnostics = Vec::new();
-            let scene_library =
-                build_bundled_scene_library(&project, &mut initial_script_diagnostics);
-            let inner = Inner::V2 {
-                project: Arc::new(project),
-                entry_q0rg_id,
-                frame_count,
-                fps,
-                frame_index: 0,
-            };
-            let mut player = Self {
-                inner,
-                q0lang: Some(Runtime::new()),
-                initial_script_diagnostics,
-                rig_runtime_overrides: RigRuntimeOverrides::new(),
-                scene_runtime: RuntimeSceneState::new(),
-                scene_library,
-                active_scene_alias: None,
-                scene_generation: 0,
-                input: PlayerInputState::default(),
-                audio_timeline,
-                playing: true,
-                loop_enabled: true,
-                accumulator_sec: 0.0,
-                frame_script_entries: 0,
-            };
-            let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
-            player.sync_q0lang_host_globals();
-            let mut startup_q0lang = startup_q0lang;
-            startup_q0lang.sort_by_key(|(node_id, _, _)| *node_id);
-            for (_, alias, source) in startup_q0lang {
-                match source {
-                    ProjectDependencySource::Embedded(bytes) => match String::from_utf8(bytes) {
-                        Ok(source) => {
-                            player.run_q0lang_source_with_budget(&source, &mut transition_budget)
-                        }
-                        Err(_) => player.initial_script_diagnostics.push(RuntimeDiagnostic {
-                            line: 0,
-                            message: format!(
-                                "embedded q0lang dependency `{alias}` is not valid utf-8"
-                            ),
-                        }),
-                    },
-                    ProjectDependencySource::External(path) => {
-                        player.initial_script_diagnostics.push(RuntimeDiagnostic {
-                            line: 0,
-                            message: format!(
-                                "external q0lang dependency `{alias}` ({path}) is not executed by q0player; export a bundled q0s"
-                            ),
-                        });
-                    }
-                }
-            }
-            let entries_before_init = player.frame_script_entries;
-            player.run_q0lang_source_with_budget(&entry_script, &mut transition_budget);
-            if player.frame_script_entries == entries_before_init {
-                player.run_current_frame_scripts(&mut transition_budget);
-            }
-            Ok(player)
+            Self::from_project_v2(project)
         } else {
             let movie = parse_q0s(bytes)?;
             Ok(Self {
@@ -451,9 +513,22 @@ impl Player {
                 initial_script_diagnostics: Vec::new(),
                 rig_runtime_overrides: RigRuntimeOverrides::new(),
                 scene_runtime: RuntimeSceneState::new(),
+                synced_instance_positions: HashMap::new(),
+                live: Default::default(),
+                runtime_bounds_cache: None,
+                object_index: None,
+                collision: None,
+                solids: Vec::new(),
+                window_requests: Vec::new(),
+                app: AppGlobals::default(),
+                window: WindowInfo::default(),
+                four_way: false,
+                objects: objects::ObjectWorld::default(),
                 scene_library: HashMap::new(),
                 active_scene_alias: None,
+                document_scene_sequence: Vec::new(),
                 scene_generation: 0,
+                audio_sync_generation: 0,
                 input: PlayerInputState::default(),
                 audio_timeline: None,
                 playing: true,
@@ -462,6 +537,110 @@ impl Player {
                 frame_script_entries: 0,
             })
         }
+    }
+
+    /// Build a live player directly from a parsed `ProjectV2` (loaded from
+    /// either `.q0s` v2+ or `.q1s` v2+).
+    pub fn from_project_v2(mut project: ProjectV2) -> Result<Self, Error> {
+        // Placements without an identity would all share one runtime
+        // state per timeline, and every nested q0rg would then show the
+        // frame of whichever was updated last.
+        q0s_format::v2::assign_missing_instance_ids(&mut project)?;
+        let entry_q0rg_id = project.meta.entry_q0rg_id;
+        let q = project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == entry_q0rg_id)
+            .ok_or(Error::Validation("entry q0rg missing"))?;
+        let frame_count = q.frame_count.max(1);
+        let entry_script = q.script.clone();
+        let fps = project.meta.fps.max(1);
+        let startup_q0lang = project
+            .runtime
+            .project_graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.parent_node_id.is_none() && node.kind == ProjectDependencyKind::Q0lang
+            })
+            .map(|node| (node.node_id, node.alias.clone(), node.source.clone()))
+            .collect::<Vec<_>>();
+        let audio_timeline = build_project_audio_timeline(&project);
+        let mut initial_script_diagnostics = Vec::new();
+        let scene_library = build_bundled_scene_library(&project, &mut initial_script_diagnostics);
+        let inner = Inner::V2 {
+            project: Arc::new(project),
+            entry_q0rg_id,
+            frame_count,
+            fps,
+            frame_index: 0,
+        };
+        let mut player = Self {
+            inner,
+            q0lang: Some(Runtime::new()),
+            initial_script_diagnostics,
+            rig_runtime_overrides: RigRuntimeOverrides::new(),
+            scene_runtime: RuntimeSceneState::new(),
+            synced_instance_positions: HashMap::new(),
+            live: Default::default(),
+            runtime_bounds_cache: None,
+            object_index: None,
+            collision: None,
+            solids: Vec::new(),
+            window_requests: Vec::new(),
+            app: AppGlobals::default(),
+            window: WindowInfo::default(),
+            four_way: false,
+            objects: objects::ObjectWorld::default(),
+            scene_library,
+            active_scene_alias: None,
+            document_scene_sequence: Vec::new(),
+            scene_generation: 0,
+            audio_sync_generation: 0,
+            input: PlayerInputState::default(),
+            audio_timeline,
+            playing: true,
+            loop_enabled: true,
+            accumulator_sec: 0.0,
+            frame_script_entries: 0,
+        };
+        player.four_way = player.project_v2().is_some_and(reads_four_way)
+            || player
+                .scene_library
+                .values()
+                .any(|scene| reads_four_way(scene));
+        let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
+        player.sync_q0lang_host_globals();
+        let mut startup_q0lang = startup_q0lang;
+        startup_q0lang.sort_by_key(|(node_id, _, _)| *node_id);
+        for (_, alias, source) in startup_q0lang {
+            match source {
+                ProjectDependencySource::Embedded(bytes) => match String::from_utf8(bytes) {
+                    Ok(source) => {
+                        player.run_q0lang_source_with_budget(&source, &mut transition_budget)
+                    }
+                    Err(_) => player.initial_script_diagnostics.push(RuntimeDiagnostic {
+                        line: 0,
+                        message: format!("embedded q0lang dependency `{alias}` is not valid utf-8"),
+                    }),
+                },
+                ProjectDependencySource::External(path) => {
+                    player.initial_script_diagnostics.push(RuntimeDiagnostic {
+                        line: 0,
+                        message: format!(
+                            "external q0lang dependency `{alias}` ({path}) is not executed; bundle it into the project"
+                        ),
+                    });
+                }
+            }
+        }
+        let entries_before_init = player.frame_script_entries;
+        player.run_q0lang_source_with_budget(&entry_script, &mut transition_budget);
+        if player.frame_script_entries == entries_before_init {
+            player.run_current_frame_scripts(&mut transition_budget);
+        }
+        player.update_objects(false);
+        Ok(player)
     }
 
     pub fn format(&self) -> PlayerFormat {
@@ -497,6 +676,79 @@ impl Player {
         &self.scene_runtime
     }
 
+    /// Liquids and particles that live physics and emitters draw over the
+    /// movie this frame.
+    pub fn live_draws(&self) -> LiveDraws {
+        match &self.inner {
+            Inner::V2 {
+                project,
+                frame_index,
+                ..
+            } => self
+                .live
+                .draws_for_scene(project, *frame_index, &self.scene_runtime),
+            _ => LiveDraws::default(),
+        }
+    }
+
+    /// Whether live physics or particles still move, so the window keeps
+    /// drawing even with the timeline paused.
+    pub fn has_live_effects(&self) -> bool {
+        self.live.is_active()
+    }
+
+    /// One movie frame of live physics and particles.
+    fn step_live(&mut self) {
+        let Inner::V2 {
+            project,
+            entry_q0rg_id,
+            frame_index,
+            ..
+        } = &self.inner
+        else {
+            return;
+        };
+        let (project, q0rg_id, frame) = (Arc::clone(project), *entry_q0rg_id, *frame_index);
+        if let Err(message) = self
+            .live
+            .step(&project, q0rg_id, frame, &mut self.scene_runtime)
+        {
+            self.initial_script_diagnostics
+                .push(RuntimeDiagnostic { line: 0, message });
+        }
+    }
+
+    fn apply_live_action(&mut self, action: &RuntimeAction) {
+        let Inner::V2 {
+            project,
+            entry_q0rg_id,
+            frame_index,
+            ..
+        } = &self.inner
+        else {
+            return;
+        };
+        let (project, q0rg_id, frame) = (Arc::clone(project), *entry_q0rg_id, *frame_index);
+        let result = match action {
+            RuntimeAction::Physics(command) => {
+                self.live
+                    .physics(command, &project, q0rg_id, frame, &mut self.scene_runtime)
+            }
+            RuntimeAction::Particles(command) => {
+                self.live
+                    .particles(command, &project, q0rg_id, frame, &self.scene_runtime)
+            }
+            RuntimeAction::Light(command) => {
+                live::light(command, &project, q0rg_id, &mut self.scene_runtime)
+            }
+            _ => Ok(()),
+        };
+        if let Err(message) = result {
+            self.initial_script_diagnostics
+                .push(RuntimeDiagnostic { line: 0, message });
+        }
+    }
+
     pub fn set_input_state(&mut self, left: bool, right: bool, jump: bool) {
         if jump && !self.input.jump {
             self.input.jump_pressed = true;
@@ -506,10 +758,151 @@ impl Player {
         self.input.jump = jump;
     }
 
+    /// Up, down and the action key (`input.up`, `input.down`,
+    /// `input.action`), beside what `set_input_state` sets.
+    pub fn set_more_input(&mut self, up: bool, down: bool, action: bool) {
+        if action && !self.input.action {
+            self.input.action_pressed = true;
+        }
+        self.input.up = up;
+        self.input.down = down;
+        self.input.action = action;
+    }
+
+    /// Whether the scripts steer in four directions, so a touch screen
+    /// needs up and down buttons too.
+    pub fn uses_four_way_input(&self) -> bool {
+        self.four_way
+    }
+
     pub fn uses_game_input(&self) -> bool {
         self.q0lang
             .as_ref()
             .is_some_and(|runtime| runtime.imported_libraries.contains("q0.input"))
+    }
+
+    /// Whether the movie runs q0lang. Like a Flash game, it then decides
+    /// where it goes itself, and the player shows no timeline to seek.
+    pub fn is_game(&self) -> bool {
+        let Some(project) = self.project_v2() else {
+            return false;
+        };
+        project
+            .q0rgs
+            .iter()
+            .any(|q0rg| !q0rg.script.trim().is_empty())
+            || project
+                .runtime
+                .frame_scripts
+                .iter()
+                .any(|script| !script.source.trim().is_empty())
+            || project
+                .runtime
+                .project_graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == ProjectDependencyKind::Q0lang)
+    }
+
+    pub fn uses_mouse_events(&self) -> bool {
+        self.q0lang
+            .as_ref()
+            .is_some_and(|runtime| runtime.imported_libraries.contains("q0.mouse"))
+            || self.has_autonomous_objects()
+    }
+
+    /// Feed a stage-space pointer event into q0lang. Mouse coordinates are
+    /// exposed through `mouse.*` globals; every mouse handler receives one
+    /// `target` argument (`"stage"` for the root runtime, object name for
+    /// object-local runtimes).
+    pub fn dispatch_pointer_event(
+        &mut self,
+        event: &str,
+        x: f32,
+        y: f32,
+        inside: bool,
+        wheel_x: f32,
+        wheel_y: f32,
+    ) {
+        if !matches!(self.inner, Inner::V2 { .. }) {
+            return;
+        }
+        self.sync_q0lang_host_globals();
+        let stage_args = [RuntimeValue::String("stage".into())];
+        if let Some(runtime) = self.q0lang.as_mut() {
+            runtime
+                .vars
+                .insert("mouse.x".into(), RuntimeValue::Number(f64::from(x)));
+            runtime
+                .vars
+                .insert("mouse.y".into(), RuntimeValue::Number(f64::from(y)));
+            runtime
+                .vars
+                .insert("mouse.inside".into(), RuntimeValue::Bool(inside));
+            runtime.vars.insert(
+                "mouse.wheel_x".into(),
+                RuntimeValue::Number(f64::from(wheel_x)),
+            );
+            runtime.vars.insert(
+                "mouse.wheel_y".into(),
+                RuntimeValue::Number(f64::from(wheel_y)),
+            );
+        }
+        let report = self.script_parts().map(|(runtime, mut host)| {
+            runtime.dispatch_event_with_host(
+                event,
+                &stage_args,
+                objects::OBJECT_INSTRUCTION_BUDGET,
+                &mut host,
+            )
+        });
+        if let Some(report) = report {
+            let available = objects::MAX_RUNTIME_DIAGNOSTICS
+                .saturating_sub(self.initial_script_diagnostics.len());
+            self.initial_script_diagnostics
+                .extend(report.diagnostics.into_iter().take(available));
+            self.apply_q0lang_scene_writes();
+            let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
+            self.apply_q0lang_actions_with_budget(&report.actions, &mut transition_budget);
+        }
+        self.dispatch_object_pointer(event, &stage_args);
+    }
+
+    /// `listen time.tick handler`: the movie's own handlers, once a tick,
+    /// whatever frame the timeline shows.
+    /// Key presses (`input.jump_pressed`) last until the tick's scripts and
+    /// handlers have all run.
+    fn dispatch_tick(&mut self, transition_budget: &mut usize) {
+        if !self
+            .q0lang
+            .as_ref()
+            .is_some_and(|runtime| runtime.listeners.contains_key("time.tick"))
+        {
+            self.input.jump_pressed = false;
+            self.input.action_pressed = false;
+            return;
+        }
+        self.sync_q0lang_host_globals();
+        let args = [RuntimeValue::String("stage".into())];
+        let report = self.script_parts().map(|(runtime, mut host)| {
+            runtime.dispatch_event_with_host(
+                "time.tick",
+                &args,
+                q0s_format::q0lang::runtime::DEFAULT_INSTRUCTION_BUDGET,
+                &mut host,
+            )
+        });
+        if let Some(report) = report {
+            let available = objects::MAX_RUNTIME_DIAGNOSTICS
+                .saturating_sub(self.initial_script_diagnostics.len());
+            self.initial_script_diagnostics
+                .extend(report.diagnostics.into_iter().take(available));
+            self.apply_q0lang_scene_writes();
+            self.sync_q0lang_host_globals();
+            self.apply_q0lang_actions_with_budget(&report.actions, transition_budget);
+        }
+        self.input.jump_pressed = false;
+        self.input.action_pressed = false;
     }
 
     pub fn runtime_instance_metrics(
@@ -603,15 +996,16 @@ impl Player {
         }
         let channels = media.spec.audio_channels;
         let sample_rate = media.spec.audio_sample_rate;
+        let pcm = media.audio_pcm_le_bytes().ok()?;
         let start_per_channel = u64::from(*frame_index).saturating_mul(u64::from(sample_rate))
             / u64::from(media.spec.fps.max(1));
         let start_interleaved = start_per_channel
             .saturating_mul(u64::from(channels))
-            .min(media.audio_pcm_le_bytes().len() as u64 / 2)
-            as usize;
-        let samples = media
-            .audio_pcm_le_bytes()
-            .chunks_exact(2)
+            .min(pcm.len() as u64 / 2) as usize;
+        let samples = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|raw| i16::from_le_bytes([raw[0], raw[1]]) as f32 / 32768.0)
             .collect();
         Some(Q0vAudioData {
@@ -624,6 +1018,14 @@ impl Player {
 
     pub(crate) fn has_audio_timeline(&self) -> bool {
         self.audio_timeline.is_some()
+    }
+
+    pub fn audio_sync_generation(&self) -> u64 {
+        self.audio_sync_generation
+    }
+
+    pub fn is_hovering_clickable(&self) -> bool {
+        self.objects.has_hovered_clickable()
     }
 
     pub(crate) fn audio_timeline(&self) -> Option<PlayerAudioTimeline> {
@@ -653,6 +1055,64 @@ impl Player {
         self.loop_enabled = value;
     }
 
+    /// Preview document scenes in their authored order. Normal movie playback
+    /// retains its existing script-driven scene switching behavior.
+    pub fn enable_document_scene_sequence(&mut self) {
+        let Some(project) = self.project_v2() else {
+            return;
+        };
+        self.document_scene_sequence = project
+            .scenes()
+            .into_iter()
+            .filter(|scene| project.q0rgs.iter().any(|q| q.q0rg_id == scene.q0rg_id))
+            .map(|scene| scene.q0rg_id)
+            .collect();
+        if let Some(first) = self.document_scene_sequence.first().copied() {
+            let current = self.project_v2().map(|project| project.meta.entry_q0rg_id);
+            if current != Some(first) {
+                self.select_document_scene(first);
+            }
+        }
+    }
+
+    fn select_document_scene(&mut self, root: u16) {
+        let Inner::V2 {
+            project,
+            entry_q0rg_id,
+            frame_count,
+            frame_index,
+            ..
+        } = &mut self.inner
+        else {
+            return;
+        };
+        let Some(scene) = project.q0rgs.iter().find(|q| q.q0rg_id == root) else {
+            return;
+        };
+        let script = scene.script.clone();
+        *frame_count = scene.frame_count.max(1);
+        *frame_index = 0;
+        *entry_q0rg_id = root;
+        // This is the player's private parsed snapshot. The editor's authored
+        // project is never changed. Each scene plays with its own camera.
+        Arc::make_mut(project).set_entry_scene(root);
+        self.audio_timeline = build_project_audio_timeline(project);
+        self.scene_runtime = RuntimeSceneState::new();
+        self.objects = objects::ObjectWorld::default();
+        self.rig_runtime_overrides.clear();
+        self.input = PlayerInputState::default();
+        self.active_scene_alias = None;
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
+        let mut budget = MAX_FRAME_SCRIPT_TRANSITIONS;
+        let entries = self.frame_script_entries;
+        self.run_q0lang_source_with_budget(&script, &mut budget);
+        if self.frame_script_entries == entries {
+            self.run_current_frame_scripts(&mut budget);
+        }
+        self.update_objects(false);
+    }
+
     pub fn is_loop_enabled(&self) -> bool {
         self.loop_enabled
     }
@@ -668,10 +1128,12 @@ impl Player {
     pub fn seek_to_frame(&mut self, target_frame: usize) {
         let target = target_frame.min(self.total_frames().saturating_sub(1));
         self.set_frame_raw(target);
+        self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
         self.accumulator_sec = 0.0;
         if matches!(self.inner, Inner::V2 { .. }) {
             let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
             self.run_current_frame_scripts(&mut transition_budget);
+            self.update_objects(false);
         }
     }
 
@@ -699,16 +1161,46 @@ impl Player {
         }
     }
 
-    pub fn tick(&mut self, delta_sec: f32) {
-        let interactive_runtime = self.uses_game_input();
-        if !self.playing && !interactive_runtime {
-            return;
+    /// How long until the next fixed timeline step is due, or `None` when
+    /// playback is idle. Used by the native player to pace repaints to the
+    /// movie's frame rate instead of redrawing the same frame at 144+ Hz.
+    pub fn time_until_next_frame(&self) -> Option<std::time::Duration> {
+        let active = self.playing
+            || self.uses_game_input()
+            || self.objects.has_active_scripts()
+            || self.live.is_active();
+        if !active {
+            return None;
         }
-        self.accumulator_sec += delta_sec.max(0.0);
         let frame_time = 1.0_f32 / self.fps() as f32;
+        let remaining = (frame_time - self.accumulator_sec).max(0.0);
+        Some(std::time::Duration::from_secs_f32(remaining))
+    }
+
+    /// Runs the movie on by `delta_sec`, and says how many of its frames
+    /// that took.
+    pub fn tick(&mut self, delta_sec: f32) -> usize {
+        let interactive_runtime = self.uses_game_input();
+        if !self.playing
+            && !interactive_runtime
+            && !self.objects.has_active_scripts()
+            && !self.live.is_active()
+        {
+            return 0;
+        }
+        // A suspended window must not replay minutes of scripts in one UI
+        // update. NaN/inf deltas are also rejected before the fixed-step loop.
+        if !delta_sec.is_finite() {
+            return 0;
+        }
+        let frame_time = 1.0_f32 / self.fps() as f32;
+        self.accumulator_sec += delta_sec.clamp(0.0, frame_time * 16.0);
         let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
-        while self.accumulator_sec >= frame_time {
+        let mut steps = 0;
+        while self.accumulator_sec >= frame_time && steps < 16 {
+            steps += 1;
             self.accumulator_sec -= frame_time;
+            self.step_live();
 
             // q0.input marks an interactive runtime. Its fixed-step game clock
             // is independent from timeline transport: pausing/end-of-timeline
@@ -719,26 +1211,60 @@ impl Player {
                     self.advance_timeline_one_frame();
                 }
                 self.run_current_frame_scripts(&mut transition_budget);
+                self.dispatch_tick(&mut transition_budget);
+                self.update_objects(true);
+                continue;
+            }
+
+            if !self.playing {
+                self.update_objects(true);
                 continue;
             }
 
             if self.advance_timeline_one_frame() {
                 self.run_current_frame_scripts(&mut transition_budget);
+                self.dispatch_tick(&mut transition_budget);
+                self.update_objects(true);
                 if !self.playing {
                     self.accumulator_sec = 0.0;
                     break;
                 }
             } else if !self.playing {
+                self.update_objects(true);
                 self.accumulator_sec = 0.0;
                 break;
             }
         }
+        if steps == 16 {
+            self.accumulator_sec = self.accumulator_sec.min(frame_time);
+        }
+        steps
     }
 
     /// Advance authored timeline transport by one fixed frame. Returns true
     /// when a v2 frame was entered and its frame script should run.
     fn advance_timeline_one_frame(&mut self) -> bool {
         let total = self.total_frames();
+        if !self.document_scene_sequence.is_empty() && self.current_frame() + 1 >= total {
+            let current = self.project_v2().map(|project| project.meta.entry_q0rg_id);
+            let index = self
+                .document_scene_sequence
+                .iter()
+                .position(|root| Some(*root) == current)
+                .unwrap_or(0);
+            let next = self
+                .document_scene_sequence
+                .get(index + 1)
+                .copied()
+                .or_else(|| self.loop_enabled.then(|| self.document_scene_sequence[0]));
+            if let Some(root) = next {
+                self.select_document_scene(root);
+                // Scene entry already dispatched its first frame script.
+                return false;
+            }
+            self.playing = false;
+            return false;
+        }
         let mut hit_end = false;
         let mut entered_v2_frame = false;
         match &mut self.inner {
@@ -758,6 +1284,7 @@ impl Player {
                 if usize::from(next) >= total {
                     if self.loop_enabled {
                         *frame_index = 0;
+                        self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
                         entered_v2_frame = true;
                     } else {
                         *frame_index = total.saturating_sub(1) as u16;
@@ -790,9 +1317,16 @@ impl Player {
 
     fn run_q0lang_source_with_budget(&mut self, source: &str, transition_budget: &mut usize) {
         self.sync_q0lang_host_globals();
-        let report = match self.q0lang.as_mut() {
-            Some(runtime) => runtime.execute_source(source),
-            None => return,
+        let report = match self.script_parts() {
+            Some((runtime, mut host)) => runtime.execute_source_with_host(
+                source,
+                q0s_format::q0lang::runtime::DEFAULT_INSTRUCTION_BUDGET,
+                &mut host,
+            ),
+            None => match self.q0lang.as_mut() {
+                Some(runtime) => runtime.execute_source(source),
+                None => return,
+            },
         };
         self.initial_script_diagnostics.extend(report.diagnostics);
         self.apply_q0lang_scene_writes();
@@ -823,10 +1357,26 @@ impl Player {
         for (_, _, source) in scripts {
             self.run_q0lang_source_with_budget(&source, transition_budget);
         }
-        self.input.jump_pressed = false;
+    }
+
+    fn ensure_runtime_bounds_cache(&mut self) {
+        let Inner::V2 { project, .. } = &self.inner else {
+            return;
+        };
+        if self
+            .runtime_bounds_cache
+            .as_ref()
+            .is_none_or(|(source, _)| !Arc::ptr_eq(source, project))
+        {
+            self.runtime_bounds_cache = Some((
+                Arc::clone(project),
+                q0s_format::raster::RuntimeBoundsCache::new(project),
+            ));
+        }
     }
 
     fn sync_q0lang_host_globals(&mut self) {
+        self.ensure_runtime_bounds_cache();
         let (stage_width, stage_height, owner, frame, names) = match &self.inner {
             Inner::V2 {
                 project,
@@ -852,21 +1402,45 @@ impl Player {
             .iter()
             .filter_map(|(key, name)| {
                 self.project_v2().and_then(|project| {
-                    q0s_format::raster::runtime_instance_metrics(
+                    q0s_format::raster::runtime_instance_metrics_with_cache(
                         project,
                         owner,
                         frame,
                         key.instance_id,
                         &self.scene_runtime,
+                        &self.runtime_bounds_cache.as_ref()?.1,
                     )
-                    .map(|metrics| (name.clone(), metrics))
+                    .map(|metrics| (*key, name.clone(), metrics))
                 })
             })
             .collect::<Vec<_>>();
+        self.synced_instance_positions.clear();
+        for (key, _, m) in &metrics {
+            self.synced_instance_positions
+                .insert(*key, (f64::from(m.x), f64::from(m.y)));
+        }
         let fixed_dt = 1.0 / f64::from(self.fps().max(1));
+        let window = self.window_globals();
+        let app = self.app_globals();
+        let (current_frame, total_frames) = (self.current_frame(), self.total_frames());
         let Some(runtime) = self.q0lang.as_mut() else {
             return;
         };
+        // Flash's names for the root timeline, for converted movies: 1-based.
+        runtime.vars.insert(
+            "_currentframe".into(),
+            RuntimeValue::Number(current_frame as f64 + 1.0),
+        );
+        runtime.vars.insert(
+            "_totalframes".into(),
+            RuntimeValue::Number(total_frames as f64),
+        );
+        for (name, value) in window {
+            runtime.vars.insert(name.into(), value);
+        }
+        for (name, value) in app {
+            runtime.vars.insert(name, value);
+        }
         runtime
             .vars
             .insert("stage.width".into(), RuntimeValue::Number(stage_width));
@@ -889,7 +1463,15 @@ impl Player {
             "input.jump_pressed".into(),
             RuntimeValue::Bool(self.input.jump_pressed),
         );
-        for (name, metrics) in metrics {
+        for (name, value) in [
+            ("input.up", self.input.up),
+            ("input.down", self.input.down),
+            ("input.action", self.input.action),
+            ("input.action_pressed", self.input.action_pressed),
+        ] {
+            runtime.vars.insert(name.into(), RuntimeValue::Bool(value));
+        }
+        for (_, name, metrics) in metrics {
             for (suffix, value) in [
                 ("x", metrics.x),
                 ("y", metrics.y),
@@ -906,6 +1488,7 @@ impl Player {
                 );
             }
         }
+        self.sync_object_playback_globals();
     }
 
     fn apply_q0lang_scene_writes(&mut self) {
@@ -923,6 +1506,7 @@ impl Player {
                 .collect::<Vec<_>>(),
             _ => return,
         };
+        self.apply_window_writes();
         let Some(runtime) = self.q0lang.as_ref() else {
             return;
         };
@@ -930,19 +1514,28 @@ impl Player {
             .into_iter()
             .filter_map(|(key, name)| {
                 let x = match runtime.vars.get(&format!("{name}.x")) {
-                    Some(RuntimeValue::Number(value)) if value.is_finite() => *value as f32,
+                    Some(RuntimeValue::Number(value)) if value.is_finite() => *value,
                     _ => return None,
                 };
                 let y = match runtime.vars.get(&format!("{name}.y")) {
-                    Some(RuntimeValue::Number(value)) if value.is_finite() => *value as f32,
+                    Some(RuntimeValue::Number(value)) if value.is_finite() => *value,
                     _ => return None,
                 };
-                Some((key, x, y))
+                if self.synced_instance_positions.get(&key).copied() == Some((x, y)) {
+                    return None;
+                }
+                Some((key, name, x as f32, y as f32))
             })
             .collect::<Vec<_>>();
-        for (key, x, y) in writes {
+        for (key, name, x, y) in writes {
+            let (x, y) = if self.solids.iter().any(|(_, thing)| *thing == name) {
+                self.stop_at_solids(key, &name, x, y)
+            } else {
+                (x, y)
+            };
             self.scene_runtime.set_position(key, x, y);
         }
+        self.apply_object_playback_writes();
     }
 
     fn runtime_transition_to_frame(&mut self, target_frame: usize, transition_budget: &mut usize) {
@@ -958,6 +1551,7 @@ impl Player {
         *transition_budget -= 1;
         let target = target_frame.min(self.total_frames().saturating_sub(1));
         self.set_frame_raw(target);
+        self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
         self.accumulator_sec = 0.0;
         self.run_current_frame_scripts(transition_budget);
     }
@@ -969,16 +1563,22 @@ impl Player {
     ) {
         for action in actions {
             match action {
+                RuntimeAction::GoRun(TimelineTarget::Here) => self.playing = true,
+                RuntimeAction::GoStop(TimelineTarget::Here) => self.playing = false,
                 RuntimeAction::GoRun(target) => {
-                    self.playing = true;
                     if let Some(frame) = self.resolve_timeline_target(target) {
+                        self.playing = true;
                         self.runtime_transition_to_frame(frame, transition_budget);
+                    } else {
+                        self.report_missing_frame_label(target);
                     }
                 }
                 RuntimeAction::GoStop(target) => {
-                    self.playing = false;
                     if let Some(frame) = self.resolve_timeline_target(target) {
+                        self.playing = false;
                         self.runtime_transition_to_frame(frame, transition_budget);
+                    } else {
+                        self.report_missing_frame_label(target);
                     }
                 }
                 RuntimeAction::ShellCommand { .. } => {}
@@ -1010,6 +1610,26 @@ impl Player {
                         self.reset_rig_pose(owner, pose);
                     }
                 }
+                RuntimeAction::Physics(_)
+                | RuntimeAction::Particles(_)
+                | RuntimeAction::Light(_) => {
+                    self.apply_live_action(action);
+                }
+                RuntimeAction::Layer(command) => self.apply_layer_command(command),
+                // `rootrun!`/`rootstop!`: what the main timeline's own
+                // `gorun!`/`gostop!` (or `play!`/`stop!`) would do.
+                RuntimeAction::Window(WindowCommand::RootTimeline { play, target }) => {
+                    let step = if *play {
+                        RuntimeAction::GoRun(target.clone())
+                    } else {
+                        RuntimeAction::GoStop(target.clone())
+                    };
+                    self.apply_q0lang_actions_with_budget(
+                        std::slice::from_ref(&step),
+                        transition_budget,
+                    );
+                }
+                RuntimeAction::Window(command) => self.request_window(command.clone()),
             }
         }
     }
@@ -1022,6 +1642,16 @@ impl Player {
     }
 
     fn switch_to_bundled_scene(&mut self, alias: &str, transition_budget: &mut usize) {
+        if *transition_budget == 0 {
+            self.playing = false;
+            self.initial_script_diagnostics.push(RuntimeDiagnostic {
+                line: 0,
+                message: format!(
+                    "scene transition budget exceeded ({MAX_FRAME_SCRIPT_TRANSITIONS})"
+                ),
+            });
+            return;
+        }
         let Some(project) = self.scene_library.get(alias).cloned() else {
             self.initial_script_diagnostics.push(RuntimeDiagnostic {
                 line: 0,
@@ -1046,6 +1676,10 @@ impl Player {
         let fps = project.meta.fps.max(1);
         let audio_timeline = build_project_audio_timeline(project.as_ref());
 
+        // Scene entry scripts can switch scenes again, including back to
+        // themselves. Share the frame-jump budget across the entire chain.
+        *transition_budget -= 1;
+
         self.inner = Inner::V2 {
             project,
             entry_q0rg_id,
@@ -1054,11 +1688,15 @@ impl Player {
             frame_index: 0,
         };
         self.scene_runtime = RuntimeSceneState::new();
+        self.solids.clear();
+        self.live.clear();
+        self.objects = objects::ObjectWorld::default();
         self.rig_runtime_overrides.clear();
         self.audio_timeline = audio_timeline;
         self.accumulator_sec = 0.0;
         self.active_scene_alias = Some(alias.to_string());
         self.scene_generation = self.scene_generation.wrapping_add(1);
+        self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
 
         // Deliberately keep the root Runtime alive. In particular, do not
         // execute this scene's project-graph q0lang dependencies: bundled
@@ -1195,7 +1833,32 @@ impl Player {
     fn resolve_timeline_target(&self, target: &TimelineTarget) -> Option<usize> {
         match target {
             TimelineTarget::Frame(frame) => Some(usize::from(*frame)),
-            TimelineTarget::Label(label) => label.parse::<usize>().ok(),
+            TimelineTarget::Here => Some(self.current_frame()),
+            TimelineTarget::Next => Some(self.current_frame() + 1),
+            TimelineTarget::Previous => Some(self.current_frame().saturating_sub(1)),
+            TimelineTarget::Label(label) => {
+                let named = match &self.inner {
+                    Inner::V2 {
+                        project,
+                        entry_q0rg_id,
+                        ..
+                    } => project
+                        .runtime
+                        .resolve_frame_label(*entry_q0rg_id, label)
+                        .map(usize::from),
+                    _ => None,
+                };
+                named.or_else(|| label.parse::<usize>().ok())
+            }
+        }
+    }
+
+    fn report_missing_frame_label(&mut self, target: &TimelineTarget) {
+        if let TimelineTarget::Label(label) = target {
+            self.initial_script_diagnostics.push(RuntimeDiagnostic {
+                line: 0,
+                message: format!("unknown frame label `{label}` in the current symbol"),
+            });
         }
     }
 
@@ -1262,7 +1925,7 @@ fn render_q0v(
     viewport_width: u32,
     viewport_height: u32,
 ) {
-    for pixel in frame.chunks_exact_mut(4) {
+    for pixel in frame.as_chunks_mut::<4>().0.iter_mut() {
         pixel.copy_from_slice(&[255, 255, 255, 255]);
     }
     if !media.spec.video || viewport_width == 0 || viewport_height == 0 {
@@ -1297,7 +1960,7 @@ fn render_v1(
     viewport_height: u32,
 ) {
     let color = &movie.background;
-    for px in frame.chunks_exact_mut(4) {
+    for px in frame.as_chunks_mut::<4>().0.iter_mut() {
         px[0] = color.r;
         px[1] = color.g;
         px[2] = color.b;
@@ -1375,10 +2038,11 @@ fn blit_bitmap(
 #[cfg(test)]
 mod tests {
     use super::{
-        sample_audio_timeline, Player, PlayerFormat, PlayerLoadError, MAX_Q0S_FILE_BYTES,
-        PLAYER_AUDIO_SAMPLE_RATE,
+        sample_audio_timeline, Player, PlayerFormat, PlayerLoadError, WindowInfo,
+        MAX_Q0S_FILE_BYTES, PLAYER_AUDIO_SAMPLE_RATE,
     };
     use image::ImageEncoder;
+    use q0s_format::q0lang::runtime::{RuntimeValue, WindowCommand};
     use q0video::q0v::{Q0vSpec, Q0vWriter, MEDIA_TICKS_PER_SECOND};
     use std::io::Cursor;
 
@@ -1421,7 +2085,7 @@ mod tests {
     }
 
     fn q0s_v2_with_entry_script(script: &str, frame_count: u16) -> Vec<u8> {
-        use q0s_format::v2::{ProjectMeta, ProjectV2, Q0rg};
+        use q0s_format::v2::{Layer, ProjectMeta, ProjectV2, Q0rg};
 
         let project = ProjectV2 {
             meta: ProjectMeta {
@@ -1429,6 +2093,12 @@ mod tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: Vec::new(),
@@ -1442,10 +2112,173 @@ mod tests {
                 name: "Stage".to_string(),
                 frame_count,
                 script: script.to_string(),
-                layers: Vec::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "layer 1".to_string(),
+                    explicit_keyframes: Vec::new(),
+                    placements: Vec::new(),
+                }],
             }],
         };
         q0s_format::write_q0s_v2(&project).expect("write q0s v2")
+    }
+
+    #[test]
+    fn nested_q0rgs_play_by_their_own_playback_even_without_instance_ids() {
+        use q0s_format::v2::{
+            InstanceKey, Layer, Placement, Q0rg, Q0rgPlayback, Q0rgPlaybackMode, Target,
+            Transform2D, Tween,
+        };
+
+        // Symbols placed with no instance id, as some files have them: a
+        // five-frame one that plays once, a three-frame loop, and two loops
+        // with scripts, which run as objects of their own.
+        let bytes = q0s_v2_with_entry_script("", 10);
+        let mut project = q0s_format::parse_q0s_v2(&bytes).expect("fixture");
+        for (id, frames, script) in [
+            (2_u16, 5_u16, ""),
+            (3, 3, ""),
+            (
+                4,
+                3,
+                "count = 1
+",
+            ),
+            (
+                5,
+                4,
+                "count = 1
+",
+            ),
+        ] {
+            project.q0rgs.push(Q0rg {
+                q0rg_id: id,
+                name: format!("symbol {id}"),
+                frame_count: frames,
+                script: script.to_string(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "art".to_string(),
+                    explicit_keyframes: Vec::new(),
+                    placements: Vec::new(),
+                }],
+            });
+        }
+        let placed = |id: u16, mode: Q0rgPlaybackMode| Placement {
+            pivot: None,
+            instance_id: 0,
+            frame: 0,
+            target: Target::Q0rg(id),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx {
+                q0rg_playback: Q0rgPlayback {
+                    mode,
+                    placement_relative: true,
+                    ..Q0rgPlayback::default()
+                },
+                ..Default::default()
+            },
+        };
+        let stage = &mut project.q0rgs[0].layers[0];
+        stage.explicit_keyframes = vec![0];
+        stage.placements.push(placed(2, Q0rgPlaybackMode::PlayOnce));
+        stage.placements.push(placed(3, Q0rgPlaybackMode::Loop));
+        stage.placements.push(placed(4, Q0rgPlaybackMode::Loop));
+        stage.placements.push(placed(5, Q0rgPlaybackMode::Loop));
+        let bytes = q0s_format::write_q0s_v2(&project).expect("write");
+
+        let mut player = Player::from_bytes(&bytes).expect("load");
+        if !player.is_playing() {
+            player.toggle_play_pause();
+        }
+        for _ in 0..7 {
+            player.tick(1.0 / f32::from(player.fps()) + 0.0001);
+        }
+        assert_eq!(player.current_frame(), 7);
+        let project = player.project_v2().expect("v2");
+        let stage = &project.q0rgs[0].layers[0];
+        // The frame the renderer draws: runtime state where an object has
+        // some, the placement's playback otherwise.
+        let shown = |index: usize| {
+            let placement = &stage.placements[index];
+            let Target::Q0rg(symbol) = placement.target else {
+                unreachable!("symbols only")
+            };
+            let authored = q0s_format::v2::resolve_q0rg_playback_frame(
+                project,
+                symbol,
+                7,
+                placement.frame,
+                placement.fx.q0rg_playback,
+            );
+            let key = InstanceKey::new(1, placement.instance_id);
+            player.scene_runtime().child_context(key, authored).0
+        };
+        let mut ids: Vec<u32> = stage.placements.iter().map(|p| p.instance_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "every placement has its own identity");
+        assert_eq!(shown(0), 4, "played once and held its last frame");
+        assert_eq!(shown(1), 1, "looped: 7 frames into a 3-frame loop");
+        assert_eq!(shown(2), 1, "a scripted 3-frame loop runs on its own");
+        assert_eq!(shown(3), 3, "and a scripted 4-frame one beside it");
+    }
+
+    #[test]
+    fn an_exported_movie_runs_its_live_physics_from_a_script() {
+        use q0s_format::physics::{PhysicsBody, PhysicsScene};
+        use q0s_format::v2::{InstanceKey, Placement, Target, Transform2D, Tween};
+
+        let bytes = q0s_v2_with_entry_script("import q0.physics\nq0physics.start!\n", 48);
+        let mut project = q0s_format::parse_q0s_v2(&bytes).expect("fixture");
+        project
+            .assets
+            .push(q0s_format::v2::Asset::Vector(q0s_format::v2::VectorAsset {
+                asset_id: 1,
+                paths: Vec::new(),
+                fill: None,
+                stroke: None,
+            }));
+        project.q0rgs[0].layers[0].explicit_keyframes = vec![0];
+        project.q0rgs[0].layers[0].placements.push(Placement {
+            pivot: None,
+            instance_id: 4,
+            frame: 0,
+            target: Target::Asset(1),
+            transform: Transform2D {
+                tx: 32.0,
+                ty: 8.0,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: Default::default(),
+        });
+        let mut scene = PhysicsScene::new(1);
+        scene.live = true;
+        project.runtime.physics.scenes.push(scene);
+        let mut body = PhysicsBody::new(1, 4);
+        body.bounds = Some([-4.0, -4.0, 4.0, 4.0]);
+        project.runtime.physics.bodies.push(body);
+        let bytes = q0s_format::write_q0s_v2(&project).expect("write live movie");
+
+        let mut player = Player::from_bytes(&bytes).expect("load live movie");
+        player.set_playing(false);
+        assert!(
+            player.has_live_effects(),
+            "the entry script started the world"
+        );
+        player.tick(0.5);
+        let key = InstanceKey::new(1, 4);
+        let moved = player
+            .scene_runtime()
+            .effective_transform(key, Transform2D::IDENTITY);
+        assert!(
+            moved.ty > 8.0,
+            "it falls even with the timeline paused: {moved:?}"
+        );
     }
 
     fn q0s_v2_with_frame_scripts(frame_count: u16, scripts: &[(u16, u16, &str)]) -> Vec<u8> {
@@ -1467,6 +2300,7 @@ mod tests {
         let layers = (1..=max_layer)
             .map(|layer_id| Layer {
                 layer_id,
+                timeline_frame_count: None,
                 name: format!("layer {layer_id}"),
                 explicit_keyframes: Vec::new(),
                 placements: Vec::new(),
@@ -1478,6 +2312,12 @@ mod tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: Vec::new(),
@@ -1561,6 +2401,12 @@ mod tests {
                 fps: 24,
                 stage_width: 100,
                 stage_height: 100,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![square],
@@ -1577,9 +2423,11 @@ mod tests {
                     script: String::new(),
                     layers: vec![Layer {
                         layer_id: 1,
+                        timeline_frame_count: None,
                         name: "player".into(),
                         explicit_keyframes: vec![0],
                         placements: vec![Placement {
+                            pivot: None,
                             instance_id: 11,
                             frame: 0,
                             target: Target::Q0rg(2),
@@ -1600,9 +2448,11 @@ mod tests {
                     script: String::new(),
                     layers: vec![Layer {
                         layer_id: 2,
+                        timeline_frame_count: None,
                         name: "body".into(),
                         explicit_keyframes: vec![0],
                         placements: vec![Placement {
+                            pivot: None,
                             instance_id: 22,
                             frame: 0,
                             target: Target::Asset(1),
@@ -1708,11 +2558,17 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Q0v(Q0vAsset {
                 asset_id: 77,
-                bytes: audio_bytes,
+                bytes: (audio_bytes).into(),
             })],
             asset_names: std::collections::HashMap::new(),
             asset_appearances: std::collections::HashMap::new(),
@@ -1724,6 +2580,7 @@ pb func update current_vy {
                 asset_id: 77,
                 gain: 0.5,
                 muted,
+                ..Default::default()
             }],
             runtime: Default::default(),
             q0rgs: vec![Q0rg {
@@ -1733,6 +2590,7 @@ pb func update current_vy {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "audio".to_string(),
                     explicit_keyframes: Vec::new(),
                     placements: Vec::new(),
@@ -1834,6 +2692,44 @@ pb func update current_vy {
     }
 
     #[test]
+    fn compressed_q0v_and_embedded_audio_play_and_seek() {
+        let source = include_bytes!("../../q0video/tests/fixtures/tone.mp3");
+        let decoded = q0video::audio::decode_source(source).unwrap();
+        let samples = decoded.samples_per_channel();
+        let spec = Q0vSpec {
+            width: 0,
+            height: 0,
+            fps: decoded.sample_rate,
+            timeline_frames: samples as u32,
+            video: false,
+            audio: true,
+            audio_sample_rate: decoded.sample_rate,
+            audio_channels: decoded.channels,
+        };
+        let mut writer = Q0vWriter::new(Cursor::new(Vec::new()), spec).unwrap();
+        writer.write_audio_encoded(source, samples).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let mut player = Player::from_q0v_bytes(bytes.clone()).unwrap();
+        let audio = player.q0v_audio_data().unwrap();
+        assert_eq!(audio.samples.len(), samples as usize);
+        assert!(audio.samples.iter().any(|sample| sample.abs() > 0.05));
+        player.seek_to_frame(4410);
+        let audio = player.q0v_audio_data().unwrap();
+        assert_eq!(audio.start_interleaved, 4410);
+
+        let mut project = q0s_format::parse_q0s_v2(&q0s_v2_with_timeline_audio(false)).unwrap();
+        let q0s_format::v2::Asset::Q0v(media) = &mut project.assets[0] else {
+            panic!("audio fixture")
+        };
+        media.bytes = bytes.into();
+        let project_bytes = q0s_format::write_q0s_v2(&project).unwrap();
+        let player = Player::from_bytes(&project_bytes).unwrap();
+        let timeline = player.audio_timeline().unwrap();
+        assert_eq!(sample_audio_timeline(&timeline, 1999, 0), 0.0);
+        assert!((2000..14000).any(|frame| sample_audio_timeline(&timeline, frame, 0).abs() > 0.02));
+    }
+
+    #[test]
     fn q0v_file_magic_is_auto_detected_by_from_file() {
         let directory = std::env::temp_dir().join(format!(
             "q0player-q0v-{}-{}",
@@ -1872,6 +2768,12 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 32,
                 stage_height: 16,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![
@@ -1958,9 +2860,11 @@ pb func update current_vy {
                 script: script.into(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![VPlacement {
+                        pivot: None,
                         instance_id: 1,
                         frame: 0,
                         target: Target::Asset(1),
@@ -1978,7 +2882,7 @@ pb func update current_vy {
         let mut min_x = usize::MAX;
         let mut max_x = 0usize;
         let mut found = false;
-        for (index, pixel) in rgba.chunks_exact(4).enumerate() {
+        for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
             if pixel[0..3] != [255, 255, 255] {
                 let x = index % width;
                 min_x = min_x.min(x);
@@ -2082,6 +2986,7 @@ pb func update current_vy {
 
         let scene_layer = || Layer {
             layer_id: 1,
+            timeline_frame_count: None,
             name: "logic".into(),
             explicit_keyframes: vec![0],
             placements: Vec::new(),
@@ -2092,6 +2997,12 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 80,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: Vec::new(),
@@ -2135,6 +3046,12 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: Vec::new(),
@@ -2420,6 +3337,54 @@ pb func update current_vy {
     }
 
     #[test]
+    fn recursive_scene_entry_is_stopped_by_shared_transition_budget() {
+        let bytes = q0s_v2_with_entry_script("", 2);
+        let mut player = Player::from_bytes(&bytes).expect("load player");
+        let mut scene = player.project_v2().expect("project").clone();
+        scene.q0rgs[0].script = "q0scene.switch! \"loop\"\n".into();
+        player
+            .scene_library
+            .insert("loop".into(), std::sync::Arc::new(scene));
+        let mut budget = 4;
+        player.switch_to_bundled_scene("loop", &mut budget);
+        assert_eq!(budget, 0);
+        assert_eq!(player.scene_generation(), 4);
+        assert!(!player.is_playing());
+        assert!(player
+            .initial_script_diagnostics()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("scene transition budget exceeded")
+            }));
+    }
+
+    #[test]
+    fn scene_switch_and_frame_jump_consume_the_same_budget() {
+        let bytes = q0s_v2_with_entry_script("", 2);
+        let mut player = Player::from_bytes(&bytes).expect("load player");
+        let mut scene = player.project_v2().expect("project").clone();
+        scene.q0rgs[0].script = "gostop! 1\n".into();
+        player
+            .scene_library
+            .insert("next".into(), std::sync::Arc::new(scene));
+        let mut budget = 1;
+        player.switch_to_bundled_scene("next", &mut budget);
+        assert_eq!(budget, 0);
+        assert_eq!(player.current_frame(), 0);
+        assert_eq!(player.scene_generation(), 1);
+        assert!(player
+            .initial_script_diagnostics()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("frame-script transition budget exceeded")
+            }));
+    }
+
+    #[test]
     fn v2_entry_q0lang_gostop_runs_on_load() {
         let bytes = q0s_v2_with_entry_script("gostop! 2\n", 4);
         let player = Player::from_bytes(&bytes).expect("must parse");
@@ -2435,6 +3400,63 @@ pb func update current_vy {
 
         assert_eq!(player.current_frame(), 3);
         assert!(player.is_playing());
+    }
+
+    #[test]
+    fn named_timeline_targets_survive_export_and_enter_destination_code() {
+        let bytes = q0s_v2_with_entry_script("gostop! \"intro\"\n", 5);
+        let mut project = q0s_format::parse_q0s_v2(&bytes).unwrap();
+        project
+            .runtime
+            .frame_labels
+            .insert(q0s_format::v2::FrameLabelKey::new(1, 3), "intro".into());
+        project
+            .runtime
+            .frame_scripts
+            .push(q0s_format::v2::FrameScript {
+                q0rg_id: 1,
+                layer_id: 1,
+                frame: 3,
+                source: "arrived = 42".into(),
+            });
+        let bytes = q0s_format::write_q0s_v2(&project).unwrap();
+        let player = Player::from_bytes(&bytes).unwrap();
+        assert_eq!(player.current_frame(), 3);
+        assert!(!player.is_playing());
+        assert!(player.initial_script_diagnostics().is_empty());
+        assert_eq!(
+            player.q0lang.as_ref().unwrap().vars["arrived"],
+            RuntimeValue::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn missing_frame_labels_report_a_diagnostic_without_changing_playback() {
+        let bytes = q0s_v2_with_entry_script("gostop! 1\ngorun! \"missing\"\n", 5);
+        let player = Player::from_bytes(&bytes).unwrap();
+        assert_eq!(player.current_frame(), 1);
+        assert!(!player.is_playing());
+        assert!(player
+            .initial_script_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("unknown frame label `missing`")));
+    }
+
+    #[test]
+    fn named_numeric_labels_take_precedence_over_legacy_numeric_strings() {
+        let bytes = q0s_v2_with_entry_script("gostop! \"2\"\n", 5);
+        assert_eq!(Player::from_bytes(&bytes).unwrap().current_frame(), 2);
+        let mut project = q0s_format::parse_q0s_v2(&bytes).unwrap();
+        project
+            .runtime
+            .frame_labels
+            .insert(q0s_format::v2::FrameLabelKey::new(1, 4), "2".into());
+        assert_eq!(
+            Player::from_bytes(&q0s_format::write_q0s_v2(&project).unwrap())
+                .unwrap()
+                .current_frame(),
+            4
+        );
     }
 
     #[test]
@@ -2563,6 +3585,12 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 32,
                 stage_height: 20,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![
@@ -2679,9 +3707,11 @@ pb func update current_vy {
                 script: script.into(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![VPlacement {
+                        pivot: None,
                         instance_id: 7,
                         frame: 0,
                         target: Target::Asset(1),
@@ -2730,13 +3760,17 @@ pb func update current_vy {
             "runtime bend control did not deform player pixels"
         );
         let scripted_dark_y = scripted_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter_map(|(index, pixel)| (pixel[0..3] != [255, 255, 255]).then_some(index / 32))
             .min()
             .expect("scripted bend painted pixels");
         let baseline_dark_y = baseline_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter_map(|(index, pixel)| (pixel[0..3] != [255, 255, 255]).then_some(index / 32))
             .min()
@@ -2789,6 +3823,12 @@ pb func update current_vy {
                 fps: 24,
                 stage_width: 24,
                 stage_height: 16,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![
@@ -2870,9 +3910,11 @@ pb func update current_vy {
                 script: script.into(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "art".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![VPlacement {
+                        pivot: None,
                         instance_id: 7,
                         frame: 0,
                         target: Target::Asset(1),
@@ -2908,7 +3950,9 @@ pb func update current_vy {
         assert_ne!(baseline_pixels, posed_pixels);
         assert_eq!(baseline_pixels, reset_pixels);
         assert!(posed_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[0..3] == [255, 0, 0]));
     }
 
@@ -2928,10 +3972,790 @@ pb func update current_vy {
             "variant control did not switch rendered target"
         );
         assert!(baseline_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[0..3] == [0, 0, 0]));
         assert!(scripted_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[0..3] == [255, 0, 0]));
+    }
+
+    /// A box drawn as a line, a bone, and a soul symbol inside the box:
+    /// layers "walls", "bones" and "soul", bottom to top.
+    fn q0s_v2_bullet_box_fixture(setup: &str, tick: &str) -> Vec<u8> {
+        use q0s_format::geom::{CapShape, JoinShape};
+        use q0s_format::v2::{
+            Anchor, Asset, FrameScript, InstanceKey, Layer, Path, Placement, ProjectDependencyKind,
+            ProjectDependencyNode, ProjectDependencySource, ProjectMeta, ProjectV2, Q0rg, Rgba,
+            Stroke, Target, Transform2D, Tween, Vec2, VectorAsset,
+        };
+        let rect = |width: f32, height: f32| Path {
+            closed: true,
+            anchors: [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+                .into_iter()
+                .map(|(x, y)| Anchor {
+                    point: Vec2::new(x, y),
+                    in_handle: None,
+                    out_handle: None,
+                })
+                .collect(),
+        };
+        let ink = Rgba {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let vector = |asset_id, path, fill, stroke| {
+            Asset::Vector(VectorAsset {
+                asset_id,
+                paths: vec![path],
+                fill,
+                stroke,
+            })
+        };
+        let place = |instance_id, target, tx, ty| Placement {
+            pivot: None,
+            instance_id,
+            frame: 0,
+            target,
+            transform: Transform2D {
+                tx,
+                ty,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: Default::default(),
+        };
+        let layer = |layer_id, name: &str, placement| Layer {
+            layer_id,
+            timeline_frame_count: None,
+            name: name.into(),
+            explicit_keyframes: vec![0],
+            placements: vec![placement],
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "bullet-box".into(),
+                fps: 30,
+                stage_width: 200,
+                stage_height: 200,
+                background_color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                vector(1, rect(10.0, 10.0), Some(ink), None),
+                vector(
+                    2,
+                    rect(100.0, 100.0),
+                    None,
+                    Some(Stroke {
+                        color: ink,
+                        width: 4.0,
+                        cap: CapShape::Round,
+                        join: JoinShape::Miter,
+                    }),
+                ),
+                vector(3, rect(10.0, 40.0), Some(ink), None),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![
+                Q0rg {
+                    q0rg_id: 1,
+                    name: "Stage".into(),
+                    frame_count: 1,
+                    script: String::new(),
+                    layers: vec![
+                        layer(1, "walls", place(1, Target::Asset(2), 50.0, 50.0)),
+                        layer(2, "bones", place(2, Target::Asset(3), 120.0, 60.0)),
+                        layer(3, "soul", place(11, Target::Q0rg(2), 95.0, 95.0)),
+                    ],
+                },
+                Q0rg {
+                    q0rg_id: 2,
+                    name: "Soul".into(),
+                    frame_count: 1,
+                    script: String::new(),
+                    layers: vec![layer(4, "heart", place(22, Target::Asset(1), 0.0, 0.0))],
+                },
+            ],
+        };
+        project
+            .runtime
+            .instance_names
+            .insert(InstanceKey::new(1, 11), "soul".to_string());
+        project
+            .runtime
+            .project_graph
+            .nodes
+            .push(ProjectDependencyNode {
+                node_id: 1,
+                parent_node_id: None,
+                alias: "fight".into(),
+                kind: ProjectDependencyKind::Q0lang,
+                source: ProjectDependencySource::Embedded(setup.as_bytes().to_vec()),
+            });
+        project.runtime.frame_scripts.push(FrameScript {
+            q0rg_id: 1,
+            layer_id: 3,
+            frame: 0,
+            source: tick.into(),
+        });
+        q0s_format::write_q0s_v2(&project).expect("write bullet box fixture")
+    }
+
+    #[test]
+    fn layer_questions_see_drawn_shapes_and_where_the_script_moved_things() {
+        let setup = r#"import q0.layer
+start_bones = q0layer.touches("bones", "soul")
+on_line = q0layer.hit("walls", 51, 100)
+in_box = q0layer.hit("walls", 100, 100)
+on_bone = q0layer.hit("bones", 125, 70)
+near_bone = q0layer.circle("bones", 108, 70, 3)
+box_bone = q0layer.box("bones", 0, 65, 121, 2)
+what = q0layer.which("bones", "soul")
+soul.x = 118
+moved_bones = q0layer.touches("bones", "soul")
+moved_what = q0layer.which("bones", "soul")
+top_row = q0layer.count(1)
+walls_row = q0layer.hit(3, 51, 100)
+"#;
+        let bytes = q0s_v2_bullet_box_fixture(setup, "");
+        let player = Player::from_bytes(&bytes).expect("load bullet box");
+        assert!(
+            player.initial_script_diagnostics().is_empty(),
+            "{:?}",
+            player.initial_script_diagnostics()
+        );
+        for (name, expected) in [
+            ("start_bones", "false"),
+            ("on_line", "true"),
+            ("in_box", "false"),
+            ("on_bone", "true"),
+            ("near_bone", "false"),
+            ("box_bone", "true"),
+            ("what", "null"),
+            ("moved_bones", "true"),
+            ("moved_what", "drawing"),
+            ("top_row", "1"),
+            ("walls_row", "true"),
+        ] {
+            assert_eq!(
+                runtime_var(&player, name).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_solid_layer_stops_an_instance_at_its_line() {
+        let setup = "import q0.input\nimport q0.layer\nq0layer.solid! \"walls\", \"soul\"\n";
+        let tick = "soul.x = soul.x + 100\n";
+        let bytes = q0s_v2_bullet_box_fixture(setup, tick);
+        let mut player = Player::from_bytes(&bytes).expect("load bullet box");
+        player.set_playing(false);
+        player.tick(1.0 / 30.0);
+        let soul = player.runtime_instance_metrics("soul").expect("soul");
+        // The box's line is 4 wide around x = 150: the soul stops at 148.
+        assert!(
+            soul.right <= 148.5 && soul.right > 146.0,
+            "soul went to {soul:?}"
+        );
+        // Without the wall it would have gone through.
+        let free = q0s_v2_bullet_box_fixture("import q0.input\n", tick);
+        let mut free = Player::from_bytes(&free).expect("load free box");
+        free.tick(1.0 / 30.0);
+        assert!(free.runtime_instance_metrics("soul").expect("soul").left > 150.0);
+    }
+
+    #[test]
+    fn scripts_hide_move_and_fade_whole_layers() {
+        let setup = r#"import q0.layer
+q0layer.hide! "bones"
+hidden_seen = q0layer.visible("bones")
+soul.x = 118
+hidden_hit = q0layer.touches("bones", "soul")
+"#;
+        let bytes = q0s_v2_bullet_box_fixture(setup, "");
+        let player = Player::from_bytes(&bytes).expect("load bullet box");
+        // Commands land after the script that gave them.
+        assert_eq!(runtime_var(&player, "hidden_seen").as_deref(), Some("true"));
+        assert_eq!(runtime_var(&player, "hidden_hit").as_deref(), Some("true"));
+        let layers = player.scene_runtime();
+        let look = layers.layer_look(player.project_v2().unwrap(), 1, 2);
+        assert!(!look.visible);
+
+        let tick = r#"if not moved {
+  q0layer.move! "bones", -100, 0
+  q0layer.alpha! "walls", 0.5
+  moved = true
+} else {
+  bone_hit = q0layer.hit("bones", 25, 70)
+  old_hit = q0layer.hit("bones", 125, 70)
+}
+"#;
+        let bytes = q0s_v2_bullet_box_fixture("import q0.input\nmoved = false\n", tick);
+        let mut player = Player::from_bytes(&bytes).expect("load bullet box");
+        player.tick(1.0 / 30.0);
+        assert_eq!(runtime_var(&player, "bone_hit").as_deref(), Some("true"));
+        assert_eq!(runtime_var(&player, "old_hit").as_deref(), Some("false"));
+        let project = player.project_v2().unwrap();
+        let walls = player.scene_runtime().layer_look(project, 1, 1);
+        assert_eq!(walls.alpha, 0.5);
+        let mut pixels = vec![0_u8; 200 * 200 * 4];
+        player.render_with_quality(&mut pixels, 200, 200, 1);
+        // Red ink on white: the green channel says how much ink is there.
+        let at = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 1];
+        assert!(at(25, 80) < 50, "the bone moved left");
+        assert!(at(125, 80) > 200, "nothing stays where it was");
+        let line = at(50, 120);
+        assert!(
+            (90..170).contains(&line),
+            "the walls are half see-through: {line}"
+        );
+    }
+
+    #[test]
+    fn the_q0app_example_in_the_docs_parses() {
+        let docs = include_str!("../../docs/q0lang/builtins.md");
+        let start = docs.find("## q0.app").expect("q0.app section");
+        // Line endings differ between checkouts (autocrlf), so the fence's
+        // line ends wherever its newline is.
+        let example = docs[start..]
+            .split("```q0lang")
+            .nth(1)
+            .and_then(|rest| rest.split_once('\n'))
+            .and_then(|(_, rest)| rest.split("```").next())
+            .expect("an example");
+        let program = q0s_format::q0lang::parser::parse(example);
+        assert!(program.diagnostics.is_empty(), "{:?}", program.diagnostics);
+    }
+
+    #[test]
+    fn scripts_save_log_and_open_links_through_q0app() {
+        let bytes = q0s_v2_with_entry_script(
+            r#"import q0.app
+q0app.save! "best", 42
+q0app.log! "saved", 42
+q0app.open! "https://q0id.com"
+q0app.open! "file:///etc/passwd"
+"#,
+            1,
+        );
+        let mut player = Player::from_bytes(&bytes).expect("app script");
+        let requests = player.take_window_requests();
+        assert!(requests.contains(&WindowCommand::AppSave {
+            key: "best".into(),
+            value: RuntimeValue::Number(42.0),
+        }));
+        assert!(requests.contains(&WindowCommand::AppLog("saved 42".into())));
+        assert!(requests.contains(&WindowCommand::AppOpen("https://q0id.com".into())));
+        assert!(
+            !requests.iter().any(
+                |request| matches!(request, WindowCommand::AppOpen(url) if url.starts_with("file:"))
+            ),
+            "only web pages open"
+        );
+        player.tick(1.0 / 30.0);
+        assert_eq!(runtime_var(&player, "save.best").as_deref(), Some("42"));
+        assert_eq!(
+            runtime_var(&player, "app.platform").as_deref(),
+            Some(crate::PLATFORM)
+        );
+        assert_eq!(
+            runtime_var(&player, "app.packaged").as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn scripts_choose_what_fills_the_window_around_the_movie() {
+        use q0s_format::q0lang::runtime::Backdrop;
+        let bytes = q0s_v2_with_entry_script(
+            r##"import q0.window
+q0window.background! "#102030"
+q0window.background! "stage"
+q0window.background! 255, 0, 8
+q0window.background! null
+q0window.background! "nonsense"
+q0window.background! 300, 0, 0
+"##,
+            1,
+        );
+        let mut player = Player::from_bytes(&bytes).expect("background script");
+        let backgrounds: Vec<_> = player
+            .take_window_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                WindowCommand::Background(choice) => Some(choice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            backgrounds,
+            [
+                Backdrop::Color([0x10, 0x20, 0x30]),
+                Backdrop::Stage,
+                Backdrop::Color([255, 0, 8]),
+                Backdrop::Default,
+            ],
+            "bad colours are reported, not applied"
+        );
+    }
+
+    #[test]
+    fn scripts_change_window_icon_and_system_frame() {
+        let bytes = q0s_v2_with_entry_script(
+            r#"import q0.window
+q0window.icon! "app_icon"
+q0window.decorations! false
+q0window.titlebar! true
+q0window.icon! null
+"#,
+            1,
+        );
+        let mut player = Player::from_bytes(&bytes).expect("window script");
+        assert_eq!(
+            player.take_window_requests(),
+            vec![
+                WindowCommand::Icon(Some("app_icon".into())),
+                WindowCommand::Decorations(false),
+                WindowCommand::Decorations(true),
+                WindowCommand::Icon(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn scripts_ask_the_window_to_move_size_and_hide_the_player() {
+        let setup = r#"import q0.window
+q0window.ui! false
+q0window.hotkeys! "off"
+q0window.size! 640, 480
+seen_width = window.width
+window.x = window.x + 30
+"#;
+        let bytes = q0s_v2_bullet_box_fixture(setup, "");
+        let mut player = Player::from_bytes(&bytes).expect("load bullet box");
+        let requests = player.take_window_requests();
+        assert_eq!(
+            requests,
+            vec![
+                WindowCommand::Move { x: 30.0, y: 0.0 },
+                WindowCommand::Ui(false),
+                WindowCommand::Hotkeys(false),
+                WindowCommand::Size {
+                    width: 640.0,
+                    height: 480.0
+                },
+            ]
+        );
+        assert_eq!(runtime_var(&player, "seen_width").as_deref(), Some("0"));
+        assert!(player.take_window_requests().is_empty());
+        player.set_window_info(WindowInfo {
+            x: 100.0,
+            y: 50.0,
+            width: 640.0,
+            height: 480.0,
+            screen_width: 1920.0,
+            screen_height: 1080.0,
+            fullscreen: false,
+            ui: false,
+        });
+        player.dispatch_pointer_event("mouse.move", 0.0, 0.0, true, 0.0, 0.0);
+        assert_eq!(
+            runtime_var(&player, "screen.width").as_deref(),
+            Some("1920")
+        );
+        assert!(player.take_window_requests().is_empty());
+    }
+
+    #[test]
+    fn tick_handlers_run_every_frame_while_the_timeline_plays() {
+        // Dotted names are shared, so a function can count with them.
+        let setup = "import q0.time\ng.ticks = 0\npb func count target {\n  g.ticks = g.ticks + 1\n}\nlisten time.tick count\n";
+        let bytes =
+            q0s_v2_with_entry_and_frame_scripts(setup, 10, &[(3, 1, "at_three = g.ticks\n")]);
+        let mut player = Player::from_bytes(&bytes).expect("load");
+        assert_eq!(runtime_var(&player, "g.ticks").as_deref(), Some("0"));
+        for _ in 0..5 {
+            player.tick(1.0 / 24.0);
+        }
+        assert_eq!(runtime_var(&player, "g.ticks").as_deref(), Some("5"));
+        // Frame code of a frame runs before that frame's tick.
+        assert_eq!(runtime_var(&player, "at_three").as_deref(), Some("2"));
+        player.set_playing(false);
+        player.tick(1.0 / 24.0);
+        assert_eq!(
+            runtime_var(&player, "g.ticks").as_deref(),
+            Some("5"),
+            "a paused movie rests"
+        );
+    }
+
+    #[test]
+    fn script_jumps_bump_audio_sync_generation_and_overlapping_clips_load() {
+        let bytes = q0s_v2_with_entry_and_frame_scripts(
+            "",
+            10,
+            &[
+                (2, 1, "import q0.timeline\ngorun! 5\n"),
+                (6, 1, "import q0.timeline\nstop!\n"),
+            ],
+        );
+        let mut player = Player::from_bytes(&bytes).expect("load");
+        let gen0 = player.audio_sync_generation();
+        player.tick(1.0 / 24.0); // frame 1
+        assert_eq!(player.current_frame(), 1);
+        assert_eq!(player.audio_sync_generation(), gen0);
+        player.tick(1.0 / 24.0); // frame 2 -> gorun! 5
+        assert_eq!(player.current_frame(), 5);
+        assert!(player.is_playing());
+        assert!(
+            player.audio_sync_generation() > gen0,
+            "script frame jump must bump audio_sync_generation"
+        );
+        player.tick(1.0 / 24.0); // frame 6 -> stop!
+        assert_eq!(player.current_frame(), 6);
+        assert!(!player.is_playing());
+
+        // Overlapping audio clips on one layer must load and mix cleanly in q0s.
+        let mut project =
+            q0s_format::parse_q0s_v2(&q0s_v2_with_timeline_audio(false)).expect("parse fixture");
+        let second = project.audio_clips[0];
+        project.audio_clips.push(second);
+        let q0s = q0s_format::write_q0s_v2(&project).expect("write overlapping q0s");
+        let player = Player::from_bytes(&q0s).expect("load overlapping audio q0s");
+        let timeline = player.audio_timeline().expect("overlapping audio timeline");
+        assert_eq!(timeline.clips.len(), 2);
+        let clip_start = u64::from(PLAYER_AUDIO_SAMPLE_RATE) / 24;
+        assert!(
+            (sample_audio_timeline(&timeline, clip_start, 0) - 0.5).abs() < 0.01,
+            "two identical overlapping 0.25 clips should mix to 0.5"
+        );
+    }
+
+    /// Run with Q0PLAYER_TEST_Q0S=path/to/madness4.q0s cargo test -p q0player --lib madness_combat_4_preloader_and_play_button_work -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn madness_combat_4_preloader_and_play_button_work() {
+        let Ok(path) = std::env::var("Q0PLAYER_TEST_Q0S") else {
+            return;
+        };
+        let mut player = Player::from_file(std::path::Path::new(&path)).expect("load madness 4");
+        assert!(player.has_audio_timeline(), "must have timeline audio");
+        assert!(player.is_playing());
+        let dt = 1.0 / player.fps() as f32;
+        let gen0 = player.audio_sync_generation();
+        // Run frames 0..70 (frame 62 jumps to frame 65, Sprite 42 stops on frame 65!).
+        for _ in 0..80 {
+            player.tick(dt);
+        }
+        println!(
+            "after preloader: frame={}, playing={}, audio_gen={}->{}, diags={:?}",
+            player.current_frame(),
+            player.is_playing(),
+            gen0,
+            player.audio_sync_generation(),
+            player.initial_script_diagnostics()
+        );
+        assert_eq!(
+            player.current_frame(),
+            65,
+            "preloader must land on Play screen frame 65"
+        );
+        assert!(
+            !player.is_playing(),
+            "Sprite 42 must pause main timeline on frame 65"
+        );
+        assert!(
+            player.audio_sync_generation() > gen0,
+            "frame 62 -> 65 jump must bump audio sync"
+        );
+        assert!(
+            player.initial_script_diagnostics().is_empty(),
+            "unexpected script diagnostics: {:?}",
+            player.initial_script_diagnostics()
+        );
+        assert!(
+            player.uses_mouse_events(),
+            "Play button must enable mouse events"
+        );
+
+        // Find the Play button on stage by scanning a coarse grid for hover!
+        let (stage_w, stage_h) = {
+            let p = player.project_v2().unwrap();
+            (p.meta.stage_width as f32, p.meta.stage_height as f32)
+        };
+        let mut found = None;
+        'scan: for gy in 1..20 {
+            for gx in 1..20 {
+                let x = stage_w * gx as f32 / 20.0;
+                let y = stage_h * gy as f32 / 20.0;
+                player.dispatch_pointer_event("mouse.move", x, y, true, 0.0, 0.0);
+                if player.is_hovering_clickable() {
+                    found = Some((x, y));
+                    break 'scan;
+                }
+            }
+        }
+        let (bx, by) = found.expect("must find clickable Play button on frame 65");
+        println!("found Play button at ({bx:.1}, {by:.1})");
+        player.dispatch_pointer_event("mouse.down", bx, by, true, 0.0, 0.0);
+        player.dispatch_pointer_event("mouse.up", bx, by, true, 0.0, 0.0);
+        player.dispatch_pointer_event("mouse.click", bx, by, true, 0.0, 0.0);
+        assert!(
+            player.is_playing(),
+            "clicking Play button must resume playback"
+        );
+        for _ in 0..20 {
+            player.tick(dt);
+        }
+        println!(
+            "after clicking Play + 20 ticks: frame={}, playing={}, diags={:?}",
+            player.current_frame(),
+            player.is_playing(),
+            player.initial_script_diagnostics()
+        );
+        assert!(
+            player.current_frame() >= 80,
+            "movie must continue past frame 65 into the cartoon, got frame {}",
+            player.current_frame()
+        );
+        assert!(player.is_playing());
+        assert!(player.initial_script_diagnostics().is_empty());
+    }
+
+    /// Run with Q0PLAYER_TEST_Q0S=path/to/mc10.q0s cargo test --release -p q0player --lib madness_combat_10_preloader_vcam_and_perf -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn madness_combat_10_preloader_vcam_and_perf() {
+        let Ok(path) = std::env::var("Q0PLAYER_TEST_Q0S") else {
+            return;
+        };
+        let t_load = std::time::Instant::now();
+        let mut player = Player::from_file(std::path::Path::new(&path)).expect("load mc10");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let (stage_w, stage_h, cam_enabled, cam_keys, main_layers) = {
+            let p = player.project_v2().unwrap();
+            (
+                p.meta.stage_width as f32,
+                p.meta.stage_height as f32,
+                p.runtime.camera.enabled,
+                p.runtime.camera.keys.len(),
+                p.q0rgs[0].layers.len(),
+            )
+        };
+        println!(
+            "MC10 loaded in {load_ms:.1}ms: main_layers={main_layers}, cam_enabled={cam_enabled}, cam_keys={cam_keys}, frame={}, playing={}, diags={:?}",
+            player.current_frame(),
+            player.is_playing(),
+            player.initial_script_diagnostics()
+        );
+        // Verify the Newgrounds PLAY button is visibly rendered at (416, 324) on frame 0
+        // (i.e. not clipped away by a later-frame clip_depth reusing depth 7).
+        {
+            let p = player.project_v2().unwrap();
+            let rgba = q0s_format::raster::rasterize_q0rg_frame_with_runtime_state(
+                p,
+                p.meta.entry_q0rg_id,
+                0,
+                640,
+                360,
+                1,
+                [0, 0, 0, 255],
+                player.rig_runtime_overrides(),
+                player.scene_runtime(),
+            );
+            let mut play_bright_pixels = 0usize;
+            for y in 310..345 {
+                for x in 385..470 {
+                    let i = (y * 640 + x) * 4;
+                    if rgba[i] > 120 && rgba[i] > rgba[i + 2].saturating_add(40)
+                        || (rgba[i] > 200 && rgba[i + 1] > 200 && rgba[i + 2] > 200)
+                    {
+                        play_bright_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                play_bright_pixels > 400,
+                "Newgrounds PLAY button must be visible on frame 0 (found only {play_bright_pixels} pixels)"
+            );
+        }
+        assert!(
+            cam_enabled && cam_keys > 10,
+            "V-Cam should produce native CameraTrack keys"
+        );
+        assert_eq!(
+            player.current_frame(),
+            0,
+            "APIConnector should hold on frame 0"
+        );
+        assert!(
+            !player.is_playing(),
+            "APIConnector should pause root until Play is clicked"
+        );
+        assert!(
+            player.initial_script_diagnostics().is_empty(),
+            "unexpected script diagnostics: {:?}",
+            player.initial_script_diagnostics()
+        );
+        assert!(
+            player.uses_mouse_events(),
+            "Play button must enable mouse events"
+        );
+
+        // Scan the stage for clickable buttons and click the Play button (skipping URL link buttons).
+        let mut clicked_play = None;
+        'scan: for gy in 1..20 {
+            for gx in 1..20 {
+                let x = stage_w * gx as f32 / 20.0;
+                let y = stage_h * gy as f32 / 20.0;
+                player.dispatch_pointer_event("mouse.move", x, y, true, 0.0, 0.0);
+                if player.is_hovering_clickable() {
+                    player.dispatch_pointer_event("mouse.down", x, y, true, 0.0, 0.0);
+                    player.dispatch_pointer_event("mouse.up", x, y, true, 0.0, 0.0);
+                    player.dispatch_pointer_event("mouse.click", x, y, true, 0.0, 0.0);
+                    if player.is_playing() {
+                        clicked_play = Some((x, y));
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let (bx, by) =
+            clicked_play.expect("must find and click Play button on MC10 preloader frame 0");
+        println!("clicked MC10 Play button at ({bx:.1}, {by:.1})");
+        assert!(player.is_playing(), "clicking Play must start MC10");
+
+        let dt = 1.0 / player.fps() as f32;
+        let t_tick = std::time::Instant::now();
+        for _ in 0..300 {
+            player.tick(dt);
+        }
+        let tick_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "300 ticks: total={tick_ms:.2}ms ({:.3}ms/tick), now frame={}, playing={}, active_objs={}, live_q0rgs={}, live_main_layers={}, diags={:?}",
+            tick_ms / 300.0,
+            player.current_frame(),
+            player.is_playing(),
+            player.objects.debug_count(),
+            player.object_index.as_ref().map_or(0, |(_, idx)| idx.debug_live_count()),
+            player.object_index.as_ref().map_or(0, |(_, idx)| idx.debug_live_layers_for(player.project_v2().unwrap().meta.entry_q0rg_id)),
+            player.initial_script_diagnostics()
+        );
+        assert!(player.current_frame() >= 250);
+        assert!(player.initial_script_diagnostics().is_empty());
+        let scene_dbg = format!("{:?}", player.scene_runtime());
+        assert!(
+            scene_dbg.contains("placement_transforms: {}"),
+            "untouched animated buttons/clips must NOT be frozen in placement_transforms: {scene_dbg}"
+        );
+
+        // Benchmark vector rendering across 100 frames spread through MC10!
+        let ctx = egui::Context::default();
+        let mut textures = crate::ui::render::TextureCache::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut frame_times: Vec<(u16, f64)> = Vec::new();
+        let mut total_ms = 0.0_f64;
+        let samples = 100usize;
+        for i in 0..samples {
+            let f = ((i * 110) % 11300) as u16;
+            let project = player.project_v2().unwrap();
+            let q0rg_id = project.meta.entry_q0rg_id;
+            let t0 = std::time::Instant::now();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter_at(rect);
+                    crate::ui::render::paint_v2_frame_with_runtime_overrides(
+                        &painter,
+                        ctx,
+                        project,
+                        q0rg_id,
+                        f,
+                        rect,
+                        &mut textures,
+                        false,
+                        player.rig_runtime_overrides(),
+                        player.scene_runtime(),
+                    );
+                });
+            });
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_ms += ms;
+            frame_times.push((f, ms));
+        }
+        frame_times.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (worst_frame, worst_ms) = frame_times[0];
+        let median_ms = frame_times[frame_times.len() / 2].1;
+        println!(
+            "MC10 player render COLD ({samples} frames): avg={:.2}ms/frame, median={median_ms:.2}ms, worst={worst_ms:.2}ms at frame {worst_frame}, top5={:?}, inst_names={}, fx_tex_count={}, masked_frames={}",
+            total_ms / samples as f64,
+            &frame_times[..5],
+            player.project_v2().unwrap().runtime.instance_names.len(),
+            textures.debug_fx_and_mask_counts().0,
+            textures.debug_fx_and_mask_counts().1,
+        );
+        // Second pass (warm caches) on the same 100 spread frames:
+        let mut warm_times: Vec<(u16, f64, f64, usize)> = Vec::new();
+        let mut warm_total_ms = 0.0_f64;
+        let mut warm_paint_ms = 0.0_f64;
+        for i in 0..samples {
+            let f = ((i * 110) % 11300) as u16;
+            let project = player.project_v2().unwrap();
+            let q0rg_id = project.meta.entry_q0rg_id;
+            let mut paint_ms = 0.0_f64;
+            let t0 = std::time::Instant::now();
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter_at(rect);
+                    let tp = std::time::Instant::now();
+                    crate::ui::render::paint_v2_frame_with_runtime_overrides(
+                        &painter,
+                        ctx,
+                        project,
+                        q0rg_id,
+                        f,
+                        rect,
+                        &mut textures,
+                        false,
+                        player.rig_runtime_overrides(),
+                        player.scene_runtime(),
+                    );
+                    paint_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                });
+            });
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            warm_total_ms += ms;
+            warm_paint_ms += paint_ms;
+            warm_times.push((f, ms, paint_ms, out.shapes.len()));
+        }
+        warm_times.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!(
+            "MC10 player render WARM ({samples} frames): total_avg={:.2}ms (paint_avg={:.2}ms), median_total={:.2}ms (paint={:.2}ms), worst={:.2}ms (paint={:.2}ms, shapes={}) at frame {}, cache=({})",
+            warm_total_ms / samples as f64,
+            warm_paint_ms / samples as f64,
+            warm_times[warm_times.len() / 2].1,
+            warm_times[warm_times.len() / 2].2,
+            warm_times[0].1,
+            warm_times[0].2,
+            warm_times[0].3,
+            warm_times[0].0,
+            textures.summary(),
+        );
     }
 }

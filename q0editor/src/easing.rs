@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::EditorApp;
 use crate::state::TimelineSelection;
+use crate::ui::FitToScreen;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CubicCurve {
@@ -48,7 +49,7 @@ impl CubicCurve {
                 },
                 EasingMode::InOut => Self::DEFAULT,
             },
-            Easing::Linear => Self {
+            Easing::Linear | Easing::Hold => Self {
                 x1: 0.0,
                 y1: 0.0,
                 x2: 1.0,
@@ -130,6 +131,9 @@ pub struct TweenRef {
     pub q0rg_id: u16,
     pub layer_id: u16,
     pub placement_idx: usize,
+    /// Source camera keyframe for project-camera tweens. Placement refs keep
+    /// this as None; camera refs use zeroes in the placement identity fields.
+    pub camera_frame: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +146,33 @@ pub enum TweenCreateError {
     EmptyDestinationKeyframe,
     AlreadyTweened,
     NoMatchingObjects,
+    NoShapeArtwork,
+}
+
+/// What a tween interpolates between its two keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TweenKind {
+    /// The same object moves: transform and effects.
+    Motion,
+    /// One drawing becomes another: outline and colour.
+    Shape,
+}
+
+impl TweenKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Motion => "motion tween",
+            Self::Shape => "shape tween",
+        }
+    }
+
+    pub const fn of(tween: Tween) -> Self {
+        if tween.is_shape() {
+            Self::Shape
+        } else {
+            Self::Motion
+        }
+    }
 }
 
 impl TweenCreateError {
@@ -151,7 +182,7 @@ impl TweenCreateError {
                 "Select a non-keyframe timeline cell between two keyframes first."
             }
             Self::KeyframeSelected => {
-                "A motion tween cannot be created on a keyframe. Select a frame between two keyframes."
+                "A tween cannot be created on a keyframe. Select a frame between two keyframes."
             }
             Self::MissingSourceKeyframe => {
                 "There is no source keyframe behind this cell. Create a non-empty keyframe first."
@@ -160,16 +191,19 @@ impl TweenCreateError {
                 "There is no destination keyframe ahead. Create a non-empty keyframe after this cell first."
             }
             Self::EmptySourceKeyframe => {
-                "The source keyframe is empty. A motion tween needs artwork on both keyframes."
+                "The source keyframe is empty. A tween needs artwork on both keyframes."
             }
             Self::EmptyDestinationKeyframe => {
                 "The keyframe ahead is empty. Put the destination artwork there before creating a tween."
             }
             Self::AlreadyTweened => {
-                "This frame is already part of a motion tween. Use Properties to edit or remove it."
+                "This frame is already part of a tween. Use Properties to edit or remove it."
             }
             Self::NoMatchingObjects => {
                 "The two keyframes do not contain matching objects that can be tweened."
+            }
+            Self::NoShapeArtwork => {
+                "A shape tween needs drawn vector shapes on both keyframes. Break symbols and text apart first."
             }
         }
     }
@@ -205,6 +239,36 @@ pub fn create_tweens_for_selection(
     selection: TimelineSelection,
     visible_layer_ids: &[u16],
 ) -> Result<Vec<TweenRef>, TweenCreateError> {
+    create_tweens_of_kind(
+        project,
+        q0rg_id,
+        selection,
+        visible_layer_ids,
+        TweenKind::Motion,
+    )
+}
+
+pub fn create_tweens_of_kind(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    selection: TimelineSelection,
+    visible_layer_ids: &[u16],
+    kind: TweenKind,
+) -> Result<Vec<TweenRef>, TweenCreateError> {
+    // Shape tweens morph drawn vectors only; everything else on the keyframe
+    // is simply held.
+    let vector_assets = match kind {
+        TweenKind::Motion => std::collections::HashSet::new(),
+        TweenKind::Shape => project
+            .assets
+            .iter()
+            .filter_map(|asset| match asset {
+                q0s_format::v2::Asset::Vector(vector) => Some(vector.asset_id),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>(),
+    };
+    let is_shape = |target: q0s_format::v2::Target| matches!(target, q0s_format::v2::Target::Asset(id) if vector_assets.contains(&id));
     let layer_ids = selected_layer_ids(selection, visible_layer_ids);
     if layer_ids.is_empty() {
         return Err(TweenCreateError::NoTimelineCell);
@@ -282,24 +346,40 @@ pub fn create_tweens_for_selection(
                 if source.tween.to_frame().is_some() {
                     return Err(TweenCreateError::AlreadyTweened);
                 }
-                let occurrence = source_indices[..source_order]
-                    .iter()
-                    .filter(|candidate| layer.placements[**candidate].target == source.target)
-                    .count();
-                let destination_exists = layer
-                    .placements
-                    .iter()
-                    .filter(|placement| {
-                        placement.frame == destination_frame && placement.target == source.target
-                    })
-                    .nth(occurrence)
-                    .is_some();
+                let destination_exists = match kind {
+                    TweenKind::Motion => {
+                        let occurrence = source_indices[..source_order]
+                            .iter()
+                            .filter(|candidate| {
+                                layer.placements[**candidate].target == source.target
+                            })
+                            .count();
+                        layer
+                            .placements
+                            .iter()
+                            .filter(|placement| {
+                                placement.frame == destination_frame
+                                    && placement.target == source.target
+                            })
+                            .nth(occurrence)
+                            .is_some()
+                    }
+                    TweenKind::Shape => {
+                        is_shape(source.target)
+                            && layer.placements.iter().any(|placement| {
+                                placement.frame == destination_frame && is_shape(placement.target)
+                            })
+                    }
+                };
                 if destination_exists {
                     placement_indices.push(placement_idx);
                 }
             }
             if placement_indices.is_empty() {
-                return Err(TweenCreateError::NoMatchingObjects);
+                return Err(match kind {
+                    TweenKind::Motion => TweenCreateError::NoMatchingObjects,
+                    TweenKind::Shape => TweenCreateError::NoShapeArtwork,
+                });
             }
             plans.push(TweenCreationPlan {
                 layer_id,
@@ -314,6 +394,31 @@ pub fn create_tweens_for_selection(
         return Err(TweenCreateError::NoTimelineCell);
     }
 
+    let pivots = plans
+        .iter()
+        .flat_map(|plan| {
+            let layer = q0rg
+                .layers
+                .iter()
+                .find(|layer| layer.layer_id == plan.layer_id)
+                .unwrap();
+            plan.placement_indices.iter().map(move |&index| {
+                (
+                    plan.layer_id,
+                    index,
+                    layer.placements[index].target,
+                    layer.placements[index].pivot,
+                )
+            })
+        })
+        .map(|(layer, index, target, pivot)| {
+            (
+                layer,
+                index,
+                pivot.or_else(|| q0s_format::motion_tween::default_pivot(project, target)),
+            )
+        })
+        .collect::<Vec<_>>();
     let q0rg = project
         .q0rgs
         .iter_mut()
@@ -327,13 +432,47 @@ pub fn create_tweens_for_selection(
             .find(|layer| layer.layer_id == plan.layer_id)
             .expect("selected tween layer still exists");
         for placement_idx in plan.placement_indices {
-            layer.placements[placement_idx].tween = Tween::Linear {
-                to_frame: plan.destination_frame,
+            if kind == TweenKind::Motion {
+                let pivot = pivots
+                    .iter()
+                    .find(|(id, index, _)| *id == plan.layer_id && *index == placement_idx)
+                    .and_then(|(_, _, pivot)| *pivot);
+                layer.placements[placement_idx].pivot = pivot;
+                let source = &layer.placements[placement_idx];
+                let occurrence = layer.placements[..placement_idx]
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.frame == source.frame && candidate.target == source.target
+                    })
+                    .count();
+                let target = source.target;
+                if let Some(destination) = layer
+                    .placements
+                    .iter_mut()
+                    .filter(|placement| {
+                        placement.frame == plan.destination_frame && placement.target == target
+                    })
+                    .nth(occurrence)
+                {
+                    if destination.pivot.is_none() {
+                        destination.pivot = pivot;
+                    }
+                }
+            }
+            layer.placements[placement_idx].tween = match kind {
+                TweenKind::Motion => Tween::Linear {
+                    to_frame: plan.destination_frame,
+                },
+                TweenKind::Shape => Tween::Shape {
+                    to_frame: plan.destination_frame,
+                    easing: q0s_format::v2::Easing::Linear,
+                },
             };
             targets.push(TweenRef {
                 q0rg_id,
                 layer_id: plan.layer_id,
                 placement_idx,
+                camera_frame: None,
             });
         }
     }
@@ -368,6 +507,7 @@ pub fn tween_targets_for_selection(
                     q0rg_id,
                     layer_id,
                     placement_idx,
+                    camera_frame: None,
                 });
             }
         }
@@ -378,6 +518,33 @@ pub fn tween_targets_for_selection(
 }
 
 pub fn selected_tween_targets(app: &EditorApp) -> Vec<TweenRef> {
+    if app.camera_track_is_selected() {
+        let (first_frame, last_frame) = app
+            .session
+            .camera_timeline_selection
+            .map(|selection| (selection.first_frame(), selection.last_frame()))
+            .unwrap_or_else(|| {
+                let frame = app.session.timeline_frame();
+                (frame, frame)
+            });
+        return app
+            .state
+            .project
+            .runtime
+            .camera
+            .keys
+            .iter()
+            .filter_map(|key| {
+                let to_frame = key.tween.to_frame()?;
+                (key.frame <= last_frame && to_frame >= first_frame).then_some(TweenRef {
+                    q0rg_id: app.state.project.meta.entry_q0rg_id,
+                    layer_id: 0,
+                    placement_idx: 0,
+                    camera_frame: Some(key.frame),
+                })
+            })
+            .collect();
+    }
     let Some(selection) = app.session.timeline_selection else {
         return Vec::new();
     };
@@ -408,6 +575,17 @@ impl EasingEditorState {
 }
 
 fn tween_for_target(app: &EditorApp, target: TweenRef) -> Option<(u16, Tween)> {
+    if let Some(camera_frame) = target.camera_frame {
+        return app
+            .state
+            .project
+            .runtime
+            .camera
+            .keys
+            .iter()
+            .find(|key| key.frame == camera_frame)
+            .and_then(|key| key.tween.to_frame().map(|_| (key.frame, key.tween)));
+    }
     app.state
         .project
         .q0rgs
@@ -436,7 +614,14 @@ pub fn render_tween_properties(
     tween: Tween,
 ) {
     ui.separator();
-    ui.label(egui::RichText::new("Motion tween").strong());
+    ui.label(
+        egui::RichText::new(match tween {
+            Tween::None => "Tween",
+            Tween::Shape { .. } => "Shape tween",
+            Tween::Linear { .. } | Tween::Eased { .. } => "Motion tween",
+        })
+        .strong(),
+    );
     if tween.to_frame().is_none() {
         ui.label(
             egui::RichText::new(
@@ -454,6 +639,7 @@ pub fn render_tween_properties(
             q0rg_id,
             layer_id,
             placement_idx,
+            camera_frame: None,
         }],
         false,
     );
@@ -488,10 +674,19 @@ fn render_tween_controls(
     }
     if timeline_selection {
         ui.label(
-            egui::RichText::new(if spans.len() == 1 {
-                "1 motion tween".to_string()
-            } else {
-                format!("{} motion tweens", spans.len())
+            egui::RichText::new({
+                let kind = if records.iter().all(|(_, _, tween)| tween.is_shape()) {
+                    TweenKind::Shape.label()
+                } else if records.iter().any(|(_, _, tween)| tween.is_shape()) {
+                    "tween"
+                } else {
+                    TweenKind::Motion.label()
+                };
+                if spans.len() == 1 {
+                    format!("1 {kind}")
+                } else {
+                    format!("{} {kind}s", spans.len())
+                }
             })
             .strong(),
         );
@@ -531,10 +726,10 @@ fn render_tween_controls(
         .iter()
         .map(|(target, _, _)| *target)
         .collect::<Vec<_>>();
-    let mut requested = None;
+    let mut requested = crate::tween_tools::render_tween_extras(app, ui, &records, common_easing);
     let mut remove = false;
     ui.horizontal_wrapped(|ui| {
-        ui.menu_button("Built-in presets", |ui| {
+        ui.menu_button("More curves", |ui| {
             if ui.button("Linear").clicked() {
                 requested = Some(Easing::Linear);
                 ui.close_menu();
@@ -603,10 +798,11 @@ pub fn render_editor(app: &mut EditorApp, ctx: &egui::Context) {
     } else {
         format!("Easing Curve Editor — {} tweens", state.targets.len())
     };
-    egui::Window::new(title)
+    crate::dialog::Dialog::new(title)
         .open(&mut open)
         .default_width(430.0)
         .resizable(true)
+        .fit_to_screen(ctx)
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new("drag the two handles; x is time, y is progress")
@@ -746,9 +942,25 @@ fn apply_tween_easing(app: &mut EditorApp, targets: &[TweenRef], easing: Easing)
         return;
     }
 
-    app.history.snapshot(&app.state.project);
+    app.history
+        .snapshot_with_session(&app.state.project, &app.session);
     let mut updated_count = 0usize;
     for target in changed {
+        if let Some(camera_frame) = target.camera_frame {
+            if let Some(key) = app
+                .state
+                .project
+                .runtime
+                .camera
+                .keys
+                .iter_mut()
+                .find(|key| key.frame == camera_frame && key.tween.to_frame().is_some())
+            {
+                key.tween = key.tween.with_easing(easing);
+                updated_count += 1;
+            }
+            continue;
+        }
         let Some(placement) = app
             .state
             .project
@@ -779,6 +991,35 @@ fn apply_tween_easing(app: &mut EditorApp, targets: &[TweenRef], easing: Easing)
     }
 }
 
+/// Menu label for removing the tweens under the timeline selection, or
+/// `None` when the selection touches no tween.
+pub(crate) fn selected_tween_removal_label(app: &EditorApp) -> Option<&'static str> {
+    let tweens = selected_tween_targets(app)
+        .into_iter()
+        .filter_map(|target| tween_for_target(app, target))
+        .map(|(start, tween)| (start, tween.to_frame(), tween.is_shape()))
+        .collect::<Vec<_>>();
+    let first = tweens.first()?;
+    let one_span = tweens
+        .iter()
+        .all(|tween| (tween.0, tween.1) == (first.0, first.1));
+    let all_shape = tweens.iter().all(|tween| tween.2);
+    let all_motion = tweens.iter().all(|tween| !tween.2);
+    Some(match (all_shape, all_motion, one_span) {
+        (true, _, true) => "Remove shape tween",
+        (true, _, false) => "Remove shape tweens",
+        (_, true, true) => "Remove motion tween",
+        (_, true, false) => "Remove motion tweens",
+        _ => "Remove tweens",
+    })
+}
+
+/// Remove every tween under the timeline selection as one undo step.
+pub(crate) fn remove_selected_tweens(app: &mut EditorApp) {
+    let targets = selected_tween_targets(app);
+    remove_tweens(app, &targets);
+}
+
 fn remove_tweens(app: &mut EditorApp, targets: &[TweenRef]) {
     let mut removable = targets
         .iter()
@@ -791,9 +1032,25 @@ fn remove_tweens(app: &mut EditorApp, targets: &[TweenRef]) {
         return;
     }
 
-    app.history.snapshot(&app.state.project);
+    app.history
+        .snapshot_with_session(&app.state.project, &app.session);
     let mut removed = 0usize;
     for target in removable {
+        if let Some(camera_frame) = target.camera_frame {
+            if let Some(key) = app
+                .state
+                .project
+                .runtime
+                .camera
+                .keys
+                .iter_mut()
+                .find(|key| key.frame == camera_frame && key.tween.to_frame().is_some())
+            {
+                key.tween = Tween::None;
+                removed += 1;
+            }
+            continue;
+        }
         let Some(placement) = app
             .state
             .project
@@ -817,9 +1074,9 @@ fn remove_tweens(app: &mut EditorApp, targets: &[TweenRef]) {
     if removed > 0 {
         app.state.mark_dirty();
         app.session.status = if removed == 1 {
-            "removed motion tween".to_string()
+            "removed tween".to_string()
         } else {
-            format!("removed {removed} motion tween tracks")
+            format!("removed {removed} tween tracks")
         };
     }
 }
@@ -828,28 +1085,25 @@ pub fn render_warning(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(message) = app.session.tween_warning.clone() else {
         return;
     };
-    let mut open = true;
-    let mut dismiss = false;
-    egui::Window::new("Motion tween not created")
-        .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.label(message);
-            ui.add_space(8.0);
-            if ui.button("OK").clicked() {
-                dismiss = true;
-            }
-        });
-    if dismiss || !open {
+    let answer = crate::dialog::Confirm::new(
+        "Tween not created",
+        crate::dialog::Tone::Info,
+        "This tween could not be made",
+    )
+    .badge(crate::dialog::Badge::Icon(crate::ui::Icon::Tween))
+    .detail(message)
+    .action("OK", crate::dialog::Kind::Primary)
+    .default_action()
+    .show(ctx);
+    if answer.is_some() {
         app.session.tween_warning = None;
     }
 }
 
-fn easing_label(easing: Easing) -> String {
+pub(crate) fn easing_label(easing: Easing) -> String {
     match easing {
         Easing::Linear => "Linear".to_string(),
+        Easing::Hold => "Hold".to_string(),
         Easing::Preset { family, mode } => format!("{} {}", mode.label(), family.label()),
         Easing::CubicBezier { x1, y1, x2, y2 } => {
             format!("Custom cubic ({x1:.2}, {y1:.2}, {x2:.2}, {y2:.2})")
@@ -984,6 +1238,7 @@ mod tests {
         project.q0rgs[0].layers[0].explicit_keyframes.clear();
         project.q0rgs[0].layers[0].placements = vec![
             q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 0,
                 target: q0s_format::v2::Target::Asset(77),
@@ -992,6 +1247,7 @@ mod tests {
                 fx: Default::default(),
             },
             q0s_format::v2::Placement {
+                pivot: None,
                 instance_id: 0,
                 frame: 6,
                 target: q0s_format::v2::Target::Asset(77),
@@ -1078,10 +1334,12 @@ mod tests {
         project.q0rgs[0].layers[0].placements[0].tween = Tween::Linear { to_frame: 6 };
         project.q0rgs[0].layers.push(q0s_format::v2::Layer {
             layer_id: 2,
+            timeline_frame_count: None,
             name: "second".to_string(),
             explicit_keyframes: Vec::new(),
             placements: vec![
                 q0s_format::v2::Placement {
+                    pivot: None,
                     instance_id: 0,
                     frame: 0,
                     target: q0s_format::v2::Target::Asset(88),
@@ -1090,6 +1348,7 @@ mod tests {
                     fx: Default::default(),
                 },
                 q0s_format::v2::Placement {
+                    pivot: None,
                     instance_id: 0,
                     frame: 6,
                     target: q0s_format::v2::Target::Asset(88),
@@ -1120,10 +1379,12 @@ mod tests {
             .layers
             .push(q0s_format::v2::Layer {
                 layer_id: 2,
+                timeline_frame_count: None,
                 name: "second".to_string(),
                 explicit_keyframes: Vec::new(),
                 placements: vec![
                     q0s_format::v2::Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 0,
                         target: q0s_format::v2::Target::Asset(88),
@@ -1132,6 +1393,7 @@ mod tests {
                         fx: Default::default(),
                     },
                     q0s_format::v2::Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 6,
                         target: q0s_format::v2::Target::Asset(88),
@@ -1146,11 +1408,13 @@ mod tests {
                 q0rg_id: 1,
                 layer_id: 1,
                 placement_idx: 0,
+                camera_frame: None,
             },
             TweenRef {
                 q0rg_id: 1,
                 layer_id: 2,
                 placement_idx: 0,
+                camera_frame: None,
             },
         ];
         let easing = Easing::Preset {
@@ -1194,5 +1458,47 @@ mod tests {
         assert_eq!(presets.len(), 1);
         assert_eq!(presets[0].name, "wobble");
         assert!(presets[0].curve().easing().is_valid());
+    }
+
+    #[test]
+    fn camera_tween_uses_the_same_easing_editor_path_as_artwork_tweens() {
+        let mut app = EditorApp::default();
+        app.state.project.q0rgs[0].frame_count = 12;
+        app.state.project.runtime.camera.enabled = true;
+        app.state.project.runtime.camera.keys = vec![
+            q0s_format::v2::CameraKey {
+                frame: 0,
+                state: app.state.project.default_camera_state(),
+                tween: Tween::Linear { to_frame: 6 },
+            },
+            q0s_format::v2::CameraKey {
+                frame: 6,
+                state: q0s_format::v2::CameraState {
+                    zoom: 2.0,
+                    ..app.state.project.default_camera_state()
+                },
+                tween: Tween::None,
+            },
+        ];
+        app.session.camera_track_selected = true;
+        app.session.camera_timeline_selection =
+            Some(crate::state::CameraTimelineSelection::single(3));
+        let artwork_before = app.state.project.q0rgs.clone();
+        let targets = selected_tween_targets(&app);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].camera_frame, Some(0));
+        let easing = Easing::Preset {
+            family: EasingFamily::Bounce,
+            mode: EasingMode::InOut,
+        };
+
+        apply_tween_easing(&mut app, &targets, easing);
+
+        assert_eq!(
+            app.state.project.runtime.camera.keys[0].tween.easing(),
+            easing
+        );
+        assert_eq!(app.state.project.q0rgs, artwork_before);
+        assert!(app.history.can_undo());
     }
 }

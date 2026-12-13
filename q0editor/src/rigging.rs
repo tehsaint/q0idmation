@@ -16,6 +16,7 @@ use q0s_format::v2::{
 use crate::app::EditorApp;
 use crate::render::StageView;
 use crate::state::{RigBoneDrag, RigControlDrag, RigEditMode, RigMode, Selection};
+use crate::ui::{icon_button, icon_button_enabled, Icon};
 
 const CONTROL_HIT_PX: f32 = 10.0;
 const BONE_HIT_PX: f32 = 8.0;
@@ -441,7 +442,7 @@ fn create_variant_set_from_selection(
     Ok(variant_id)
 }
 
-fn target_label(project: &ProjectV2, target: Target) -> String {
+pub(crate) fn target_label(project: &ProjectV2, target: Target) -> String {
     match target {
         Target::Asset(id) => project
             .asset_names
@@ -545,6 +546,12 @@ fn apply_pose_values(
             RigPropertyRef::NodeTx(id)
             | RigPropertyRef::NodeTy(id)
             | RigPropertyRef::NodeScaleX(id)
+            | RigPropertyRef::BindingA11(id)
+            | RigPropertyRef::BindingA12(id)
+            | RigPropertyRef::BindingA21(id)
+            | RigPropertyRef::BindingA22(id)
+            | RigPropertyRef::BindingTx(id)
+            | RigPropertyRef::BindingTy(id)
             | RigPropertyRef::NodeScaleY(id) => {
                 set_node_property(
                     project,
@@ -706,6 +713,12 @@ pub fn remove_node_subtree(project: &mut ProjectV2, q0rg_id: u16, node_id: u16) 
         | RigPropertyRef::NodeTy(id)
         | RigPropertyRef::NodeRotation(id)
         | RigPropertyRef::NodeScaleX(id)
+        | RigPropertyRef::BindingA11(id)
+        | RigPropertyRef::BindingA12(id)
+        | RigPropertyRef::BindingA21(id)
+        | RigPropertyRef::BindingA22(id)
+        | RigPropertyRef::BindingTx(id)
+        | RigPropertyRef::BindingTy(id)
         | RigPropertyRef::NodeScaleY(id) => !removed.contains(&id),
         RigPropertyRef::ControlX(id)
         | RigPropertyRef::ControlY(id)
@@ -719,6 +732,12 @@ pub fn remove_node_subtree(project: &mut ProjectV2, q0rg_id: u16, node_id: u16) 
                 | RigPropertyRef::NodeTy(id)
                 | RigPropertyRef::NodeRotation(id)
                 | RigPropertyRef::NodeScaleX(id)
+                | RigPropertyRef::BindingA11(id)
+                | RigPropertyRef::BindingA12(id)
+                | RigPropertyRef::BindingA21(id)
+                | RigPropertyRef::BindingA22(id)
+                | RigPropertyRef::BindingTx(id)
+                | RigPropertyRef::BindingTy(id)
                 | RigPropertyRef::NodeScaleY(id) => !removed.contains(&id),
                 RigPropertyRef::ConstraintWeight(id) => remaining_constraints.contains(&id),
                 RigPropertyRef::ControlX(id)
@@ -732,6 +751,12 @@ pub fn remove_node_subtree(project: &mut ProjectV2, q0rg_id: u16, node_id: u16) 
             | RigPropertyRef::NodeTy(id)
             | RigPropertyRef::NodeRotation(id)
             | RigPropertyRef::NodeScaleX(id)
+            | RigPropertyRef::BindingA11(id)
+            | RigPropertyRef::BindingA12(id)
+            | RigPropertyRef::BindingA21(id)
+            | RigPropertyRef::BindingA22(id)
+            | RigPropertyRef::BindingTx(id)
+            | RigPropertyRef::BindingTy(id)
             | RigPropertyRef::NodeScaleY(id) => !removed.contains(&id),
             RigPropertyRef::ConstraintWeight(id) => remaining_constraints.contains(&id),
             RigPropertyRef::ControlX(id)
@@ -774,7 +799,7 @@ fn selected_active_occurrence(
     None
 }
 
-fn ensure_selected_track_instance_id(
+pub(crate) fn ensure_selected_track_instance_id(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
@@ -1258,16 +1283,22 @@ pub fn bind_selected_placement_to_node(
         instance_id,
         bind_offset,
     });
+    rig.channels
+        .retain(|channel| channel.property.binding_node_id() != Some(node_id));
     Ok(())
 }
 
 pub fn unbind_node(project: &mut ProjectV2, q0rg_id: u16, node_id: u16) -> bool {
-    let Some(node) = rig_for_q0rg_mut(project, q0rg_id)
-        .and_then(|rig| rig.nodes.iter_mut().find(|node| node.node_id == node_id))
-    else {
+    let Some(rig) = rig_for_q0rg_mut(project, q0rg_id) else {
         return false;
     };
-    node.binding.take().is_some()
+    let Some(node) = rig.nodes.iter_mut().find(|node| node.node_id == node_id) else {
+        return false;
+    };
+    let changed = node.binding.take().is_some();
+    rig.channels
+        .retain(|channel| channel.property.binding_node_id() != Some(node_id));
+    changed
 }
 
 pub fn add_rotation_control(
@@ -1457,20 +1488,8 @@ fn set_control_position(
         return false;
     }
     if auto_key {
-        q0s_format::rig::upsert_channel_key(
-            rig,
-            RigPropertyRef::ControlX(control_id),
-            frame,
-            x,
-            Easing::Linear,
-        );
-        q0s_format::rig::upsert_channel_key(
-            rig,
-            RigPropertyRef::ControlY(control_id),
-            frame,
-            y,
-            Easing::Linear,
-        );
+        q0s_format::rig::upsert_pose_key(rig, RigPropertyRef::ControlX(control_id), frame, x);
+        q0s_format::rig::upsert_pose_key(rig, RigPropertyRef::ControlY(control_id), frame, y);
     } else if let Some(control) = rig
         .controls
         .iter_mut()
@@ -1502,12 +1521,11 @@ fn set_control_value(
     };
     let value = value.clamp(control.min_value, control.max_value);
     if auto_key {
-        q0s_format::rig::upsert_channel_key(
+        q0s_format::rig::upsert_pose_key(
             rig,
             RigPropertyRef::ControlValue(control_id),
             frame,
             value,
-            Easing::Linear,
         );
     } else if let Some(control) = rig
         .controls
@@ -1542,12 +1560,11 @@ pub(crate) fn set_node_rotation(
         .map(|control| control.control_id)
     {
         if auto_key {
-            q0s_format::rig::upsert_channel_key(
+            q0s_format::rig::upsert_pose_key(
                 rig,
                 RigPropertyRef::ControlValue(control_id),
                 frame,
                 rotation,
-                Easing::Linear,
             );
         } else if let Some(control) = rig
             .controls
@@ -1557,12 +1574,11 @@ pub(crate) fn set_node_rotation(
             control.rest_value = rotation.clamp(control.min_value, control.max_value);
         }
     } else if auto_key {
-        q0s_format::rig::upsert_channel_key(
+        q0s_format::rig::upsert_pose_key(
             rig,
             RigPropertyRef::NodeRotation(node_id),
             frame,
             rotation,
-            Easing::Linear,
         );
     } else if let Some(node) = rig.nodes.iter_mut().find(|node| node.node_id == node_id) {
         node.rest.rotation = rotation;
@@ -1584,6 +1600,12 @@ fn set_node_property(
         RigPropertyRef::NodeTx(id)
             | RigPropertyRef::NodeTy(id)
             | RigPropertyRef::NodeScaleX(id)
+            | RigPropertyRef::BindingA11(id)
+            | RigPropertyRef::BindingA12(id)
+            | RigPropertyRef::BindingA21(id)
+            | RigPropertyRef::BindingA22(id)
+            | RigPropertyRef::BindingTx(id)
+            | RigPropertyRef::BindingTy(id)
             | RigPropertyRef::NodeScaleY(id)
             if id == node_id
     );
@@ -1603,7 +1625,7 @@ fn set_node_property(
         return false;
     };
     if auto_key {
-        q0s_format::rig::upsert_channel_key(rig, property, frame, value, Easing::Linear);
+        q0s_format::rig::upsert_pose_key(rig, property, frame, value);
         return true;
     }
     let _ = node;
@@ -1617,6 +1639,139 @@ fn set_node_property(
         RigPropertyRef::NodeScaleY(_) => node.rest.sy = value,
         _ => return false,
     }
+    true
+}
+
+pub(crate) fn set_node_world_transform_from_binding(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    node_id: u16,
+    frame: u16,
+    object_world: Affine,
+    auto_key: bool,
+) -> bool {
+    let Some(rig_snapshot) = rig_for_q0rg(project, q0rg_id).cloned() else {
+        return false;
+    };
+    let Some(node) = rig_snapshot
+        .nodes
+        .iter()
+        .find(|node| node.node_id == node_id)
+    else {
+        return false;
+    };
+    let Some(binding) = node.binding else {
+        return false;
+    };
+    let instance_id = binding.instance_id;
+    let pose = evaluate_rig(&rig_snapshot, f32::from(frame), &[]);
+    // Use the correction keyed at this frame instead of the global bind matrix.
+    let Some(node_inverse) = pose
+        .node_world
+        .get(&node_id)
+        .and_then(|world| world.inverse())
+    else {
+        return false;
+    };
+    let Some(current_object_world) = pose.binding_transform(instance_id) else {
+        return false;
+    };
+    let binding_offset = Affine::compose(node_inverse, current_object_world);
+    let Some(binding_inverse) = binding_offset.inverse() else {
+        return false;
+    };
+    let parent_world = node
+        .parent
+        .and_then(|parent| pose.node_world.get(&parent).copied())
+        .unwrap_or(Affine::IDENTITY);
+    let Some(parent_inverse) = parent_world.inverse() else {
+        return false;
+    };
+    let desired_node_world = Affine::compose(object_world, binding_inverse);
+    let desired_node_local = Affine::compose(parent_inverse, desired_node_world);
+    let Some(local_transform) = crate::app::affine_to_transform(desired_node_local) else {
+        return false;
+    };
+
+    if !set_node_property(
+        project,
+        q0rg_id,
+        node_id,
+        frame,
+        RigPropertyRef::NodeTx(node_id),
+        local_transform.tx,
+        auto_key,
+    ) || !set_node_property(
+        project,
+        q0rg_id,
+        node_id,
+        frame,
+        RigPropertyRef::NodeTy(node_id),
+        local_transform.ty,
+        auto_key,
+    ) || !set_node_rotation(
+        project,
+        q0rg_id,
+        node_id,
+        frame,
+        local_transform.rotation,
+        auto_key,
+    ) || !set_node_property(
+        project,
+        q0rg_id,
+        node_id,
+        frame,
+        RigPropertyRef::NodeScaleX(node_id),
+        local_transform.sx,
+        auto_key,
+    ) || !set_node_property(
+        project,
+        q0rg_id,
+        node_id,
+        frame,
+        RigPropertyRef::NodeScaleY(node_id),
+        local_transform.sy,
+        auto_key,
+    ) {
+        return false;
+    }
+
+    let Some(updated_rig) = rig_for_q0rg(project, q0rg_id).cloned() else {
+        return false;
+    };
+    let updated_pose = evaluate_rig(&updated_rig, f32::from(frame), &[]);
+    let Some(updated_node_inverse) = updated_pose
+        .node_world
+        .get(&node_id)
+        .and_then(|world| world.inverse())
+    else {
+        return false;
+    };
+    let bind_offset = Affine::compose(updated_node_inverse, object_world);
+    if auto_key {
+        let Some(rig) = rig_for_q0rg_mut(project, q0rg_id) else {
+            return false;
+        };
+        for (property, value) in [
+            (RigPropertyRef::BindingA11(node_id), bind_offset.a11),
+            (RigPropertyRef::BindingA12(node_id), bind_offset.a12),
+            (RigPropertyRef::BindingA21(node_id), bind_offset.a21),
+            (RigPropertyRef::BindingA22(node_id), bind_offset.a22),
+            (RigPropertyRef::BindingTx(node_id), bind_offset.tx),
+            (RigPropertyRef::BindingTy(node_id), bind_offset.ty),
+        ] {
+            q0s_format::rig::upsert_pose_key(rig, property, frame, value);
+        }
+        return true;
+    }
+    let Some(binding) = rig_for_q0rg_mut(project, q0rg_id)
+        .and_then(|rig| rig.nodes.iter_mut().find(|node| node.node_id == node_id))
+        .and_then(|node| node.binding.as_mut())
+        .filter(|binding| binding.instance_id == instance_id)
+    else {
+        return false;
+    };
+    binding.bind_offset = bind_offset;
     true
 }
 
@@ -1736,7 +1891,7 @@ pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
         if ui.button("Create rig").clicked() {
             let before = app.state.project.clone();
             if ensure_rig(&mut app.state.project, q0rg_id).is_some() {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
                 app.session.status = "rig created".into();
             }
@@ -1750,7 +1905,8 @@ pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
             ui.selectable_value(&mut app.session.rig_edit_mode, mode, mode.label());
         }
     });
-    ui.checkbox(&mut app.session.rig_auto_key, "Auto-key controls");
+    crate::ui::switch(ui, &mut app.session.rig_auto_key, "Auto-key controls");
+    render_pose_tween_options(app, ui, q0rg_id);
     if !app.session.rig_auto_key {
         ui.label(
             egui::RichText::new("auto-key off: dragging edits the control's default/rest value")
@@ -1799,7 +1955,7 @@ pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
     {
         let before = app.state.project.clone();
         if delete_rig(&mut app.state.project, q0rg_id) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
             app.session.rig_selected_node = None;
             app.session.rig_selected_control = None;
@@ -1824,7 +1980,7 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    ui.label(egui::RichText::new("Bones").strong());
+    crate::ui::section_header(ui, "Bones");
     if nodes.is_empty() {
         ui.label("draw the first bone on the stage with Add bone");
         return;
@@ -1857,12 +2013,15 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         bind = ui.button("Bind selected object").clicked();
         unbind = ui.button("Unbind").clicked();
         add_ik = ui.button("Make 2-bone IK").clicked();
+        delete = ui
+            .button("Delete bone + children")
+            .on_hover_text("Deletes this bone, its child bones, and rig controls attached to them.")
+            .clicked();
     });
     if app.session.rig_mode == RigMode::Pro {
         ui.horizontal_wrapped(|ui| {
             add_rotation = ui.button("+ rotation control").clicked();
             add_position = ui.button("+ position control").clicked();
-            delete = ui.button("Delete bone subtree").clicked();
         });
     }
 
@@ -1875,7 +2034,7 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             app.session.current_frame,
         ) {
             Ok(()) => {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
                 app.session.status = "object bound to bone".into();
             }
@@ -1885,14 +2044,14 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
     if unbind {
         let before = app.state.project.clone();
         if unbind_node(&mut app.state.project, q0rg_id, node_id) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
         }
     }
     if add_rotation {
         let before = app.state.project.clone();
         if let Some(id) = add_rotation_control(&mut app.state.project, q0rg_id, node_id, true) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
             app.session.rig_selected_control = Some(id);
         }
@@ -1900,7 +2059,7 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
     if add_position {
         let before = app.state.project.clone();
         if let Some(id) = add_position_control(&mut app.state.project, q0rg_id, node_id, true) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
             app.session.rig_selected_control = Some(id);
         }
@@ -1914,7 +2073,7 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             app.session.current_frame,
         ) {
             Ok((_, target, _)) => {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
                 app.session.rig_selected_control = Some(target);
                 app.session.status = "two-bone IK created".into();
@@ -1925,10 +2084,11 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
     if delete {
         let before = app.state.project.clone();
         if remove_node_subtree(&mut app.state.project, q0rg_id, node_id) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
             app.session.rig_selected_node = None;
             app.session.rig_selected_control = None;
+            app.session.status = "bone and child bones removed".into();
         }
     }
 
@@ -1936,8 +2096,20 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         render_selected_node_numeric(app, ui, q0rg_id, node_id);
     }
 }
+/// The project as it was before an edit that changed only `q0rg_id`'s rig,
+/// put together once the edit lands: the panels below edit the rig in place
+/// and keep just the rig from before, rather than copying the whole project
+/// every frame they are shown.
+fn project_with_rig(project: &ProjectV2, q0rg_id: u16, rig: Option<RigAsset>) -> ProjectV2 {
+    let mut before = project.clone();
+    if let (Some(slot), Some(rig)) = (rig_for_q0rg_mut(&mut before, q0rg_id), rig) {
+        *slot = rig;
+    }
+    before
+}
+
 fn render_selected_node_numeric(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, node_id: u16) {
-    let before = app.state.project.clone();
+    let rig_before = rig_for_q0rg(&app.state.project, q0rg_id).cloned();
     let Some(rig) = rig_for_q0rg_mut(&mut app.state.project, q0rg_id) else {
         return;
     };
@@ -2030,13 +2202,14 @@ fn render_selected_node_numeric(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, 
         node.rest.sx = node.rest.sx.max(0.01);
         node.rest.sy = node.rest.sy.max(0.01);
         node.length = node.length.max(0.0);
-        app.history.snapshot(&before);
+        let before = project_with_rig(&app.state.project, q0rg_id, rig_before);
+        app.history.snapshot_with_session(&before, &app.session);
         app.state.mark_dirty();
     }
 }
 
 fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    ui.label(egui::RichText::new("Control builder").strong());
+    crate::ui::section_header(ui, "Control builder");
     ui.horizontal_wrapped(|ui| {
         let selected_node = app.session.rig_selected_node;
         for (label, kind, target) in [
@@ -2054,7 +2227,7 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     add_control(&mut app.state.project, q0rg_id, kind, target)
                 };
                 if let Some(control_id) = created {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                     app.session.rig_selected_control = Some(control_id);
                     app.session.status = format!("{} created", label.trim_start_matches("+ "));
@@ -2070,7 +2243,7 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         );
     }
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("Controls").strong());
+    crate::ui::section_header(ui, "Controls");
     let controls = rig_for_q0rg(&app.state.project, q0rg_id)
         .map(|rig| {
             rig.controls
@@ -2101,7 +2274,7 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 .find(|control| control.control_id == control_id)
         })
         .map(|control| control.kind);
-    let before = app.state.project.clone();
+    let rig_before = rig_for_q0rg(&app.state.project, q0rg_id).cloned();
     let Some(rig) = rig_for_q0rg_mut(&mut app.state.project, q0rg_id) else {
         return;
     };
@@ -2175,6 +2348,12 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             | RigPropertyRef::NodeTy(_)
             | RigPropertyRef::NodeRotation(_)
             | RigPropertyRef::NodeScaleX(_)
+            | RigPropertyRef::BindingA11(_)
+            | RigPropertyRef::BindingA12(_)
+            | RigPropertyRef::BindingA21(_)
+            | RigPropertyRef::BindingA22(_)
+            | RigPropertyRef::BindingTx(_)
+            | RigPropertyRef::BindingTy(_)
             | RigPropertyRef::NodeScaleY(_) => true,
             RigPropertyRef::ConstraintWeight(id) => remaining_constraints.contains(&id),
         });
@@ -2217,7 +2396,8 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 .rest_value
                 .clamp(control.min_value, control.max_value);
         }
-        app.history.snapshot(&before);
+        let before = project_with_rig(&app.state.project, q0rg_id, rig_before);
+        app.history.snapshot_with_session(&before, &app.session);
         app.state.mark_dirty();
     }
     if matches!(
@@ -2263,7 +2443,7 @@ fn render_simple_public_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16)
     if controls.is_empty() {
         return;
     }
-    ui.label(egui::RichText::new("Animator controls").strong());
+    crate::ui::section_header(ui, "Animator controls");
     for (control_id, name, kind, min_value, max_value, mut value) in controls {
         let before = app.state.project.clone();
         let response = match kind {
@@ -2280,7 +2460,7 @@ fn render_simple_public_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16)
             }
             RigControlKind::Toggle => {
                 let mut enabled = value >= 0.5;
-                let response = ui.checkbox(&mut enabled, name);
+                let response = crate::ui::switch(ui, &mut enabled, &name);
                 value = if enabled { 1.0 } else { 0.0 };
                 response
             }
@@ -2298,7 +2478,7 @@ fn render_simple_public_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16)
         {
             if response.drag_started() || response.gained_focus() || kind == RigControlKind::Toggle
             {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
             }
             app.state.mark_dirty();
         }
@@ -2319,6 +2499,12 @@ fn rig_property_label(rig: &RigAsset, property: RigPropertyRef) -> String {
         RigPropertyRef::NodeRotation(id) => format!("{} rotation", node_name(id)),
         RigPropertyRef::NodeScaleX(id) => format!("{} scale x", node_name(id)),
         RigPropertyRef::NodeScaleY(id) => format!("{} scale y", node_name(id)),
+        RigPropertyRef::BindingA11(id)
+        | RigPropertyRef::BindingA12(id)
+        | RigPropertyRef::BindingA21(id)
+        | RigPropertyRef::BindingA22(id)
+        | RigPropertyRef::BindingTx(id)
+        | RigPropertyRef::BindingTy(id) => format!("{} binding correction", node_name(id)),
         RigPropertyRef::ConstraintWeight(id) => format!("constraint #{id} weight"),
         RigPropertyRef::ControlX(id) => format!("control #{id} x"),
         RigPropertyRef::ControlY(id) => format!("control #{id} y"),
@@ -2352,10 +2538,9 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
         .map(|value| value.value)
         .unwrap_or(control.rest_value);
     let mut value = current_value;
-    let before_value = app.state.project.clone();
     let response = if control.kind == RigControlKind::Toggle {
         let mut enabled = value >= 0.5;
-        let response = ui.checkbox(&mut enabled, "Enabled");
+        let response = crate::ui::switch(ui, &mut enabled, "Enabled");
         value = if enabled { 1.0 } else { 0.0 };
         response
     } else {
@@ -2365,20 +2550,24 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
                 .clamp_to_range(true),
         )
     };
-    if response.changed()
-        && set_control_value(
+    if response.changed() {
+        // Copied only as an edit begins, not every frame the slider shows.
+        let before_value =
+            (response.drag_started() || response.gained_focus()).then(|| app.state.project.clone());
+        if set_control_value(
             &mut app.state.project,
             q0rg_id,
             control_id,
             app.session.current_frame,
             value,
             app.session.rig_auto_key,
-        )
-    {
-        if response.drag_started() || response.gained_focus() {
-            app.history.snapshot(&before_value);
+        ) {
+            if let Some(before_value) = before_value {
+                app.history
+                    .snapshot_with_session(&before_value, &app.session);
+            }
+            app.state.mark_dirty();
         }
-        app.state.mark_dirty();
     }
 
     let drivers = rig_snapshot
@@ -2404,10 +2593,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(rig_property_label(&rig_snapshot, driver.target));
-                delete = ui
-                    .small_button("x")
-                    .on_hover_text("Delete mapping")
-                    .clicked();
+                delete = icon_button(ui, Icon::Delete, "Delete mapping").clicked();
             });
             egui::Grid::new(format!("rig_driver_{}", driver.driver_id))
                 .num_columns(2)
@@ -2440,7 +2626,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
                 if delete {
                     rig.drivers
                         .retain(|candidate| candidate.driver_id != driver.driver_id);
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 } else if let Some(candidate) = rig
                     .drivers
@@ -2454,7 +2640,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
                     candidate.source_max = source_max;
                     candidate.target_min = target_min;
                     candidate.target_max = target_max;
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -2515,7 +2701,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
                         target_max,
                     ) {
                         Ok(_) => {
-                            app.history.snapshot(&before);
+                            app.history.snapshot_with_session(&before, &app.session);
                             app.state.mark_dirty();
                         }
                         Err(message) => app.session.status = message.into(),
@@ -2555,7 +2741,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
                 1.0,
             ) {
                 Ok(_) => {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
                 Err(message) => app.session.status = message.into(),
@@ -2592,13 +2778,13 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         });
     }
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Poses").strong());
+        crate::ui::section_title(ui, "Poses");
         if ui.small_button("Save current").clicked() {
             let before = app.state.project.clone();
             if let Some(pose_id) =
                 save_pose(&mut app.state.project, q0rg_id, app.session.current_frame)
             {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
                 app.session.status = format!("pose {pose_id} saved");
             }
@@ -2646,7 +2832,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     .small_button("Update")
                     .on_hover_text("Replace this pose with the current rig pose")
                     .clicked();
-                delete = ui.small_button("x").on_hover_text("Delete pose").clicked();
+                delete = icon_button(ui, Icon::Delete, "Delete pose").clicked();
             });
         });
         if rename && !name.trim().is_empty() {
@@ -2658,7 +2844,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     .find(|item| item.pose_id == pose.pose_id)
                 {
                     current.name = name;
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -2673,7 +2859,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 app.session.rig_auto_key,
             ) {
                 Ok(()) => {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                     app.session.status = format!("pose '{}' applied", pose.name);
                 }
@@ -2700,7 +2886,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     app.session.rig_auto_key,
                 ) {
                     Ok(()) => {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                         app.session.status = format!(
                             "pose '{}' blended at {:.0}%",
@@ -2725,7 +2911,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     app.session.rig_auto_key,
                 ) {
                     Ok(()) => {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                         app.session.status = format!("pose '{}' mirrored", pose.name);
                     }
@@ -2745,7 +2931,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     app.session.rig_pose_blend_mode,
                 ) {
                     Ok(id) => {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                         app.session.status = format!("pose driver #{id} created");
                     }
@@ -2769,7 +2955,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     .find(|item| item.pose_id == pose.pose_id)
                 {
                     current.values = values;
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                     app.session.status = format!("pose '{}' updated", pose.name);
                 }
@@ -2781,10 +2967,159 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 let count = rig.poses.len();
                 rig.poses.retain(|item| item.pose_id != pose.pose_id);
                 if rig.poses.len() != count {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
+        }
+    }
+}
+
+pub(crate) fn render_pose_tween_options(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
+    let Some(rig) = rig_for_q0rg(&app.state.project, q0rg_id) else {
+        return;
+    };
+    let selected_instance = match app.session.selection {
+        Selection::Placement {
+            q0rg_id: owner,
+            layer_id,
+            placement_idx,
+        } if owner == q0rg_id => app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == owner)
+            .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+            .and_then(|layer| layer.placements.get(placement_idx))
+            .map(|placement| placement.instance_id),
+        _ => None,
+    };
+    let selected_node = selected_instance
+        .and_then(|instance_id| {
+            rig.nodes
+                .iter()
+                .find(|node| {
+                    node.binding
+                        .is_some_and(|binding| binding.instance_id == instance_id)
+                })
+                .map(|node| node.node_id)
+        })
+        .or(app.session.rig_selected_node);
+    let selected_control = if selected_instance.is_some() {
+        None
+    } else {
+        app.session.rig_selected_control
+    };
+    let frame = app.session.current_frame;
+    let mut spans = Vec::new();
+    for channel in &rig.channels {
+        let relevant = match channel.property {
+            RigPropertyRef::ControlX(id)
+            | RigPropertyRef::ControlY(id)
+            | RigPropertyRef::ControlValue(id) => selected_control.map_or_else(
+                || {
+                    selected_node.is_none_or(|node_id| {
+                        rig.controls.iter().any(|control| {
+                            control.control_id == id && control.target_node == Some(node_id)
+                        })
+                    })
+                },
+                |control_id| control_id == id,
+            ),
+            RigPropertyRef::NodeTx(id)
+            | RigPropertyRef::NodeTy(id)
+            | RigPropertyRef::NodeRotation(id)
+            | RigPropertyRef::NodeScaleX(id)
+            | RigPropertyRef::NodeScaleY(id)
+            | RigPropertyRef::BindingA11(id)
+            | RigPropertyRef::BindingA12(id)
+            | RigPropertyRef::BindingA21(id)
+            | RigPropertyRef::BindingA22(id)
+            | RigPropertyRef::BindingTx(id)
+            | RigPropertyRef::BindingTy(id) => {
+                selected_control.is_none() && selected_node.is_none_or(|node_id| node_id == id)
+            }
+            RigPropertyRef::ConstraintWeight(_) => {
+                selected_control.is_none() && selected_node.is_none()
+            }
+        };
+        if !relevant {
+            continue;
+        }
+        let Some(start) = channel
+            .keys
+            .iter()
+            .filter(|key| key.frame <= frame)
+            .max_by_key(|key| key.frame)
+        else {
+            continue;
+        };
+        let start = if channel.keys.iter().any(|key| key.frame > start.frame) {
+            Some(start)
+        } else {
+            channel
+                .keys
+                .iter()
+                .filter(|key| key.frame < start.frame)
+                .max_by_key(|key| key.frame)
+        };
+        if let Some(start) = start {
+            spans.push((channel.property, start.frame, start.easing));
+        }
+    }
+    let mut tween = spans.iter().any(|(_, _, easing)| *easing != Easing::Hold);
+    let mut easing = spans
+        .iter()
+        .find_map(|(_, _, easing)| (*easing != Easing::Hold).then_some(*easing))
+        .unwrap_or(Easing::Linear);
+    let mut requested = None;
+    ui.add_enabled_ui(!spans.is_empty(), |ui| {
+        if crate::ui::switch(ui, &mut tween, "Tween between poses").on_hover_text(
+            "Applies to the selected bone/control's surrounding pose keys. New poses hold by default."
+        ).changed() {
+            requested = Some(if tween { easing } else { Easing::Hold });
+        }
+        if tween {
+            egui::ComboBox::from_id_source(("rig_pose_easing", q0rg_id))
+                .selected_text(crate::easing::easing_label(easing)).show_ui(ui, |ui| {
+                    if ui.selectable_value(&mut easing, Easing::Linear, "Linear").changed() {
+                        requested = Some(easing);
+                    }
+                    for family in q0s_format::v2::EasingFamily::ALL {
+                        for mode in q0s_format::v2::EasingMode::ALL {
+                            let value = Easing::Preset { family, mode };
+                            if ui.selectable_value(&mut easing, value, format!("{} {}", mode.label(), family.label())).changed() {
+                                requested = Some(easing);
+                            }
+                        }
+                    }
+                });
+        }
+    });
+    if spans.is_empty() {
+        ui.label(egui::RichText::new("Add a second pose key to create a tween").small());
+    }
+    if let Some(easing) = requested {
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
+        if let Some(rig) = rig_for_q0rg_mut(&mut app.state.project, q0rg_id) {
+            for (property, frame, _) in spans {
+                if let Some(key) = rig
+                    .channels
+                    .iter_mut()
+                    .find(|channel| channel.property == property)
+                    .and_then(|channel| channel.keys.iter_mut().find(|key| key.frame == frame))
+                {
+                    key.easing = easing;
+                }
+            }
+            app.state.mark_dirty();
+            app.session.status = if easing == Easing::Hold {
+                "rig tween removed; poses hold".into()
+            } else {
+                "rig tween applied between pose keys".into()
+            };
         }
     }
 }
@@ -2809,12 +3144,11 @@ fn set_constraint_weight(
         return false;
     }
     if auto_key {
-        q0s_format::rig::upsert_channel_key(
+        q0s_format::rig::upsert_pose_key(
             rig,
             RigPropertyRef::ConstraintWeight(constraint_id),
             frame,
             weight,
-            Easing::Linear,
         );
     } else if let Some(constraint) = rig
         .constraints
@@ -3067,7 +3401,7 @@ fn bake_ik_pose_to_fk(
 }
 
 fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    ui.label(egui::RichText::new("Constraints").strong());
+    crate::ui::section_header(ui, "Constraints");
     let constraints = rig_for_q0rg(&app.state.project, q0rg_id)
         .map(|rig| rig.constraints.clone())
         .unwrap_or_default();
@@ -3115,14 +3449,11 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "#{constraint_id} rotation limit ? bone {node_id}"
+                                "#{constraint_id} rotation limit: bone {node_id}"
                             ))
                             .strong(),
                         );
-                        delete = ui
-                            .small_button("?")
-                            .on_hover_text("Delete constraint")
-                            .clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     egui::Grid::new(format!("rig_rotation_limit_{constraint_id}"))
                         .num_columns(2)
@@ -3149,13 +3480,13 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         });
                 });
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
                 } else if changed {
                     if snapshot {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                     }
                     if set_rotation_limit(
                         &mut app.state.project,
@@ -3190,10 +3521,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                             egui::RichText::new(format!("#{constraint_id} position limit"))
                                 .strong(),
                         );
-                        delete = ui
-                            .small_button("x")
-                            .on_hover_text("Delete constraint")
-                            .clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     egui::Grid::new(format!("rig_position_limit_{constraint_id}"))
                         .num_columns(2)
@@ -3230,7 +3558,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         });
                 });
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
@@ -3257,7 +3585,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                             max_y,
                         },
                     ) {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                     }
                 }
@@ -3286,10 +3614,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         ui.label(
                             egui::RichText::new(format!("#{constraint_id} aim / look-at")).strong(),
                         );
-                        delete = ui
-                            .small_button("x")
-                            .on_hover_text("Delete constraint")
-                            .clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     egui::Grid::new(format!("rig_aim_{constraint_id}"))
                         .num_columns(2)
@@ -3343,7 +3668,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         });
                 });
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
@@ -3373,7 +3698,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         );
                     }
                     if did_change {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                     }
                 }
@@ -3398,10 +3723,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                             egui::RichText::new(format!("#{constraint_id} transform / parent"))
                                 .strong(),
                         );
-                        delete = ui
-                            .small_button("x")
-                            .on_hover_text("Delete constraint")
-                            .clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     egui::Grid::new(format!("rig_transform_constraint_{constraint_id}"))
                         .num_columns(2)
@@ -3460,7 +3782,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         });
                 });
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
@@ -3478,7 +3800,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         },
                     )
                 {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -3508,10 +3830,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         ui.label(
                             egui::RichText::new(format!("#{constraint_id} distance")).strong(),
                         );
-                        delete = ui
-                            .small_button("x")
-                            .on_hover_text("Delete constraint")
-                            .clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     egui::Grid::new(format!("rig_distance_{constraint_id}"))
                         .num_columns(2)
@@ -3574,7 +3893,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         });
                 });
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
@@ -3610,7 +3929,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         );
                     }
                     if did_change {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                     }
                 }
@@ -3644,11 +3963,11 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "#{constraint_id} 2-bone IK ? {root_node} > {mid_node} > {tip_node}"
+                                "#{constraint_id} 2-bone IK: {root_node} > {mid_node} > {tip_node}"
                             ))
                             .strong(),
                         );
-                        delete = ui.small_button("?").on_hover_text("Delete constraint").clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
                     ui.horizontal(|ui| {
                         ui.label("FK");
@@ -3662,7 +3981,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         ui.label("IK");
                         ui.label(format!("{:.0}%", current_weight * 100.0));
                     });
-                    let response = ui.checkbox(&mut stretch, "Allow stretch");
+                    let response = crate::ui::switch(ui, &mut stretch, "Allow stretch");
                     settings_changed |= response.changed();
                     if stretch {
                         ui.horizontal(|ui| {
@@ -3671,7 +3990,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                 egui::DragValue::new(&mut stretch_max)
                                     .speed(0.01)
                                     .clamp_range(1.0..=8.0)
-                                    .suffix("?"),
+                                    .suffix("x"),
                             );
                             snapshot |= response.drag_started() || response.gained_focus();
                             settings_changed |= response.changed();
@@ -3690,7 +4009,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 });
 
                 if delete {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     if remove_constraint(&mut app.state.project, q0rg_id, constraint_id) {
                         app.state.mark_dirty();
                     }
@@ -3698,7 +4017,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 }
                 if weight_changed {
                     if snapshot {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                     }
                     if set_constraint_weight(
                         &mut app.state.project,
@@ -3713,7 +4032,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 }
                 if settings_changed {
                     if !weight_changed || !snapshot {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                     }
                     if set_ik_settings(
                         &mut app.state.project,
@@ -3726,7 +4045,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     }
                 }
                 if match_target {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     match match_ik_target_to_fk(
                         &mut app.state.project,
                         q0rg_id,
@@ -3742,7 +4061,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     }
                 }
                 if bake_fk {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     match bake_ik_pose_to_fk(
                         &mut app.state.project,
                         q0rg_id,
@@ -3786,7 +4105,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     min_radians: -std::f32::consts::PI,
                     max_radians: std::f32::consts::PI,
                 });
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -3821,7 +4140,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     min_y: node.rest.ty - 100.0,
                     max_y: node.rest.ty + 100.0,
                 });
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -3864,7 +4183,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         angle_offset: 0.0,
                         weight: 1.0,
                     });
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -3890,7 +4209,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         max_distance: 250.0,
                         weight: 1.0,
                     });
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -3925,7 +4244,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     position_weight: 1.0,
                     rotation_weight: 1.0,
                 });
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -3933,7 +4252,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    ui.label(egui::RichText::new("Pose drivers + mirror metadata").strong());
+    crate::ui::section_header(ui, "Pose drivers + mirror metadata");
     let snapshot = rig_for_q0rg(&app.state.project, q0rg_id).cloned();
     let Some(snapshot) = snapshot else {
         return;
@@ -3974,7 +4293,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     Some(right) => {
                         match add_node_mirror_pairs(&mut app.state.project, q0rg_id, left, right) {
                             Ok(()) => {
-                                app.history.snapshot(&before);
+                                app.history.snapshot_with_session(&before, &app.session);
                                 app.state.mark_dirty();
                             }
                             Err(message) => app.session.status = message.into(),
@@ -4026,7 +4345,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         match add_control_mirror_pairs(&mut app.state.project, q0rg_id, left, right)
                         {
                             Ok(()) => {
-                                app.history.snapshot(&before);
+                                app.history.snapshot_with_session(&before, &app.session);
                                 app.state.mark_dirty();
                             }
                             Err(message) => app.session.status = message.into(),
@@ -4052,13 +4371,13 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                             rig_property_label(&snapshot, pair.right)
                         ));
                         ui.label(format!("x{:.2} {:+.2}", pair.multiplier, pair.offset));
-                        delete = ui.small_button("x").clicked();
+                        delete = icon_button(ui, Icon::Delete, "Delete mirror pair").clicked();
                     });
                     if delete {
                         let before = app.state.project.clone();
                         if let Some(rig) = rig_for_q0rg_mut(&mut app.state.project, q0rg_id) {
                             rig.mirror_pairs.retain(|candidate| *candidate != pair);
-                            app.history.snapshot(&before);
+                            app.history.snapshot_with_session(&before, &app.session);
                             app.state.mark_dirty();
                         }
                     }
@@ -4105,7 +4424,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     ))
                     .strong(),
                 );
-                delete = ui.small_button("x").clicked();
+                delete = icon_button(ui, Icon::Delete, "Delete pose driver").clicked();
             });
             egui::Grid::new(("pose_driver", driver.driver_id))
                 .num_columns(2)
@@ -4167,7 +4486,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     current.weight_max = weight_max;
                     current.mode = mode;
                 }
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -4175,7 +4494,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    ui.label(egui::RichText::new("Drawing substitutions").strong());
+    crate::ui::section_header(ui, "Drawing substitutions");
     let selected_scalar = app.session.rig_selected_control.and_then(|id| {
         rig_for_q0rg(&app.state.project, q0rg_id).and_then(|rig| {
             rig.controls
@@ -4206,7 +4525,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 source,
             ) {
                 Ok(id) => {
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                     app.session.status = format!("variant set #{id} created");
                 }
@@ -4254,7 +4573,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             ui.horizontal(|ui| {
                 rename = ui.text_edit_singleline(&mut name).changed();
                 ui.label(format!("instance #{}", variant.instance_id));
-                delete = ui.small_button("x").clicked();
+                delete = icon_button(ui, Icon::Delete, "Delete variant set").clicked();
             });
             for (index, choice) in variant.choices.iter().enumerate() {
                 ui.label(format!(
@@ -4323,7 +4642,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                         .rest_value
                                         .clamp(control.min_value, control.max_value);
                                 }
-                                app.history.snapshot(&before);
+                                app.history.snapshot_with_session(&before, &app.session);
                                 app.state.mark_dirty();
                             }
                         }
@@ -4340,7 +4659,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     .find(|candidate| candidate.variant_id == variant.variant_id)
                 {
                     current.name = name;
-                    app.history.snapshot(&before);
+                    app.history.snapshot_with_session(&before, &app.session);
                     app.state.mark_dirty();
                 }
             }
@@ -4350,7 +4669,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             if let Some(rig) = rig_for_q0rg_mut(&mut app.state.project, q0rg_id) {
                 rig.variants
                     .retain(|candidate| candidate.variant_id != variant.variant_id);
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -4358,7 +4677,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    ui.label(egui::RichText::new("Vector deformers").strong());
+    crate::ui::section_header(ui, "Vector deformers");
     ui.horizontal_wrapped(|ui| {
         for (label, kind) in [("Auto skin", 0_u8), ("Bend", 1_u8), ("Cage", 2_u8)] {
             if ui.button(label).clicked() {
@@ -4382,7 +4701,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 };
                 match result {
                     Ok(id) => {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                         app.session.status = format!("{label} deformer #{id} created");
                     }
@@ -4436,7 +4755,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         ) {
                             if let Some(RigDeformer::Skin { bind_transform, anchors, .. }) = rig.deformers.iter_mut().find(|candidate| candidate.id() == id) {
                                 *anchors = build_skin_anchor_weights(&snapshot, &vector, *bind_transform, 4);
-                                app.history.snapshot(&before);
+                                app.history.snapshot_with_session(&before, &app.session);
                                 app.state.mark_dirty();
                             }
                         }
@@ -4459,7 +4778,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                             .map(|(_, name)| name.as_str()).unwrap_or("missing bone");
                                         ui.label(name);
                                         changed |= ui.add(egui::Slider::new(&mut weight.weight, 0.001..=1.0).show_value(true)).changed();
-                                        if can_remove && ui.small_button("x").clicked() {
+                                        if icon_button_enabled(ui, can_remove, Icon::Delete, "Remove bone weight").clicked() {
                                             remove_index = Some(index);
                                         }
                                     });
@@ -4481,7 +4800,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                         if let Some(RigDeformer::Skin { anchors, .. }) = rig.deformers.iter_mut().find(|candidate| candidate.id() == id) {
                                             if let Some(anchor) = anchors.iter_mut().find(|anchor| anchor.path_index == path_index && anchor.anchor_index == anchor_index) {
                                                 anchor.weights = edited;
-                                                app.history.snapshot(&before);
+                                                app.history.snapshot_with_session(&before, &app.session);
                                                 app.state.mark_dirty();
                                             }
                                         }
@@ -4497,7 +4816,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         if delete {
             let before = app.state.project.clone();
             if remove_deformer(&mut app.state.project, q0rg_id, id) {
-                app.history.snapshot(&before);
+                app.history.snapshot_with_session(&before, &app.session);
                 app.state.mark_dirty();
             }
         }
@@ -4843,6 +5162,12 @@ fn render_pro_graph(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         | RigPropertyRef::NodeTy(id)
                         | RigPropertyRef::NodeRotation(id)
                         | RigPropertyRef::NodeScaleX(id)
+                        | RigPropertyRef::BindingA11(id)
+                        | RigPropertyRef::BindingA12(id)
+                        | RigPropertyRef::BindingA21(id)
+                        | RigPropertyRef::BindingA22(id)
+                        | RigPropertyRef::BindingTx(id)
+                        | RigPropertyRef::BindingTy(id)
                         | RigPropertyRef::NodeScaleY(id) => {
                             if let Some(to) = bone_rects.get(&id) {
                                 edge(*from, *to, accent);
@@ -4865,7 +5190,7 @@ fn render_pro_graph(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 pub fn handle_stage(
     app: &mut EditorApp,
     response: &Response,
-    painter: &Painter,
+    _painter: &Painter,
     view: &StageView,
     ctx: &Context,
 ) {
@@ -4876,13 +5201,17 @@ pub fn handle_stage(
         }
         return;
     }
-    let pointer_stage = response.hover_pos().map(|pos| screen_to_stage(pos, view));
+    // A lifted finger leaves no hover position behind; fall back to where the
+    // drag happened so releasing a touch still places the bone.
+    let pointer_stage = response
+        .hover_pos()
+        .or_else(|| response.interact_pointer_pos())
+        .map(|pos| screen_to_stage(pos, view));
 
     match app.session.rig_edit_mode {
         RigEditMode::AddBone => handle_add_bone(app, response, pointer_stage, view),
         RigEditMode::Pose => handle_pose(app, response, pointer_stage, view),
     }
-    paint_overlay(app, painter, view);
     if response.hovered() {
         ctx.set_cursor_icon(match app.session.rig_edit_mode {
             RigEditMode::AddBone => egui::CursorIcon::Crosshair,
@@ -4921,7 +5250,7 @@ fn handle_add_bone(
             end,
             app.session.current_frame,
         ) {
-            app.history.snapshot(&before);
+            app.history.snapshot_with_session(&before, &app.session);
             app.state.mark_dirty();
             app.session.rig_selected_node = Some(node_id);
             app.session.rig_selected_control = None;
@@ -4969,14 +5298,15 @@ fn handle_pose(
                         if value.value >= 0.5 { 0.0 } else { 1.0 },
                         app.session.rig_auto_key,
                     ) {
-                        app.history.snapshot(&before);
+                        app.history.snapshot_with_session(&before, &app.session);
                         app.state.mark_dirty();
                         app.session.rig_selected_control = Some(control_id);
                         app.session.rig_selected_node = None;
                     }
                     return;
                 }
-                app.history.snapshot(&app.state.project);
+                app.history
+                    .snapshot_with_session(&app.state.project, &app.session);
                 app.session.rig_control_drag = Some(RigControlDrag {
                     control_id,
                     start_cursor: pointer,
@@ -5005,7 +5335,8 @@ fn handle_pose(
                 .and_then(|parent| pose.node_world.get(&parent))
                 .map(|world| world.a21.atan2(world.a11))
                 .unwrap_or(0.0);
-            app.history.snapshot(&app.state.project);
+            app.history
+                .snapshot_with_session(&app.state.project, &app.session);
             app.session.rig_bone_drag = Some(RigBoneDrag {
                 node_id,
                 center_world,
@@ -5156,13 +5487,13 @@ fn nearest_bone(
             let world = *pose.node_world.get(&node.node_id)?;
             let a = world.apply(Vec2::new(0.0, 0.0));
             let b = world.apply(Vec2::new(node.length, 0.0));
-            let distance = point_segment_distance(pointer, a, b) * view.scale;
+            let distance = point_segment_distance(pointer, a, b) * view.effective_scale();
             (distance <= BONE_HIT_PX).then_some((node.node_id, distance))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)
 }
-fn paint_overlay(app: &EditorApp, painter: &Painter, view: &StageView) {
+pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView) {
     let Some(rig) = rig_for_q0rg(&app.state.project, app.session.current_q0rg_id) else {
         return;
     };
@@ -5279,23 +5610,17 @@ fn paint_overlay(app: &EditorApp, painter: &Painter, view: &StageView) {
 }
 
 fn stage_to_screen(point: Vec2, view: &StageView) -> egui::Pos2 {
-    egui::pos2(
-        view.origin.x + point.x * view.scale,
-        view.origin.y + point.y * view.scale,
-    )
+    view.stage_to_screen(point)
 }
 
 fn screen_to_stage(point: egui::Pos2, view: &StageView) -> Vec2 {
-    Vec2::new(
-        (point.x - view.origin.x) / view.scale,
-        (point.y - view.origin.y) / view.scale,
-    )
+    view.screen_to_stage(point)
 }
 
 fn distance_screen(a: Vec2, b: Vec2, view: &StageView) -> f32 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;
-    (dx * dx + dy * dy).sqrt() * view.scale
+    (dx * dx + dy * dy).sqrt() * view.effective_scale()
 }
 
 fn point_segment_distance(point: Vec2, a: Vec2, b: Vec2) -> f32 {
@@ -5327,6 +5652,12 @@ mod tests {
                 fps: 24,
                 stage_width: 100,
                 stage_height: 100,
+                background_color: q0s_format::v2::Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(q0s_format::v2::VectorAsset {
@@ -5347,9 +5678,11 @@ mod tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "parts".into(),
                     explicit_keyframes: vec![0],
                     placements: vec![Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 0,
                         target: Target::Asset(1),
@@ -5480,8 +5813,24 @@ mod tests {
             .iter()
             .find(|channel| channel.property == RigPropertyRef::ControlValue(control))
             .unwrap();
-        assert_eq!(channel.keys[0].frame, 8);
-        assert_eq!(channel.keys[0].value, 0.75);
+        assert_eq!(
+            channel
+                .keys
+                .iter()
+                .find(|key| key.frame == 8)
+                .unwrap()
+                .frame,
+            8
+        );
+        assert_eq!(
+            channel
+                .keys
+                .iter()
+                .find(|key| key.frame == 8)
+                .unwrap()
+                .value,
+            0.75
+        );
     }
 
     #[test]
@@ -5550,8 +5899,24 @@ mod tests {
             .iter()
             .find(|channel| channel.property == RigPropertyRef::NodeRotation(root))
             .expect("simple FK rotation channel");
-        assert_eq!(channel.keys[0].frame, 6);
-        assert_eq!(channel.keys[0].value, 0.8);
+        assert_eq!(
+            channel
+                .keys
+                .iter()
+                .find(|key| key.frame == 6)
+                .unwrap()
+                .frame,
+            6
+        );
+        assert_eq!(
+            channel
+                .keys
+                .iter()
+                .find(|key| key.frame == 6)
+                .unwrap()
+                .value,
+            0.8
+        );
     }
 
     #[test]

@@ -41,6 +41,26 @@ pub enum Statement {
         command: String,
         args: Vec<Value>,
     },
+    PhysicsCommand {
+        command: String,
+        args: Vec<Value>,
+    },
+    ParticlesCommand {
+        command: String,
+        args: Vec<Value>,
+    },
+    LightCommand {
+        command: String,
+        args: Vec<Value>,
+    },
+    LayerCommand {
+        command: String,
+        args: Vec<Value>,
+    },
+    WindowCommand {
+        command: String,
+        args: Vec<Value>,
+    },
     Listen {
         event: String,
         handler: String,
@@ -67,6 +87,15 @@ pub enum Statement {
         condition: Value,
         body: Block,
     },
+    ForRange {
+        name: String,
+        start: Value,
+        stop: Value,
+        step: Value,
+        body: Block,
+    },
+    Break,
+    Continue,
     Return {
         value: Option<Value>,
     },
@@ -154,6 +183,26 @@ pub struct BuiltinLibrary {
 
 pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
     BuiltinLibrary {
+        name: "q0.object",
+        symbols: &[
+            "self.x",
+            "self.y",
+            "self.frame",
+            "self.playing",
+            "self.name",
+            "self.id",
+            "self.width",
+            "self.height",
+            "self.left",
+            "self.right",
+            "self.top",
+            "self.bottom",
+            "self.hovered",
+            "self.mouse_x",
+            "self.mouse_y",
+        ],
+    },
+    BuiltinLibrary {
         name: "q0.mouse",
         symbols: &[
             "mouse.down",
@@ -168,7 +217,18 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
     },
     BuiltinLibrary {
         name: "q0.timeline",
-        symbols: &["gorun!", "gostop!", "frame", "label"],
+        symbols: &[
+            "gorun!",
+            "gostop!",
+            "stop!",
+            "play!",
+            "gonext!",
+            "goprev!",
+            "rootrun!",
+            "rootstop!",
+            "frame",
+            "label",
+        ],
     },
     BuiltinLibrary {
         name: "q0.input",
@@ -177,6 +237,10 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
             "input.right",
             "input.jump",
             "input.jump_pressed",
+            "input.up",
+            "input.down",
+            "input.action",
+            "input.action_pressed",
         ],
     },
     BuiltinLibrary {
@@ -197,7 +261,7 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
     },
     BuiltinLibrary {
         name: "q0.time",
-        symbols: &["time.dt"],
+        symbols: &["time.dt", "time.tick"],
     },
     BuiltinLibrary {
         name: "q0.math",
@@ -230,16 +294,163 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
         ],
     },
     BuiltinLibrary {
+        name: "q0.physics",
+        symbols: &[
+            "q0physics.start!",
+            "q0physics.pause!",
+            "q0physics.reset!",
+            "q0physics.push!",
+            "q0physics.velocity!",
+            "q0physics.spin!",
+            "q0physics.teleport!",
+            "q0physics.gravity!",
+            "q0physics.cut!",
+        ],
+    },
+    BuiltinLibrary {
+        name: "q0.particles",
+        symbols: &[
+            "q0particles.start!",
+            "q0particles.stop!",
+            "q0particles.burst!",
+            "q0particles.move!",
+            "q0particles.clear!",
+        ],
+    },
+    BuiltinLibrary {
+        name: "q0.light",
+        symbols: &[
+            "q0light.on!",
+            "q0light.off!",
+            "q0light.move!",
+            "q0light.color!",
+            "q0light.brightness!",
+            "q0light.size!",
+            "q0light.darkness!",
+        ],
+    },
+    BuiltinLibrary {
+        name: "q0.layer",
+        symbols: &[
+            "q0layer.hide!",
+            "q0layer.show!",
+            "q0layer.move!",
+            "q0layer.alpha!",
+            "q0layer.reset!",
+            "q0layer.solid!",
+            "q0layer.unsolid!",
+            "q0layer.touches",
+            "q0layer.which",
+            "q0layer.hit",
+            "q0layer.circle",
+            "q0layer.box",
+            "q0layer.visible",
+            "q0layer.count",
+        ],
+    },
+    BuiltinLibrary {
+        name: "q0.window",
+        symbols: &[
+            "q0window.fullscreen!",
+            "q0window.ui!",
+            "q0window.hotkeys!",
+            "q0window.move!",
+            "q0window.size!",
+            "q0window.center!",
+            "q0window.title!",
+            "q0window.decorations!",
+            "q0window.titlebar!",
+            "q0window.icon!",
+            "q0window.top!",
+            "q0window.minimize!",
+            "q0window.perf!",
+            "q0window.quit!",
+            "q0window.background!",
+            "window.x",
+            "window.y",
+            "window.width",
+            "window.height",
+            "window.fullscreen",
+            "window.ui",
+            "screen.width",
+            "screen.height",
+        ],
+    },
+    BuiltinLibrary {
+        // The app around the movie: who it is, where it keeps its saves.
+        // Commands travel the window channel as `app.<name>`.
+        name: "q0.app",
+        symbols: &[
+            "q0app.save!",
+            "q0app.forget!",
+            "q0app.open!",
+            "q0app.log!",
+            "app.name",
+            "app.id",
+            "app.version",
+            "app.author",
+            "app.platform",
+            "app.packaged",
+            "app.debug",
+            "app.args",
+            "save",
+        ],
+    },
+    BuiltinLibrary {
         name: "q0.core",
         symbols: &[
             "do!", "listen", "xlisten", "pb", "pr", "func", "if", "else", "while", "return",
-            "true", "false", "null", "and", "or", "not",
+            "true", "false", "null", "and", "or", "not", "for", "in", "range", "break", "continue",
         ],
     },
 ];
 
+/// Functions the host answers while a script runs, with how many values
+/// each takes. They work in expressions, unlike commands.
+pub const HOST_FUNCTIONS: &[(&str, usize)] = &[
+    ("q0layer.touches", 2),
+    ("q0layer.which", 2),
+    ("q0layer.hit", 3),
+    ("q0layer.circle", 4),
+    ("q0layer.box", 5),
+    ("q0layer.visible", 1),
+    ("q0layer.count", 1),
+];
+
+/// Whether `name` belongs to a host library's functions, known or not.
+pub fn is_host_function_name(name: &str) -> bool {
+    name.starts_with("q0layer.")
+}
+
+/// `q0app.save!` and friends ride the window channel as `app.save`.
+/// `rootrun!` and `rootstop!` on the window channel.
+pub const ROOT_RUN: &str = "root.run";
+pub const ROOT_STOP: &str = "root.stop";
+
+pub const APP_COMMAND_PREFIX: &str = "app.";
+
 pub fn parse(src: &str) -> Program {
     Parser::new(src).parse_program()
+}
+
+/// One value on its own, such as what a block editor's field holds.
+pub fn parse_expression(src: &str) -> Result<Value, String> {
+    let mut diagnostics = Vec::new();
+    let value = parse_value(src.trim(), 1, &mut diagnostics);
+    match diagnostics.into_iter().next() {
+        Some(diagnostic) => Err(diagnostic.message),
+        None => Ok(value),
+    }
+}
+
+/// Whether `name` can be a variable or function name.
+pub fn is_name(name: &str) -> bool {
+    is_plain_ident(name)
+}
+
+/// Whether `name` can be assigned: a name, or dotted names like `soul.x`.
+pub fn is_member_name(name: &str) -> bool {
+    is_member_ident(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +458,12 @@ enum HostCommandKind {
     Shell,
     Rig,
     Scene,
+    Physics,
+    Particles,
+    Light,
+    Layer,
+    Window,
+    App,
 }
 
 struct Parser<'a> {
@@ -328,6 +545,53 @@ impl<'a> Parser<'a> {
             "import" => self.parse_import(line_no, &parts),
             "gorun!" => self.parse_timeline(line_no, TimelineSignal::GoRun, &line, &parts),
             "gostop!" => self.parse_timeline(line_no, TimelineSignal::GoStop, &line, &parts),
+            // Flash's stop(), play(), nextFrame() and prevFrame().
+            "stop!" | "play!" | "gonext!" | "goprev!" => {
+                if parts.len() > 1 {
+                    self.diagnostics.push(Diagnostic {
+                        line: line_no,
+                        message: format!("`{first}` takes no target"),
+                    });
+                }
+                let (kind, target) = match first {
+                    "stop!" => (
+                        TimelineSignal::GoStop,
+                        crate::q0lang::runtime::TIMELINE_HERE,
+                    ),
+                    "play!" => (TimelineSignal::GoRun, crate::q0lang::runtime::TIMELINE_HERE),
+                    "gonext!" => (
+                        TimelineSignal::GoStop,
+                        crate::q0lang::runtime::TIMELINE_NEXT,
+                    ),
+                    _ => (
+                        TimelineSignal::GoStop,
+                        crate::q0lang::runtime::TIMELINE_PREVIOUS,
+                    ),
+                };
+                Some(Statement::TimelineSignal {
+                    kind,
+                    target: Value::String(target.to_string()),
+                })
+            }
+            // The main timeline from any script, a clip's too: Flash's
+            // `_root.gotoAndPlay()`. Carried on the window channel, which
+            // clips already hand up to the main timeline.
+            "rootrun!" | "rootstop!" => {
+                let raw = line[first.len()..].trim();
+                let args = if raw.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![parse_value(raw, line_no, &mut self.diagnostics)]
+                };
+                Some(Statement::WindowCommand {
+                    command: if first == "rootrun!" {
+                        ROOT_RUN.to_string()
+                    } else {
+                        ROOT_STOP.to_string()
+                    },
+                    args,
+                })
+            }
             "gorun" | "gostop" => {
                 self.diagnostics.push(Diagnostic {
                     line: line_no,
@@ -352,6 +616,21 @@ impl<'a> Parser<'a> {
             }
             "if" => self.parse_if(line_no, &line, depth),
             "while" => self.parse_while(line_no, &line, depth),
+            "for" => self.parse_for(line_no, &line, depth),
+            "break" | "continue" => {
+                if parts.len() != 1 {
+                    self.diagnostics.push(Diagnostic {
+                        line: line_no,
+                        message: format!("{first} does not take arguments"),
+                    });
+                    return None;
+                }
+                Some(if first == "break" {
+                    Statement::Break
+                } else {
+                    Statement::Continue
+                })
+            }
             "return" => self.parse_return(line_no, &line),
             "else" => {
                 self.diagnostics.push(Diagnostic {
@@ -368,6 +647,24 @@ impl<'a> Parser<'a> {
             }
             _ if first.starts_with("q0scene.") && first.ends_with('!') => {
                 self.parse_host_command(line_no, &line, first, HostCommandKind::Scene)
+            }
+            _ if first.starts_with("q0physics.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::Physics)
+            }
+            _ if first.starts_with("q0light.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::Light)
+            }
+            _ if first.starts_with("q0particles.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::Particles)
+            }
+            _ if first.starts_with("q0layer.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::Layer)
+            }
+            _ if first.starts_with("q0window.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::Window)
+            }
+            _ if first.starts_with("q0app.") && first.ends_with('!') => {
+                self.parse_host_command(line_no, &line, first, HostCommandKind::App)
             }
             _ if find_assignment_operator(&line).is_some() => self.parse_assignment(line_no, &line),
             _ if first.ends_with('!') => Some(Statement::Unknown { text: line }),
@@ -448,10 +745,12 @@ impl<'a> Parser<'a> {
             return None;
         }
         let event = parts[1].to_string();
-        if !is_mouse_event(&event) {
+        if !is_event(&event) {
             self.diagnostics.push(Diagnostic {
                 line: line_no,
-                message: format!("event `{event}` is not in q0.mouse built-ins yet"),
+                message: format!(
+                    "unknown event `{event}`; events are time.tick and the q0.mouse ones"
+                ),
             });
         }
         Some(if remove {
@@ -478,6 +777,12 @@ impl<'a> Parser<'a> {
             HostCommandKind::Shell => "q0shell.",
             HostCommandKind::Rig => "q0rig.",
             HostCommandKind::Scene => "q0scene.",
+            HostCommandKind::Physics => "q0physics.",
+            HostCommandKind::Particles => "q0particles.",
+            HostCommandKind::Light => "q0light.",
+            HostCommandKind::Layer => "q0layer.",
+            HostCommandKind::Window => "q0window.",
+            HostCommandKind::App => "q0app.",
         };
         let command = first
             .trim_start_matches(prefix)
@@ -496,6 +801,15 @@ impl<'a> Parser<'a> {
             HostCommandKind::Shell => Statement::ShellCommand { command, args },
             HostCommandKind::Rig => Statement::RigCommand { command, args },
             HostCommandKind::Scene => Statement::SceneCommand { command, args },
+            HostCommandKind::Physics => Statement::PhysicsCommand { command, args },
+            HostCommandKind::Particles => Statement::ParticlesCommand { command, args },
+            HostCommandKind::Light => Statement::LightCommand { command, args },
+            HostCommandKind::Layer => Statement::LayerCommand { command, args },
+            HostCommandKind::Window => Statement::WindowCommand { command, args },
+            HostCommandKind::App => Statement::WindowCommand {
+                command: format!("{APP_COMMAND_PREFIX}{command}"),
+                args,
+            },
         })
     }
 
@@ -623,6 +937,80 @@ impl<'a> Parser<'a> {
             Some(parse_value(rest, line_no, &mut self.diagnostics))
         };
         Some(Statement::Return { value })
+    }
+
+    fn parse_for(&mut self, line_no: usize, line: &str, depth: usize) -> Option<Statement> {
+        let header = block_header_expression(line, "for");
+        // Consume the body even when the header is invalid: its statements must
+        // not accidentally escape the loop and execute at top level.
+        let (body, suffix, close_line) = if header.is_some() {
+            self.parse_block(line_no, "for", depth + 1)
+        } else {
+            (Block::default(), None, line_no)
+        };
+        if let Some(suffix) = suffix {
+            self.diagnostics.push(Diagnostic {
+                line: close_line,
+                message: format!("unexpected text after for closing brace: `{suffix}`"),
+            });
+        }
+        let Some(header) = header else {
+            self.diagnostics.push(Diagnostic {
+                line: line_no,
+                message: "for expects: for name in range(stop), range(start, stop), or range(start, stop, step) {".to_string(),
+            });
+            return None;
+        };
+        let mut words = header.splitn(2, char::is_whitespace);
+        let name = words.next().unwrap_or_default();
+        let rest = words.next().unwrap_or_default().trim_start();
+        let range_src = rest
+            .strip_prefix("in")
+            .filter(|_| rest.as_bytes().get(2).is_some_and(u8::is_ascii_whitespace))
+            .map(str::trim_start);
+        if !is_plain_ident(name) || range_src.is_none() {
+            self.diagnostics.push(Diagnostic {
+                line: line_no,
+                message: "for expects an identifier followed by `in range(...)`".to_string(),
+            });
+            return None;
+        }
+        let value = parse_value(range_src.unwrap(), line_no, &mut self.diagnostics);
+        let Value::Call {
+            name: function,
+            args,
+        } = value
+        else {
+            self.diagnostics.push(Diagnostic {
+                line: line_no,
+                message: "for expects range(stop), range(start, stop), or range(start, stop, step)"
+                    .to_string(),
+            });
+            return None;
+        };
+        if function != "range" || !(1..=3).contains(&args.len()) {
+            self.diagnostics.push(Diagnostic {
+                line: line_no,
+                message: "for range expects 1, 2, or 3 arguments".to_string(),
+            });
+            return None;
+        }
+        let mut args = args.into_iter();
+        let first = args.next().unwrap();
+        let (start, stop) = match args.next() {
+            Some(stop) => (first, stop),
+            None => (Value::Number("0".to_string()), first),
+        };
+        let step = args
+            .next()
+            .unwrap_or_else(|| Value::Number("1".to_string()));
+        Some(Statement::ForRange {
+            name: name.to_string(),
+            start,
+            stop,
+            step,
+            body,
+        })
     }
 
     fn parse_assignment(&mut self, line_no: usize, line: &str) -> Option<Statement> {
@@ -838,12 +1226,13 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
-fn is_mouse_event(src: &str) -> bool {
-    BUILTIN_LIBRARIES
-        .iter()
-        .find(|library| library.name == "q0.mouse")
-        .map(|library| library.symbols.contains(&src))
-        .unwrap_or(false)
+fn is_event(src: &str) -> bool {
+    src == "time.tick"
+        || BUILTIN_LIBRARIES
+            .iter()
+            .find(|library| library.name == "q0.mouse")
+            .map(|library| library.symbols.contains(&src))
+            .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1353,6 +1742,83 @@ q0shell.move! 'out.txt', 'done.txt'
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn physics_and_particle_commands_reach_the_host() {
+        let mut runtime = crate::q0lang::runtime::Runtime::new();
+        let report = runtime.execute_source(
+            "import q0.physics\nimport q0.particles\nq0physics.start!\nq0physics.push! \"ball\", 10, -20 * 2\nq0physics.gravity! 0, 300\nq0particles.burst! \"sparks\", 12\nq0particles.move! \"sparks\", 40, 50\n",
+        );
+        assert_eq!(report.diagnostics, Vec::new());
+        use crate::q0lang::runtime::{ParticlesCommand, PhysicsCommand, RuntimeAction};
+        assert_eq!(
+            report.actions,
+            vec![
+                RuntimeAction::Physics(PhysicsCommand::Start),
+                RuntimeAction::Physics(PhysicsCommand::Push {
+                    body: "ball".into(),
+                    x: 10.0,
+                    y: -40.0
+                }),
+                RuntimeAction::Physics(PhysicsCommand::Gravity { x: 0.0, y: 300.0 }),
+                RuntimeAction::Particles(ParticlesCommand::Burst {
+                    emitter: "sparks".into(),
+                    count: 12.0
+                }),
+                RuntimeAction::Particles(ParticlesCommand::Move {
+                    emitter: "sparks".into(),
+                    x: 40.0,
+                    y: 50.0
+                }),
+            ]
+        );
+        let report =
+            runtime.execute_source("q0physics.push! \"ball\"\nq0particles.explode! \"x\"\n");
+        assert_eq!(report.actions, Vec::new());
+        assert_eq!(report.diagnostics.len(), 2, "{:?}", report.diagnostics);
+    }
+
+    #[test]
+    fn light_commands_reach_the_host() {
+        let mut runtime = crate::q0lang::runtime::Runtime::new();
+        let report = runtime.execute_source(
+            "import q0.light
+q0light.off! \"lamp\"
+q0light.color! \"lamp\", 255, 120, 40
+q0light.move! \"lamp\", 10, 20
+q0light.darkness! 0.5
+",
+        );
+        assert_eq!(report.diagnostics, Vec::new());
+        use crate::q0lang::runtime::{LightCommand, RuntimeAction};
+        assert_eq!(
+            report.actions,
+            vec![
+                RuntimeAction::Light(LightCommand::Off {
+                    light: "lamp".into()
+                }),
+                RuntimeAction::Light(LightCommand::Color {
+                    light: "lamp".into(),
+                    r: 255.0,
+                    g: 120.0,
+                    b: 40.0
+                }),
+                RuntimeAction::Light(LightCommand::Move {
+                    light: "lamp".into(),
+                    x: 10.0,
+                    y: 20.0
+                }),
+                RuntimeAction::Light(LightCommand::Darkness { value: 0.5 }),
+            ]
+        );
+        let report = runtime.execute_source(
+            "q0light.size! \"lamp\"
+q0light.dance! \"lamp\"
+",
+        );
+        assert_eq!(report.actions, Vec::new());
+        assert_eq!(report.diagnostics.len(), 2, "{:?}", report.diagnostics);
     }
 
     #[test]

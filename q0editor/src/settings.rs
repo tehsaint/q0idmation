@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use egui::{Color32, Rounding, Stroke};
 use q0theme::{BuiltinTheme, BUILTIN_THEMES, Q0S_SIGNATURE_ID};
 use serde::{Deserialize, Serialize};
@@ -15,12 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::advanced_brush::{AdvancedBrushSettings, BrushMode};
 use crate::brush::{BrushNib, BrushSettings};
 use crate::easing::EasingPreset;
+use crate::hotkeys::HotkeySettings;
 use crate::l10n::Language;
-use q0s_format::geom::CapShape;
+use q0s_format::geom::{CapShape, JoinShape};
 use q0s_format::v2::Rgba;
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
-const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_THEME_BYTES: u64 = 96 * 1024 * 1024;
+const MAX_THEME_BACKDROP_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColorRgb {
@@ -51,7 +54,7 @@ impl From<q0theme::Rgb> for ColorRgb {
     }
 }
 
-fn blend(a: ColorRgb, b: ColorRgb, t: f32) -> ColorRgb {
+pub(crate) fn blend(a: ColorRgb, b: ColorRgb, t: f32) -> ColorRgb {
     let mix = |x: u8, y: u8| {
         (x as f32 + (y as f32 - x as f32) * t)
             .round()
@@ -84,6 +87,12 @@ pub struct Theme {
     /// content. Default matches Flash CS3 dark grey.
     #[serde(default = "default_canvas_bg")]
     pub canvas_bg: ColorRgb,
+    /// Optional image behind the stage. The path is local settings state;
+    /// q7s packages embed the image bytes so themes can be shared.
+    #[serde(default)]
+    pub canvas_background_image: Option<PathBuf>,
+    #[serde(default)]
+    pub canvas_background_darkening: u8,
     #[serde(default = "default_stage_border")]
     pub stage_border: ColorRgb,
     /// Overlay used outside the current symbol bounds while editing inside a q0rg.
@@ -120,12 +129,19 @@ pub struct Theme {
     /// distinct so the user sees which row the next op lands on.
     #[serde(default = "default_extension_active")]
     pub extension_active: ColorRgb,
-    /// Linear-tween fill behind the cells.
+    /// Motion-tween fill behind the cells.
     #[serde(default = "default_tween_fill")]
     pub tween_fill: ColorRgb,
-    /// Tween direction arrow drawn over the tween fill.
+    /// Motion-tween direction arrow drawn over the tween fill.
     #[serde(default = "default_tween_arrow")]
     pub tween_arrow: ColorRgb,
+    /// Shape-tween fill and arrow. Themes saved before shape tweens existed
+    /// have neither; they get a green matched to their motion-tween colours
+    /// (see `shape_tween_fill()`) until the user picks their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_tween_fill: Option<ColorRgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_tween_arrow: Option<ColorRgb>,
     /// Empty-but-inside-frame_count cell colour (mid grey).
     #[serde(default = "default_empty_inside")]
     pub empty_inside: ColorRgb,
@@ -178,6 +194,91 @@ pub struct Theme {
     /// Highlight tint for the line the cursor is on.
     #[serde(default = "default_syntax_current_line")]
     pub syntax_current_line: ColorRgb,
+
+    // ----- Chrome gradients -----
+    /// Gradients for bars, panels, hovered buttons and the selection. None
+    /// follows the base colours above; editing any stop pins them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradients: Option<ThemeGradients>,
+
+    // ----- Mouse pointers -----
+    /// The colours of the editor's own pointers. None follows the base
+    /// colours above; editing any of them pins them all. q0player has no
+    /// pointers of its own and skips them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursors: Option<CursorColors>,
+}
+
+/// Two colours a surface fades between, top to bottom.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GradientStops {
+    pub top: ColorRgb,
+    pub bottom: ColorRgb,
+}
+
+impl From<q0theme::Gradient> for GradientStops {
+    fn from(value: q0theme::Gradient) -> Self {
+        Self {
+            top: value.top.into(),
+            bottom: value.bottom.into(),
+        }
+    }
+}
+
+impl GradientStops {
+    pub fn to_color32(self) -> [Color32; 2] {
+        [self.top.to_color32(), self.bottom.to_color32()]
+    }
+}
+
+fn gradients_on() -> bool {
+    true
+}
+
+/// The chrome gradients of a theme, as the theme editor shows them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemeGradients {
+    /// Off paints every surface in its flat colour.
+    #[serde(default = "gradients_on")]
+    pub enabled: bool,
+    /// Menu bar, tab strips and the timeline's header.
+    pub bar: GradientStops,
+    /// Behind each panel's contents.
+    pub panel: GradientStops,
+    /// A button under the pointer.
+    pub hover: GradientStops,
+    /// The chosen tool and toggles that are on.
+    pub selected: GradientStops,
+}
+
+impl From<q0theme::ChromeGradients> for ThemeGradients {
+    fn from(value: q0theme::ChromeGradients) -> Self {
+        Self {
+            enabled: true,
+            bar: value.bar.into(),
+            panel: value.panel.into(),
+            hover: value.hover.into(),
+            selected: value.selected.into(),
+        }
+    }
+}
+
+/// The colours of the editor's own mouse pointers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CursorColors {
+    /// The body of every pointer.
+    pub fill: ColorRgb,
+    /// The line around it, which keeps it readable on any background.
+    pub outline: ColorRgb,
+    /// Cuffs, pivots, ink, paint and ripples.
+    pub accent: ColorRgb,
+    /// How dark the drop shadow under a pointer is, 0 to 100.
+    #[serde(default = "default_cursor_shadow")]
+    pub shadow: u8,
+}
+
+fn default_cursor_shadow() -> u8 {
+    45
 }
 
 // Default-fns for the new fields. Backwards-compat hook: `#[serde(default)]`
@@ -225,6 +326,74 @@ fn default_tween_fill() -> ColorRgb {
 fn default_tween_arrow() -> ColorRgb {
     ColorRgb::new(0x3A, 0x1A, 0x55)
 }
+/// The green animators expect for shape tweens.
+const SHAPE_TWEEN_GREEN: ColorRgb = ColorRgb::new(0x4C, 0xB0, 0x6A);
+
+impl Theme {
+    /// The chrome gradients: the pinned ones, or those that follow from the
+    /// base colours.
+    pub fn gradients(&self) -> ThemeGradients {
+        self.gradients.unwrap_or_else(|| {
+            let rgb = |c: ColorRgb| q0theme::Rgb::new(c.r, c.g, c.b);
+            q0theme::ChromeGradients::derive(
+                rgb(self.accent),
+                rgb(self.panel),
+                rgb(self.window),
+                rgb(self.deep_bg),
+                rgb(self.text),
+            )
+            .into()
+        })
+    }
+
+    /// The pointer colours: the pinned ones, or those that follow from the
+    /// base colours. Dark themes get light pointers with a dark rim, light
+    /// themes dark ones with a light rim, so a pointer reads on the chrome
+    /// and on the white stage alike.
+    pub fn cursor_colors(&self) -> CursorColors {
+        self.cursors.unwrap_or_else(|| {
+            let dark = (self.text.r as u16 + self.text.g as u16 + self.text.b as u16) > 384;
+            let white = ColorRgb::new(0xFF, 0xFF, 0xFF);
+            let black = ColorRgb::new(0x00, 0x00, 0x00);
+            if dark {
+                CursorColors {
+                    fill: blend(self.text, white, 0.6),
+                    outline: blend(self.deep_bg, black, 0.55),
+                    accent: self.accent,
+                    shadow: default_cursor_shadow(),
+                }
+            } else {
+                CursorColors {
+                    fill: blend(self.text, black, 0.45),
+                    outline: blend(self.panel, white, 0.75),
+                    accent: self.accent,
+                    shadow: 30,
+                }
+            }
+        })
+    }
+
+    /// Shape-tween span fill: the chosen colour, or a green that sits at the
+    /// same depth as this theme's motion-tween fill.
+    pub fn shape_tween_fill(&self) -> ColorRgb {
+        self.shape_tween_fill
+            .unwrap_or_else(|| blend(self.tween_fill, SHAPE_TWEEN_GREEN, 0.55))
+    }
+
+    /// Shape-tween arrow: the chosen colour, or the motion-tween arrow, which
+    /// already contrasts with a fill of that depth.
+    pub fn shape_tween_arrow(&self) -> ColorRgb {
+        self.shape_tween_arrow.unwrap_or(self.tween_arrow)
+    }
+
+    /// Give the shape-tween colours values of their own, so that editing the
+    /// motion-tween colours no longer moves them.
+    pub fn pin_shape_tween_colors(&mut self) {
+        self.shape_tween_fill = Some(self.shape_tween_fill());
+        self.shape_tween_arrow = Some(self.shape_tween_arrow());
+    }
+}
+
 fn default_empty_inside() -> ColorRgb {
     ColorRgb::new(0x40, 0x40, 0x40)
 }
@@ -289,6 +458,8 @@ impl Default for Theme {
             text_dim: q0theme::default_theme().text_dim.into(),
             stroke_dark: q0theme::default_theme().stroke_dark.into(),
             canvas_bg: default_canvas_bg(),
+            canvas_background_image: None,
+            canvas_background_darkening: 0,
             stage_border: default_stage_border(),
             symbol_edit_mask: default_symbol_edit_mask(),
             library_preview_light: default_library_preview_light(),
@@ -302,6 +473,8 @@ impl Default for Theme {
             extension_active: default_extension_active(),
             tween_fill: default_tween_fill(),
             tween_arrow: default_tween_arrow(),
+            shape_tween_fill: None,
+            shape_tween_arrow: None,
             empty_inside: default_empty_inside(),
             empty_inside_active: default_empty_inside_active(),
             empty_beyond: default_empty_beyond(),
@@ -319,6 +492,8 @@ impl Default for Theme {
             syntax_gutter_bg: default_syntax_gutter_bg(),
             syntax_gutter_fg: default_syntax_gutter_fg(),
             syntax_current_line: default_syntax_current_line(),
+            gradients: None,
+            cursors: None,
         }
     }
 }
@@ -387,6 +562,9 @@ impl Theme {
         } else {
             blend(text, accent, 0.7)
         };
+        // Re-derived palettes get a matching shape-tween green again.
+        self.shape_tween_fill = None;
+        self.shape_tween_arrow = None;
 
         // Keyframe dot — text colour reads as the strongest contrast
         // dot against any cell.
@@ -467,6 +645,7 @@ impl Theme {
             ..Theme::default()
         }
         .with_timeline_from_base();
+        theme.gradients = Some(preset.gradients().into());
 
         if preset.id == Q0S_SIGNATURE_ID {
             theme.canvas_bg = ColorRgb::new(0x09, 0x09, 0x09);
@@ -519,18 +698,23 @@ impl Theme {
         let window = self.window.to_color32();
         let deep = self.deep_bg.to_color32();
         let text = self.text.to_color32();
-        let stroke_dark = self.stroke_dark.to_color32();
 
-        visuals.panel_fill = panel;
+        visuals.panel_fill = window;
         visuals.window_fill = window;
-        visuals.window_stroke = Stroke::new(1.0_f32, stroke_dark);
-        visuals.menu_rounding = Rounding::same(2.0);
-        visuals.window_rounding = Rounding::same(3.0);
+        let border = blend(self.window, self.text, 0.16).to_color32();
+        // Resting controls and separators get a quieter line than windows,
+        // and the hover outline leans towards the accent instead of being it.
+        let quiet = blend(self.window, self.text, 0.10).to_color32();
+        let hover_line = blend(blend(self.window, self.text, 0.16), self.accent, 0.6).to_color32();
+        let hover = blend(self.panel, self.accent, 0.16).to_color32();
+        visuals.window_stroke = Stroke::new(1.0_f32, border);
+        visuals.menu_rounding = Rounding::same(8.0);
+        visuals.window_rounding = Rounding::same(12.0);
         visuals.extreme_bg_color = deep;
         visuals.faint_bg_color = mid_blend(panel, window);
         visuals.code_bg_color = deep;
-        visuals.hyperlink_color = accent;
-        visuals.selection.bg_fill = accent;
+        visuals.hyperlink_color = blend(self.accent, self.text, 0.35).to_color32();
+        visuals.selection.bg_fill = blend(self.window, self.accent, 0.24).to_color32();
         visuals.selection.stroke = Stroke::new(1.0_f32, text);
 
         for w in [
@@ -539,23 +723,61 @@ impl Theme {
         ] {
             w.bg_fill = panel;
             w.weak_bg_fill = panel;
-            w.bg_stroke = Stroke::new(1.0_f32, stroke_dark);
+            w.bg_stroke = Stroke::new(1.0_f32, quiet);
             w.fg_stroke = Stroke::new(1.0_f32, text);
-            w.rounding = Rounding::same(2.0);
+            w.rounding = Rounding::same(6.0);
         }
-        visuals.widgets.hovered.bg_fill = mid_blend(panel, accent);
-        visuals.widgets.hovered.weak_bg_fill = mid_blend(panel, accent);
+        visuals.widgets.noninteractive.bg_fill = window;
+        visuals.widgets.noninteractive.weak_bg_fill = window;
+        visuals.widgets.hovered.bg_fill = hover;
+        visuals.widgets.hovered.weak_bg_fill = hover;
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
-        visuals.widgets.hovered.rounding = Rounding::same(2.0);
-        visuals.widgets.active.bg_fill = accent;
-        visuals.widgets.active.weak_bg_fill = accent;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_line);
+        visuals.widgets.hovered.rounding = Rounding::same(6.0);
+        visuals.widgets.active.bg_fill = hover;
+        visuals.widgets.active.weak_bg_fill = hover;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-        visuals.widgets.active.rounding = Rounding::same(2.0);
+        visuals.widgets.active.rounding = Rounding::same(6.0);
         visuals.widgets.open = visuals.widgets.active;
+        // Sliders fill up to their knob, like the switches fill with the accent.
+        visuals.slider_trailing_fill = true;
+        // Soft shadows that fall straight down read as depth rather than as
+        // a dark smear off to one side.
+        let shadow = if dark { 90 } else { 45 };
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 8.0),
+            blur: 28.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(shadow),
+        };
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 14.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(shadow / 4 * 3),
+        };
 
         style.visuals = visuals;
+        let gradients = self.gradients();
+        crate::ui::set_chrome(
+            ctx,
+            crate::ui::Chrome {
+                enabled: gradients.enabled,
+                bar: gradients.bar.to_color32(),
+                panel: gradients.panel.to_color32(),
+                hover: gradients.hover.to_color32(),
+                selected: gradients.selected.to_color32(),
+                accent,
+                text,
+            },
+        );
+        // A touch longer than egui's default, so panels and headers open
+        // with a visible ease instead of a jump.
+        style.animation_time = 0.12;
+        // Labels are text to read. Selectable, a drag across one on a touch
+        // screen selected text instead of scrolling the panel.
+        style.interaction.selectable_labels = false;
         ctx.set_style(style);
     }
 }
@@ -580,16 +802,55 @@ struct Q7sFile {
     kind: String,
     name: String,
     theme: Theme,
+    #[serde(default)]
+    canvas_backdrop: Option<Q7sCanvasBackdrop>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Q7sCanvasBackdrop {
+    extension: String,
+    data_base64: String,
 }
 
 impl Theme {
     pub fn write_q7s(&self, path: &Path, name: &str) -> std::io::Result<()> {
+        let canvas_backdrop = self
+            .canvas_background_image
+            .as_deref()
+            .map(|image_path| -> std::io::Result<Q7sCanvasBackdrop> {
+                let extension = image_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|extension| {
+                        matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp")
+                    })
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "canvas backdrop must be a png, jpg, jpeg, or webp image",
+                        )
+                    })?;
+                let bytes = read_limited(image_path, MAX_THEME_BACKDROP_BYTES, "canvas backdrop")?;
+                crate::bitmap_import::decode_bitmap_bytes(&bytes, u16::MAX).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                })?;
+                Ok(Q7sCanvasBackdrop {
+                    extension,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+            })
+            .transpose()?;
+        let mut theme = self.clone();
+        theme.canvas_background_image = None;
+        theme.canvas_background_darkening = theme.canvas_background_darkening.min(100);
         let file = Q7sFile {
             magic: Q7S_MAGIC.to_string(),
             version: 1,
             kind: Q7S_KIND.to_string(),
             name: name.to_string(),
-            theme: self.clone(),
+            theme,
+            canvas_backdrop,
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -618,8 +879,48 @@ impl Theme {
                 format!("unsupported q7s version {}", parsed.version),
             ));
         }
-        Ok((parsed.name, parsed.theme))
+        let mut theme = parsed.theme;
+        theme.canvas_background_darkening = theme.canvas_background_darkening.min(100);
+        if let Some(backdrop) = parsed.canvas_backdrop {
+            if !matches!(backdrop.extension.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "q7s canvas backdrop has an unsupported image extension",
+                ));
+            }
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                backdrop.data_base64,
+            )
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if bytes.len() as u64 > MAX_THEME_BACKDROP_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "q7s canvas backdrop exceeds the image size limit",
+                ));
+            }
+            crate::bitmap_import::decode_bitmap_bytes(&bytes, u16::MAX).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            let image_path = store_q7s_backdrop(&bytes, &backdrop.extension)?;
+            theme.canvas_background_image = Some(image_path);
+        }
+        Ok((parsed.name, theme))
     }
+}
+
+fn store_q7s_backdrop(bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let directory = Settings::path()
+        .and_then(|path| path.parent().map(|parent| parent.join("theme-backdrops")))
+        .unwrap_or_else(|| std::env::temp_dir().join("q0editor-theme-backdrops"));
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("canvas-{:016x}.{extension}", hasher.finish()));
+    crate::file_io::write_bytes_atomic(&path, bytes)?;
+    Ok(path)
 }
 
 // ---------------- Editor settings ----------------
@@ -632,6 +933,7 @@ impl Theme {
 pub enum BrushCap {
     Round,
     Butt,
+    Square,
 }
 
 impl From<BrushCap> for CapShape {
@@ -639,6 +941,7 @@ impl From<BrushCap> for CapShape {
         match b {
             BrushCap::Round => CapShape::Round,
             BrushCap::Butt => CapShape::Butt,
+            BrushCap::Square => CapShape::Square,
         }
     }
 }
@@ -647,6 +950,148 @@ impl From<CapShape> for BrushCap {
         match c {
             CapShape::Round => BrushCap::Round,
             CapShape::Butt => BrushCap::Butt,
+            CapShape::Square => BrushCap::Square,
+        }
+    }
+}
+
+/// How big a gap in its outline the paint bucket closes over.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum GapSize {
+    /// Only areas closed all the way round fill.
+    #[default]
+    None,
+    Small,
+    Medium,
+    Large,
+}
+
+impl GapSize {
+    pub const ALL: [Self; 4] = [Self::None, Self::Small, Self::Medium, Self::Large];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "No gaps",
+            Self::Small => "Small gaps",
+            Self::Medium => "Medium gaps",
+            Self::Large => "Large gaps",
+        }
+    }
+
+    /// The widest gap closed, in stage pixels.
+    pub const fn pixels(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Small => 3.0,
+            Self::Medium => 8.0,
+            Self::Large => 18.0,
+        }
+    }
+}
+
+/// Where the brush may lay its paint, as Animate's brush modes do.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum PaintMode {
+    /// Everywhere the stroke goes, over fills and lines.
+    #[default]
+    Normal,
+    /// Only where nothing is drawn yet: paint goes behind the drawing.
+    Behind,
+    /// Only inside the shape or fill the stroke starts in, never over its
+    /// lines: colouring in without going over the lines.
+    Inside,
+    /// Only over fills already there, recolouring them; empty space and
+    /// lines are left alone.
+    OverFills,
+}
+
+impl PaintMode {
+    pub const ALL: [Self; 4] = [Self::Normal, Self::Behind, Self::Inside, Self::OverFills];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Behind => "Behind",
+            Self::Inside => "Inside",
+            Self::OverFills => "Over fills",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Normal => "Paint everywhere the brush goes.",
+            Self::Behind => "Paint only where nothing is drawn yet, behind the drawing.",
+            Self::Inside => {
+                "Paint only inside the shape the stroke starts in, never over its lines."
+            }
+            Self::OverFills => "Paint only over fills already there; lines and empty space stay.",
+        }
+    }
+}
+
+/// Snapping and the drawing tools' own switches.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DrawingAids {
+    /// Points snap to nearby anchors, line ends, crossings, object centres
+    /// and the stage.
+    pub snap: bool,
+    /// The Select tool shows its transform box; off, it only moves things.
+    pub transform_box: bool,
+    /// Rectangles, ovals and lines grow both ways from where the drag
+    /// starts. Alt does the same while held.
+    pub from_middle: bool,
+    pub bucket_gap: GapSize,
+    /// New lines are cut where they cross other lines, so each piece can be
+    /// picked on its own.
+    pub split_crossings: bool,
+    /// How wide a cut the knife leaves, in stage pixels.
+    pub knife_gap: u8,
+    /// The knife cuts along a jagged line instead of the one drawn.
+    pub knife_jagged: bool,
+    /// Where the brushes may lay paint.
+    pub paint_mode: PaintMode,
+}
+
+impl Default for DrawingAids {
+    fn default() -> Self {
+        Self {
+            snap: false,
+            transform_box: true,
+            from_middle: false,
+            bucket_gap: GapSize::Small,
+            split_crossings: true,
+            knife_gap: 2,
+            knife_jagged: false,
+            paint_mode: PaintMode::Normal,
+        }
+    }
+}
+
+/// Serde mirror of [`JoinShape`]: how new strokes turn their corners.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BrushJoin {
+    Miter,
+    #[default]
+    Round,
+    Bevel,
+}
+
+impl From<BrushJoin> for JoinShape {
+    fn from(join: BrushJoin) -> Self {
+        match join {
+            BrushJoin::Miter => JoinShape::Miter,
+            BrushJoin::Round => JoinShape::Round,
+            BrushJoin::Bevel => JoinShape::Bevel,
+        }
+    }
+}
+impl From<JoinShape> for BrushJoin {
+    fn from(join: JoinShape) -> Self {
+        match join {
+            JoinShape::Miter => BrushJoin::Miter,
+            JoinShape::Round => BrushJoin::Round,
+            JoinShape::Bevel => BrushJoin::Bevel,
         }
     }
 }
@@ -663,6 +1108,49 @@ impl PartialEq for PersistFontSize {
     }
 }
 impl Eq for PersistFontSize {}
+
+/// How far the arrow keys move a stage selection, in stage pixels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NudgeSteps {
+    pub step: f32,
+    /// With Shift held.
+    pub shift_step: f32,
+}
+
+impl NudgeSteps {
+    pub const RANGE: std::ops::RangeInclusive<f32> = 0.01..=500.0;
+
+    fn sanitize(&mut self) {
+        let fallback = Self::default();
+        for (value, default) in [
+            (&mut self.step, fallback.step),
+            (&mut self.shift_step, fallback.shift_step),
+        ] {
+            *value = if value.is_finite() {
+                value.clamp(*Self::RANGE.start(), *Self::RANGE.end())
+            } else {
+                default
+            };
+        }
+    }
+}
+
+impl Default for NudgeSteps {
+    fn default() -> Self {
+        Self {
+            step: 1.0,
+            shift_step: 0.1,
+        }
+    }
+}
+
+impl PartialEq for NudgeSteps {
+    fn eq(&self, other: &Self) -> bool {
+        (self.step - other.step).abs() < 1e-4 && (self.shift_step - other.shift_step).abs() < 1e-4
+    }
+}
+impl Eq for NudgeSteps {}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColorRgba {
@@ -750,6 +1238,7 @@ pub struct BrushPreferences {
     pub nib: PersistBrushNib,
     pub pressure_size: bool,
     pub velocity_size: bool,
+    pub velocity_grows: bool,
     pub dynamics_sensitivity: u8,
     pub dynamics_min_size: PersistBrushSize,
     pub glow: bool,
@@ -761,6 +1250,10 @@ impl Default for BrushPreferences {
     fn default() -> Self {
         Self::from_runtime(BrushSettings::default())
     }
+}
+
+fn default_eraser() -> BrushPreferences {
+    BrushPreferences::from_runtime(crate::brush::BrushSettings::eraser_default())
 }
 
 impl BrushPreferences {
@@ -779,6 +1272,7 @@ impl BrushPreferences {
             },
             pressure_size: settings.pressure_size,
             velocity_size: settings.velocity_size,
+            velocity_grows: settings.velocity_grows,
             dynamics_sensitivity: settings.dynamics_sensitivity.min(100),
             dynamics_min_size: PersistBrushSize(settings.dynamics_min_size),
             glow: false,
@@ -807,6 +1301,7 @@ impl BrushPreferences {
             },
             pressure_size: self.pressure_size,
             velocity_size: self.velocity_size,
+            velocity_grows: self.velocity_grows,
             dynamics_sensitivity: self.dynamics_sensitivity.min(100),
             dynamics_min_size: if self.dynamics_min_size.0.is_finite() {
                 self.dynamics_min_size.0.clamp(0.01, 1.0)
@@ -927,13 +1422,77 @@ fn sanitize_advanced_brush_presets(presets: &mut Vec<AdvancedBrushPreset>) {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct OnlineChatSettings {
+    pub width: u16,
+    pub history_height: u16,
+    pub room_sound: Option<std::path::PathBuf>,
+    pub dm_sound: Option<std::path::PathBuf>,
+}
+
+impl Default for OnlineChatSettings {
+    fn default() -> Self {
+        Self {
+            width: 460,
+            history_height: 280,
+            room_sound: None,
+            dm_sound: None,
+        }
+    }
+}
+
+impl OnlineChatSettings {
+    pub const WIDTH: std::ops::RangeInclusive<u16> = 180..=960;
+    pub const HISTORY_HEIGHT: std::ops::RangeInclusive<u16> = 96..=600;
+
+    pub fn canvas_size(&self, canvas: egui::Vec2) -> egui::Vec2 {
+        let clamp = |value: u16, range: std::ops::RangeInclusive<u16>| {
+            f32::from(value.clamp(*range.start(), *range.end()))
+        };
+        egui::vec2(
+            clamp(self.width, Self::WIDTH).min((canvas.x - 24.0).max(80.0)),
+            clamp(self.history_height, Self::HISTORY_HEIGHT).min((canvas.y - 114.0).max(48.0)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Settings {
     #[serde(default)]
     pub language: Language,
     pub theme: Theme,
+    /// Synchronize native frame presentation with display refresh.
+    /// Changes take effect when the native window is recreated on restart.
+    pub vertical_sync: bool,
+    /// A frame rate counter in the stage's corner.
+    #[serde(default)]
+    pub show_fps: bool,
+    /// Write recovery snapshots of unsaved documents in the background.
+    #[serde(default = "default_autosave_enabled")]
+    pub autosave_enabled: bool,
+    #[serde(default = "default_autosave_interval_secs")]
+    pub autosave_interval_secs: u32,
     pub brush_cap: BrushCap,
+    /// Corners of new strokes.
+    #[serde(default)]
+    pub brush_join: BrushJoin,
     #[serde(default)]
     pub brush: BrushPreferences,
+    /// The eraser's own nib, size, smoothing and dynamics, used while it is
+    /// not synced with the brush.
+    #[serde(default = "default_eraser")]
+    pub eraser: BrushPreferences,
+    /// Freehand pencil smoothing, independent of brush settings.
+    pub pencil_smoothing: u8,
+    /// How the pencil turns a drawn line into curves.
+    #[serde(default)]
+    pub pencil_mode: PencilMode,
+    /// Drawing behaviour with no place in the Properties panel.
+    #[serde(default)]
+    pub drawing: DrawingPrefs,
+    /// Snapping and the drawing tools' own switches.
+    #[serde(default)]
+    pub aids: DrawingAids,
     #[serde(default)]
     pub brush_mode: PersistBrushMode,
     #[serde(default)]
@@ -944,6 +1503,60 @@ pub struct Settings {
     /// User-created easing curves shared by every project.
     #[serde(default)]
     pub easing_presets: Vec<EasingPreset>,
+    /// Last panel arrangement and user-created workspace presets, shared by projects.
+    #[serde(default)]
+    pub workspace_layout: serde_json::Value,
+    #[serde(default)]
+    pub workspace_layout_presets: Vec<crate::workspace::LayoutPreset>,
+    /// Which buttons the timeline bar shows.
+    #[serde(default)]
+    pub timeline_bar: TimelineBar,
+    /// The timeline's layer parenting column.
+    #[serde(default)]
+    pub timeline_parenting_view: bool,
+    pub onion_skin_during_playback: bool,
+    /// Turns the scene's lights off while onion skin shows, so ghosts stay
+    /// easy to see in a dark scene. 3D stays on either way.
+    #[serde(default)]
+    pub onion_unlit: bool,
+    pub online_chat: OnlineChatSettings,
+    /// Show what is being worked on in Discord, while Discord is open.
+    #[serde(default = "default_true")]
+    pub discord_presence: bool,
+    /// Name the project there; off says only "Animating".
+    #[serde(default = "default_true")]
+    pub discord_show_project: bool,
+    /// Another Discord application to show as, for trying one out.
+    #[serde(default)]
+    pub discord_application_id: String,
+    /// How wide a frame is in the timeline (Ctrl+wheel there).
+    #[serde(default = "default_timeline_frame_width")]
+    pub timeline_frame_width: f32,
+    /// How tall a layer row is (drag a row's bottom edge).
+    #[serde(default = "default_timeline_row_height")]
+    pub timeline_row_height: f32,
+    /// How big the whole interface is drawn, 1.0 being the system's own
+    /// size: as if the screen had fewer (or more) pixels, without changing
+    /// them.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    /// How tall the library's preview is; its lower edge drags.
+    #[serde(default = "default_library_preview_height")]
+    pub library_preview_height: f32,
+    /// Which backgrounds the library preview may put behind an item.
+    #[serde(default)]
+    pub library_backgrounds: PreviewBackgrounds,
+    /// The timeline's motion: the playhead gliding, rows and switches
+    /// easing, keyframes popping in. Off: everything snaps.
+    #[serde(default = "default_true")]
+    pub timeline_motion: bool,
+    /// How round the corners of the timeline's keyframe blocks are, in
+    /// points: 0 is square; past half a row's height they turn into pills.
+    #[serde(default = "default_timeline_key_round")]
+    pub timeline_key_round: f32,
+    /// The little white shine on filled keyframe dots.
+    #[serde(default = "default_true")]
+    pub timeline_dot_shine: bool,
     /// Font name used inside the q0lang script editor. Resolved via
     /// `q0lang::fonts::resolve` at install time; if the system can't find
     /// it, falls back to bundled monospace and warns once in status.
@@ -956,6 +1569,9 @@ pub struct Settings {
     pub q0lang_show_line_numbers: bool,
     #[serde(default = "default_q0lang_tab_width")]
     pub q0lang_tab_width: u8,
+    /// q0lang editors show the code as blocks (Simple) instead of text.
+    #[serde(default)]
+    pub q0lang_simple: bool,
     /// Most recently opened projects, newest first.
     #[serde(default)]
     pub recent_projects: Vec<PathBuf>,
@@ -966,6 +1582,47 @@ pub struct Settings {
     /// PNG sequence ergonomics preference.
     #[serde(default = "default_png_sequence_create_subfolder")]
     pub png_sequence_create_subfolder: bool,
+    /// Keyboard shortcut overrides shared by every project.
+    #[serde(default)]
+    pub hotkeys: HotkeySettings,
+    #[serde(default)]
+    pub nudge: NudgeSteps,
+    /// Width of the timeline's layer-name column, independent of project data.
+    #[serde(default = "default_timeline_layer_width")]
+    pub timeline_layer_width: u16,
+    /// Defaults carried into the next New Project dialog.
+    #[serde(default = "default_new_project_width")]
+    pub new_project_width: u16,
+    #[serde(default = "default_new_project_height")]
+    pub new_project_height: u16,
+    #[serde(default = "default_new_project_fps")]
+    pub new_project_fps: u16,
+    #[serde(default = "default_new_project_frame_count")]
+    pub new_project_frame_count: u16,
+    /// The stage colour a new project starts with, last one chosen.
+    #[serde(default = "default_new_project_background")]
+    pub new_project_background: [u8; 3],
+    /// Opt-in physics editor. While off, nothing of it is shown.
+    #[serde(default)]
+    pub physics_enabled: bool,
+    /// Opt-in particle system. While off, nothing of it is shown.
+    #[serde(default)]
+    pub particles_enabled: bool,
+    /// Opt-in light editor. While off its window and gizmos stay hidden;
+    /// lights a project already has still shine.
+    #[serde(default)]
+    pub light_enabled: bool,
+    #[serde(default)]
+    pub sweeper: crate::sweeper::SweeperSettings,
+    /// Installed plugins that are on, and their settings.
+    #[serde(default)]
+    pub plugins: crate::plugins::PluginPrefs,
+    /// The editor's own mouse pointers and number-drag wrapping.
+    #[serde(default)]
+    pub cursors: crate::cursors::CursorSettings,
+    /// Raster brushes chosen and changed, fill and picker options.
+    #[serde(default)]
+    pub raster: crate::raster::RasterPrefs,
 }
 
 fn default_q0lang_font_name() -> String {
@@ -977,11 +1634,36 @@ fn default_q0lang_font_size() -> PersistFontSize {
 fn default_q0lang_show_line_numbers() -> bool {
     true
 }
+fn default_autosave_enabled() -> bool {
+    true
+}
+fn default_autosave_interval_secs() -> u32 {
+    crate::autosave::DEFAULT_INTERVAL_SECS
+}
 fn default_q0lang_tab_width() -> u8 {
     4
 }
 fn default_png_sequence_create_subfolder() -> bool {
     true
+}
+fn default_new_project_background() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+fn default_new_project_width() -> u16 {
+    crate::state::DEFAULT_STAGE_WIDTH
+}
+fn default_timeline_layer_width() -> u16 {
+    174
+}
+fn default_new_project_height() -> u16 {
+    crate::state::DEFAULT_STAGE_HEIGHT
+}
+fn default_new_project_fps() -> u16 {
+    24
+}
+fn default_new_project_frame_count() -> u16 {
+    24
 }
 
 impl Default for Settings {
@@ -989,19 +1671,63 @@ impl Default for Settings {
         Self {
             language: Language::English,
             theme: Theme::default(),
+            vertical_sync: true,
+            show_fps: false,
+            autosave_enabled: default_autosave_enabled(),
+            autosave_interval_secs: default_autosave_interval_secs(),
             brush_cap: BrushCap::Round,
+            brush_join: BrushJoin::Round,
             brush: BrushPreferences::default(),
+            eraser: default_eraser(),
+            pencil_smoothing: 50,
+            pencil_mode: PencilMode::default(),
+            drawing: DrawingPrefs::default(),
+            aids: DrawingAids::default(),
             brush_mode: PersistBrushMode::Classic,
             advanced_brush: AdvancedBrushPreferences::default(),
             advanced_brush_presets: Vec::new(),
             easing_presets: Vec::new(),
+            workspace_layout: serde_json::Value::Null,
+            workspace_layout_presets: Vec::new(),
+            timeline_bar: TimelineBar::default(),
+            timeline_parenting_view: false,
+            onion_skin_during_playback: false,
+            onion_unlit: false,
+            online_chat: OnlineChatSettings::default(),
+            discord_presence: true,
+            discord_show_project: true,
+            discord_application_id: String::new(),
+            timeline_frame_width: default_timeline_frame_width(),
+            timeline_row_height: default_timeline_row_height(),
+            timeline_motion: true,
+            timeline_key_round: default_timeline_key_round(),
+            timeline_dot_shine: true,
+            ui_scale: default_ui_scale(),
+            library_preview_height: default_library_preview_height(),
+            library_backgrounds: PreviewBackgrounds::default(),
             q0lang_font_name: default_q0lang_font_name(),
             q0lang_font_size: default_q0lang_font_size(),
             q0lang_show_line_numbers: default_q0lang_show_line_numbers(),
+            q0lang_simple: false,
             q0lang_tab_width: default_q0lang_tab_width(),
             recent_projects: Vec::new(),
             last_export_directory: None,
             png_sequence_create_subfolder: default_png_sequence_create_subfolder(),
+            hotkeys: HotkeySettings::default(),
+            nudge: NudgeSteps::default(),
+            timeline_layer_width: default_timeline_layer_width(),
+            new_project_width: default_new_project_width(),
+            new_project_height: default_new_project_height(),
+            new_project_fps: default_new_project_fps(),
+            new_project_frame_count: default_new_project_frame_count(),
+            new_project_background: default_new_project_background(),
+            physics_enabled: false,
+            particles_enabled: false,
+            light_enabled: false,
+            sweeper: Default::default(),
+            plugins: Default::default(),
+            cursors: Default::default(),
+            raster: Default::default(),
         }
     }
 }
@@ -1035,11 +1761,8 @@ impl Settings {
             Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             None => Self::default(),
         };
-        // Migrate the original pre-beta defaults without requiring users to
-        // find and delete their settings file before trying a new build.
-        if settings.theme.accent == ColorRgb::new(0x0F, 0x84, 0xCE) {
-            settings.theme.accent = ColorRgb::new(0xC8, 0x10, 0x2E);
-        }
+        // Persisted accents are user choices. The old default blue is also the
+        // Light preset's accent, so its value cannot identify legacy settings.
         migrate_legacy_timeline_focus_color(&mut settings.theme);
         if settings.q0lang_font_name == "Impact" {
             settings.q0lang_font_name = default_q0lang_font_name();
@@ -1052,12 +1775,26 @@ impl Settings {
         }
         settings.q0lang_font_size.0 = settings.q0lang_font_size.0.clamp(8.0, 72.0);
         settings.q0lang_tab_width = settings.q0lang_tab_width.clamp(1, 8);
+        settings.autosave_interval_secs = settings.autosave_interval_secs.clamp(
+            crate::autosave::MIN_INTERVAL_SECS,
+            crate::autosave::MAX_INTERVAL_SECS,
+        );
+        settings.new_project_width = settings.new_project_width.clamp(1, 8192);
+        settings.new_project_height = settings.new_project_height.clamp(1, 8192);
+        settings.new_project_fps = settings.new_project_fps.clamp(1, 240);
+        settings.new_project_frame_count = settings.new_project_frame_count.max(1);
+        settings.timeline_layer_width = settings.timeline_layer_width.clamp(112, 520);
+        settings.theme.canvas_background_darkening =
+            settings.theme.canvas_background_darkening.min(100);
         // The experimental Glow checkbox used to live on Classic. Migrate it
         // once into Advanced instead of keeping a raster material inside the
         // Flash-style classic engine.
         migrate_legacy_brush_glow(&mut settings);
         sanitize_advanced_brush_presets(&mut settings.advanced_brush_presets);
         crate::easing::sanitize_library(&mut settings.easing_presets);
+        crate::workspace::sanitize_presets(&mut settings.workspace_layout_presets);
+        settings.hotkeys.sanitize();
+        settings.nudge.sanitize();
         settings.prune_recent();
         settings
     }
@@ -1082,6 +1819,11 @@ impl Settings {
     }
 
     pub fn path() -> Option<PathBuf> {
+        // Unit tests drive real editors that save their settings; they must
+        // never write over the settings of the person running them.
+        if cfg!(test) {
+            return None;
+        }
         Some(dirs::config_dir()?.join("q0editor").join("settings.json"))
     }
 
@@ -1123,9 +1865,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timeline_buttons_switched_off_survive_a_version_without_them() {
+        let bar: TimelineBar =
+            serde_json::from_str(r#"{"hidden": ["layer_up", "a_button_from_later"]}"#).unwrap();
+        assert!(!bar.shows(TimelineButton::LayerUp));
+        assert!(bar.shows(TimelineButton::Play));
+        assert!(TimelineButton::ALL
+            .iter()
+            .all(|button| *button != TimelineButton::Unknown && !button.label().is_empty()));
+    }
+
+    #[test]
     fn missing_settings_fields_use_current_defaults() {
         let settings: Settings = serde_json::from_str("{}").expect("deserialize old settings");
         assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn gradients_follow_the_palette_until_pinned_and_survive_q7s() {
+        let mut theme = Theme::default();
+        assert!(theme.gradients.is_none());
+        let before = theme.gradients();
+        theme.accent = ColorRgb::new(0x10, 0x80, 0xF0);
+        assert_ne!(
+            theme.gradients().selected,
+            before.selected,
+            "derived ones follow the accent"
+        );
+
+        let mut pinned = theme.gradients();
+        pinned.bar.top = ColorRgb::new(1, 2, 3);
+        pinned.enabled = false;
+        theme.gradients = Some(pinned);
+        let encoded = serde_json::to_string(&theme).expect("serialize theme");
+        let decoded: Theme = serde_json::from_str(&encoded).expect("deserialize theme");
+        assert_eq!(decoded.gradients(), pinned);
+
+        let preset = Theme::from_builtin(
+            Theme::PRESETS
+                .iter()
+                .find(|preset| preset.id == "dracula")
+                .expect("dracula"),
+        );
+        assert!(preset.gradients.is_some(), "presets bring their own");
     }
 
     #[test]
@@ -1210,6 +1992,7 @@ mod tests {
             nib: BrushNib::Backslash,
             pressure_size: true,
             velocity_size: true,
+            velocity_grows: true,
             dynamics_sensitivity: 77,
             dynamics_min_size: 0.15,
             scale_with_stage: false,
@@ -1394,4 +2177,309 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn drawing_rotate_settings_default_and_roundtrip() {
+        let legacy: DrawingPrefs =
+            serde_json::from_str(r#"{"rotate_size": 2.0}"#).expect("legacy json should load");
+        assert_eq!(legacy.rotate_mode, RotateMode::Corners);
+        assert_eq!(legacy.rotate_size, 2.0);
+        assert!(legacy.rotate_circle_visible);
+        assert_eq!(legacy.rotate_circle_size, 1.0);
+        assert!(!legacy.rotate_angle_guide);
+
+        // Previous `"circle"` enum value maps cleanly to `OuterCircle`.
+        let aliased: DrawingPrefs = serde_json::from_str(r#"{"rotate_mode": "circle"}"#)
+            .expect("aliased circle mode should load");
+        assert_eq!(aliased.rotate_mode, RotateMode::OuterCircle);
+
+        let custom = DrawingPrefs {
+            rotate_mode: RotateMode::CornerCircles,
+            rotate_circle_visible: false,
+            rotate_circle_size: 1.75,
+            rotate_angle_guide: true,
+            ..DrawingPrefs::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize drawing prefs");
+        let parsed: DrawingPrefs = serde_json::from_str(&json).expect("deserialize drawing prefs");
+        assert_eq!(parsed, custom);
+    }
+}
+
+/// A button on the timeline bar that can be switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineButton {
+    Camera,
+    Delete,
+    AddLayer,
+    AddFolder,
+    AddMask,
+    LayerUp,
+    LayerDown,
+    Indent,
+    Outdent,
+    NewSymbol,
+    InsertFrame,
+    Keyframe,
+    BlankKeyframe,
+    RemoveColumns,
+    MotionTween,
+    ShapeTween,
+    First,
+    Previous,
+    Play,
+    Next,
+    Last,
+    Record,
+    FrameNumber,
+    LoopRange,
+    Labels,
+    Onion,
+    EditFrames,
+    Fps,
+    /// A button a later version has and this one does not.
+    #[serde(other)]
+    Unknown,
+}
+
+impl TimelineButton {
+    /// Every button, in the order the bar shows them.
+    pub const ALL: [Self; 28] = [
+        Self::Camera,
+        Self::Delete,
+        Self::AddLayer,
+        Self::AddFolder,
+        Self::AddMask,
+        Self::LayerUp,
+        Self::LayerDown,
+        Self::Indent,
+        Self::Outdent,
+        Self::NewSymbol,
+        Self::InsertFrame,
+        Self::Keyframe,
+        Self::BlankKeyframe,
+        Self::RemoveColumns,
+        Self::MotionTween,
+        Self::ShapeTween,
+        Self::First,
+        Self::Previous,
+        Self::Play,
+        Self::Next,
+        Self::Last,
+        Self::Record,
+        Self::FrameNumber,
+        Self::LoopRange,
+        Self::Labels,
+        Self::Onion,
+        Self::EditFrames,
+        Self::Fps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera track",
+            Self::Delete => "Delete",
+            Self::AddLayer => "New layer",
+            Self::AddFolder => "New folder",
+            Self::AddMask => "New mask",
+            Self::LayerUp => "Layer up",
+            Self::LayerDown => "Layer down",
+            Self::Indent => "Into folder",
+            Self::Outdent => "Out of folder",
+            Self::NewSymbol => "New symbol",
+            Self::InsertFrame => "Insert frame",
+            Self::Keyframe => "Keyframe",
+            Self::BlankKeyframe => "Blank keyframe",
+            Self::RemoveColumns => "Remove columns",
+            Self::MotionTween => "Motion tween",
+            Self::ShapeTween => "Shape tween",
+            Self::First => "First frame",
+            Self::Previous => "Previous frame",
+            Self::Play => "Play",
+            Self::Next => "Next frame",
+            Self::Last => "Last frame",
+            Self::Record => "Record",
+            Self::FrameNumber => "Frame number",
+            Self::LoopRange => "Loop range",
+            Self::Labels => "Labels",
+            Self::Onion => "Onion skin",
+            Self::EditFrames => "Edit frames",
+            Self::Fps => "Frame rate",
+            Self::Unknown => "",
+        }
+    }
+}
+
+/// The timeline bar's buttons the person switched off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimelineBar {
+    pub hidden: std::collections::BTreeSet<TimelineButton>,
+}
+
+impl TimelineBar {
+    pub fn shows(&self, button: TimelineButton) -> bool {
+        !self.hidden.contains(&button)
+    }
+}
+
+pub(crate) const TIMELINE_FRAME_WIDTHS: std::ops::RangeInclusive<f32> = 4.0..=64.0;
+pub(crate) const TIMELINE_ROW_HEIGHTS: std::ops::RangeInclusive<f32> = 16.0..=160.0;
+
+fn default_timeline_frame_width() -> f32 {
+    12.0
+}
+
+fn default_timeline_row_height() -> f32 {
+    26.0
+}
+
+fn default_timeline_key_round() -> f32 {
+    4.0
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+/// How the pencil turns a drawn line into curves, after Animate's pencil
+/// modes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum PencilMode {
+    /// Keeps the line as drawn, wobbles and all, with as few points as that
+    /// takes.
+    Ink,
+    /// Evens the line out into smooth curves, keeping sharp turns.
+    #[default]
+    Smooth,
+    /// Stretches that run nearly straight become straight lines.
+    Straighten,
+}
+
+/// How the transform box's rotation zone works.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RotateMode {
+    /// Four curved rotation zones just outside the transform box's corners (default).
+    #[default]
+    Corners,
+    /// A circle around each corner of the transform box that fades in as the
+    /// pointer nears it; dragging inside it (outside the box and handles) turns
+    /// the selection.
+    CornerCircles,
+    /// One large circle around the whole transform box that fades in as the
+    /// pointer nears it; dragging inside it (outside the box and handles) turns
+    /// the selection.
+    #[serde(alias = "circle")]
+    OuterCircle,
+}
+
+impl RotateMode {
+    pub const ALL: [Self; 3] = [Self::Corners, Self::CornerCircles, Self::OuterCircle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Corners => "Corner grips",
+            Self::CornerCircles => "Corner circles",
+            Self::OuterCircle => "Outer circle",
+        }
+    }
+}
+
+/// Drawing behaviour that has no place in the Properties panel.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DrawingPrefs {
+    /// A pencil line that ends where it began closes on itself.
+    pub join_ends: bool,
+    /// The angle, in degrees, Shift turns things by and points lines along.
+    pub shift_angle: f32,
+    /// How near, in screen pixels, a point must come to snap.
+    pub snap_reach: f32,
+    /// How near, in screen pixels, a click must come to pick a thin line.
+    pub pick_reach: f32,
+    /// A shape or line becomes the selection once it is drawn.
+    pub select_drawn: bool,
+    /// The Select tool comes back after a rectangle, oval or line.
+    pub then_select: bool,
+    /// Which transform-box rotation interaction is active.
+    pub rotate_mode: RotateMode,
+    /// How big the rotate grips past the transform box's corners are, and
+    /// how far out they sit: 1 is the size they once had.
+    pub rotate_size: f32,
+    /// Whether the rotation circle(s) are drawn in circle modes.
+    /// Rotation still works inside them when hidden.
+    pub rotate_circle_visible: bool,
+    /// Size multiplier for the rotation circle(s) in circle modes.
+    pub rotate_circle_size: f32,
+    /// Show an angle arc and degree readout while actively rotating. Off by default.
+    pub rotate_angle_guide: bool,
+}
+
+impl Default for DrawingPrefs {
+    fn default() -> Self {
+        Self {
+            join_ends: true,
+            shift_angle: 45.0,
+            snap_reach: 10.0,
+            pick_reach: 3.0,
+            select_drawn: false,
+            then_select: false,
+            rotate_mode: RotateMode::Corners,
+            rotate_size: 2.25,
+            rotate_circle_visible: true,
+            rotate_circle_size: 1.0,
+            rotate_angle_guide: false,
+        }
+    }
+}
+
+/// The angles Shift may step by.
+pub(crate) const SHIFT_ANGLES: [f32; 5] = [15.0, 22.5, 30.0, 45.0, 90.0];
+
+pub(crate) fn default_library_preview_height() -> f32 {
+    142.0
+}
+
+/// The backgrounds the library preview picks from to make an item read:
+/// light behind dark art, dark behind light art, a checkerboard behind art
+/// with both or with see-through parts. Each can be ruled out; the preview
+/// then takes the next best one left.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PreviewBackgrounds {
+    pub light: bool,
+    pub dark: bool,
+    pub checker: bool,
+}
+
+impl Default for PreviewBackgrounds {
+    fn default() -> Self {
+        Self {
+            light: true,
+            dark: true,
+            checker: true,
+        }
+    }
+}
+
+impl PreviewBackgrounds {
+    /// One bit each: light 1, dark 2, checkerboard 4. None at all counts as
+    /// all of them.
+    pub(crate) fn mask(self) -> u8 {
+        let mask = u8::from(self.light) | u8::from(self.dark) << 1 | u8::from(self.checker) << 2;
+        if mask == 0 {
+            0b111
+        } else {
+            mask
+        }
+    }
+}
+
+/// The interface sizes Appearance offers.
+pub(crate) const UI_SCALES: [f32; 9] = [0.75, 0.85, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+fn default_true() -> bool {
+    true
 }

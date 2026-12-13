@@ -1,6 +1,16 @@
-use std::time::Duration;
+//! The credits every q0idmation app shows: a strip of film running along
+//! the top and bottom, a title that writes itself in, and one frame per
+//! contributor, each playing its own little bouncing-ball loop with onion
+//! skins, the first thing anyone animates. Hovering a frame lifts it and
+//! plays its loop faster.
+//!
+//! The "q0" mark in the corner can be dressed by the host (see
+//! [`MarkLook`]): the editor squashes it as it is knocked on, warms it
+//! toward purple and shakes it, for what hides behind it.
 
-use egui::{pos2, vec2, Color32, FontId, Id, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Rounding, Sense, Stroke, Ui,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -13,433 +23,483 @@ pub struct Palette {
 }
 
 pub const GLORIOUS_MESSAGE: &str = "thanks to our glorious contributers! you guys keep Q0E alive.";
-
-pub const FIRST_PATRON: &str = "karma";
-
 pub const CONTRIBUTORS: [&str; 6] = [
-    "karma",
-    "Loonmoon",
-    "Poisonous943",
-    "Lapki",
-    "francrafteador",
-    "5feetman",
+    "Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain",
 ];
 
-const HERO_FONT_SIZE: f32 = 24.0;
-const MIN_HERO_FONT_SIZE: f32 = 17.0;
-const NAME_FONT_SIZE: f32 = 29.0;
-const NAME_ROW_HEIGHT: f32 = 104.0;
-const NAME_GAP: f32 = 18.0;
-const CONTENT_MARGIN: f32 = 32.0;
-
-#[derive(Clone, Copy)]
-struct NameStyle {
-    line_ratio: f32,
-    constellation_flip: bool,
-    constellation_lift: f32,
+/// How the "q0" mark looks this frame, for a host that plays with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MarkLook {
+    /// 0 at rest, 1 squashed flat under a knock.
+    pub press: f32,
+    /// 0 in the accent, 1 burning the demon's purple.
+    pub heat: f32,
+    /// How far it is shaken this frame, in points.
+    pub shake: [f32; 2],
+    /// How far the rest of the credits fade back, 0 to 1.
+    pub dim: f32,
 }
 
-const NAME_STYLES: [NameStyle; 6] = [
-    NameStyle {
-        line_ratio: 0.72,
-        constellation_flip: false,
-        constellation_lift: -4.0,
-    },
-    NameStyle {
-        line_ratio: 0.88,
-        constellation_flip: true,
-        constellation_lift: 5.0,
-    },
-    NameStyle {
-        line_ratio: 0.64,
-        constellation_flip: false,
-        constellation_lift: 7.0,
-    },
-    NameStyle {
-        line_ratio: 0.81,
-        constellation_flip: true,
-        constellation_lift: -6.0,
-    },
-    NameStyle {
-        line_ratio: 0.58,
-        constellation_flip: false,
-        constellation_lift: 2.0,
-    },
-    NameStyle {
-        line_ratio: 0.94,
-        constellation_flip: true,
-        constellation_lift: -1.0,
-    },
-];
+/// The demon's purple, which the mark warms toward.
+pub const DEMON: Color32 = Color32::from_rgb(157, 78, 255);
 
-pub fn show(ui: &mut Ui, palette: &Palette, elapsed_seconds: f32) {
-    let ctx = ui.ctx().clone();
-    let reveal = ease_out_cubic((elapsed_seconds / 0.72).clamp(0.0, 1.0));
+const MARGIN: f32 = 28.0;
+const STRIP: f32 = 24.0;
+const HEADER: f32 = 196.0;
+const CARD_HEIGHT: f32 = 112.0;
+const GAP: f32 = 14.0;
+const MARK: f32 = 44.0;
+
+/// Draws the credits; returns where the "q0" mark sits.
+pub fn show(ui: &mut Ui, palette: &Palette, elapsed_seconds: f32) -> Rect {
+    show_with(ui, palette, elapsed_seconds, MarkLook::default())
+}
+
+/// [`show`], with the mark dressed as `look` says.
+pub fn show_with(ui: &mut Ui, palette: &Palette, elapsed_seconds: f32, look: MarkLook) -> Rect {
+    let time = ui.input(|input| input.time) as f32;
+    let reveal = ease_out_cubic((elapsed_seconds / 0.9).clamp(0.0, 1.0));
     let width = ui.available_width().max(360.0);
-    let columns = if width >= 620.0 { 2 } else { 1 };
+    let columns = if width >= 600.0 { 2 } else { 1 };
     let rows = CONTRIBUTORS.len().div_ceil(columns);
-    let content_height = 178.0 + rows as f32 * (NAME_ROW_HEIGHT + NAME_GAP) + 34.0;
-    let desired_height = content_height.max(ui.available_height());
-    let (rect, _) = ui.allocate_exact_size(vec2(width, desired_height), Sense::hover());
+    let grid_height = rows as f32 * CARD_HEIGHT + (rows - 1) as f32 * GAP;
+    let height = STRIP + HEADER + grid_height + 74.0 + STRIP;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(width, height.max(ui.available_height())),
+        Sense::hover(),
+    );
     let painter = ui.painter_at(rect);
-    let time = ctx.input(|input| input.time) as f32;
+    let inner = rect.shrink2(vec2(MARGIN, 0.0));
 
-    paint_node_background(&painter, rect, palette, reveal, time);
+    paint_background(&painter, rect, palette, reveal, time);
+    let mark = paint_header(
+        &painter,
+        inner,
+        palette,
+        reveal,
+        elapsed_seconds,
+        time,
+        look,
+    );
 
-    let inner = rect.shrink2(vec2(CONTENT_MARGIN, 24.0));
-    paint_main_message(&painter, inner, palette, reveal);
-
-    let grid_top = inner.top() + 148.0;
-    let column_width = if columns == 2 {
-        (inner.width() - NAME_GAP) * 0.5
-    } else {
-        inner.width()
-    };
-
+    let grid_top = rect.top() + STRIP + HEADER;
+    let card_width = (inner.width() - (columns - 1) as f32 * GAP) / columns as f32;
     for (index, name) in CONTRIBUTORS.iter().enumerate() {
         let column = index % columns;
         let row = index / columns;
-        let x = inner.left() + column as f32 * (column_width + NAME_GAP);
-        let y = grid_top + row as f32 * (NAME_ROW_HEIGHT + NAME_GAP);
         let progress = staggered_progress(reveal, index, CONTRIBUTORS.len());
-        let slide = (1.0 - progress) * 18.0;
-        let name_rect =
-            Rect::from_min_size(pos2(x, y + slide), vec2(column_width, NAME_ROW_HEIGHT));
-        let response = ui.interact(
-            name_rect,
-            Id::new(("q0player_credit_name", *name)),
-            Sense::hover(),
+        let card = Rect::from_min_size(
+            pos2(
+                inner.left() + column as f32 * (card_width + GAP),
+                grid_top + row as f32 * (CARD_HEIGHT + GAP) + (1.0 - progress) * 18.0,
+            ),
+            vec2(card_width, CARD_HEIGHT),
         );
-        paint_name(
-            ui,
-            &painter,
-            name_rect,
-            palette,
-            name,
-            NAME_STYLES[index],
-            progress,
-            response,
-            *name == FIRST_PATRON,
+        let hovered = ui
+            .interact(card, Id::new(("q0credits_name", *name)), Sense::hover())
+            .hovered();
+        paint_card(
+            ui, &painter, card, palette, name, index, progress, hovered, time,
         );
     }
 
-    ctx.request_repaint_after(Duration::from_millis(16));
+    let footer_y = grid_top + grid_height + 24.0;
+    let rule = mix(palette.text_dim, palette.window, 0.55);
+    painter.line_segment(
+        [pos2(inner.left(), footer_y), pos2(inner.right(), footer_y)],
+        Stroke::new(1.0_f32, alpha(rule, (130.0 * reveal) as u8)),
+    );
+    // A playhead runs along the rule, the way a timeline's does.
+    let run = (time * 0.12).fract();
+    let head = pos2(inner.left() + inner.width() * run, footer_y);
+    painter.line_segment(
+        [head - vec2(0.0, 5.0), head + vec2(0.0, 5.0)],
+        Stroke::new(1.5_f32, alpha(palette.accent, (200.0 * reveal) as u8)),
+    );
+    painter.text(
+        pos2(inner.left(), footer_y + 14.0),
+        Align2::LEFT_TOP,
+        "Q0E  /  THANK YOU",
+        FontId::proportional(11.0),
+        alpha(palette.text_dim, (220.0 * reveal) as u8),
+    );
+    painter.text(
+        pos2(inner.right(), footer_y + 14.0),
+        Align2::RIGHT_TOP,
+        format!("{:02} PEOPLE", CONTRIBUTORS.len()),
+        FontId::proportional(11.0),
+        alpha(palette.text_dim, (220.0 * reveal) as u8),
+    );
+
+    if look.dim > 0.0 {
+        painter.rect_filled(
+            rect,
+            Rounding::same(12.0),
+            Color32::from_black_alpha((150.0 * look.dim.clamp(0.0, 1.0)) as u8),
+        );
+    }
+
+    // The film creeps and the balls bounce on every frame the screen
+    // shows: a timer of its own came round unevenly and made them stutter.
+    ui.ctx().request_repaint();
+    mark
 }
 
-fn paint_node_background(
-    painter: &egui::Painter,
-    rect: Rect,
-    palette: &Palette,
-    reveal: f32,
-    time: f32,
-) {
-    let window = palette.window;
-    let deep = palette.deep_bg;
-    let panel = palette.panel;
-    let accent = palette.accent;
-    let dim = palette.text_dim;
+/// Film strips along the top and bottom, motes drifting up between them,
+/// and a soft glow behind the title.
+fn paint_background(painter: &Painter, rect: Rect, palette: &Palette, reveal: f32, time: f32) {
+    let base = mix(palette.deep_bg, palette.window, 0.45);
+    painter.rect_filled(rect, Rounding::same(12.0), base);
 
-    painter.rect_filled(rect, Rounding::same(10.0), mix(window, deep, 0.22));
+    let glow = pos2(rect.right() - 90.0, rect.top() + STRIP + 70.0);
+    for (radius, strength) in [(210.0, 10.0), (150.0, 12.0), (95.0, 14.0), (52.0, 16.0)] {
+        painter.circle_filled(
+            glow,
+            radius,
+            alpha(palette.accent, (strength * reveal) as u8),
+        );
+    }
 
-    const BASE_NODES: [(f32, f32); 17] = [
-        (0.07, 0.12),
-        (0.20, 0.08),
-        (0.34, 0.18),
-        (0.49, 0.09),
-        (0.66, 0.16),
-        (0.84, 0.10),
-        (0.94, 0.27),
-        (0.76, 0.34),
-        (0.55, 0.29),
-        (0.31, 0.38),
-        (0.10, 0.31),
-        (0.15, 0.61),
-        (0.38, 0.72),
-        (0.61, 0.63),
-        (0.86, 0.72),
-        (0.72, 0.91),
-        (0.27, 0.90),
-    ];
+    // Motes: each its own speed and drift, wrapping round.
+    let span = rect.height() - STRIP * 2.0;
+    for index in 0..28 {
+        let seed = hash(index as u64 + 17);
+        let x = rect.left() + (seed % 1000) as f32 / 1000.0 * rect.width();
+        let speed = 6.0 + ((seed >> 10) % 100) as f32 / 100.0 * 14.0;
+        let start = ((seed >> 20) % 1000) as f32 / 1000.0 * span;
+        let y = rect.bottom() - STRIP - (start + time * speed).rem_euclid(span);
+        let sway = ((time * 0.6 + index as f32).sin()) * 6.0;
+        let size = 0.8 + ((seed >> 30) % 100) as f32 / 100.0 * 1.4;
+        painter.circle_filled(
+            pos2(x + sway, y),
+            size,
+            alpha(palette.text, (26.0 * reveal) as u8),
+        );
+    }
 
-    let nodes: Vec<Pos2> = BASE_NODES
-        .iter()
-        .enumerate()
-        .map(|(index, &(x, y))| {
-            let phase = index as f32 * 0.73;
-            let drift_x = (time * 0.18 + phase).sin() * 5.0;
-            let drift_y = (time * 0.14 + phase * 1.31).cos() * 4.0;
-            pos2(
-                rect.left() + rect.width() * x + drift_x,
-                rect.top() + rect.height() * y + drift_y,
-            )
-        })
-        .collect();
-
-    let line_color = alpha(mix(dim, panel, 0.45), (34.0 * reveal) as u8);
-    for (index, &a) in nodes.iter().enumerate() {
-        for &b in &nodes[index + 1..] {
-            let distance = a.distance(b);
-            if distance < 176.0 {
-                let closeness = 1.0 - distance / 176.0;
-                painter.line_segment(
-                    [a, b],
-                    Stroke::new(
-                        0.7_f32,
-                        alpha(line_color, (line_color.a() as f32 * closeness) as u8),
-                    ),
-                );
+    let strip = mix(palette.deep_bg, Color32::BLACK, 0.35);
+    let holes = mix(base, palette.text_dim, 0.18);
+    for (top, way) in [(rect.top(), 1.0), (rect.bottom() - STRIP, -1.0)] {
+        let band = Rect::from_min_size(pos2(rect.left(), top), vec2(rect.width(), STRIP));
+        let rounding = if way > 0.0 {
+            Rounding {
+                nw: 12.0,
+                ne: 12.0,
+                ..Rounding::ZERO
             }
+        } else {
+            Rounding {
+                sw: 12.0,
+                se: 12.0,
+                ..Rounding::ZERO
+            }
+        };
+        painter.rect_filled(band, rounding, alpha(strip, (235.0 * reveal) as u8));
+        let pitch = 22.0;
+        let offset = (time * 16.0 * way).rem_euclid(pitch);
+        let clip = painter.with_clip_rect(band.shrink2(vec2(10.0, 0.0)));
+        let mut x = band.left() - pitch + offset;
+        while x < band.right() + pitch {
+            clip.rect_filled(
+                Rect::from_center_size(pos2(x, band.center().y), vec2(10.0, 8.0)),
+                Rounding::same(2.0),
+                alpha(holes, (200.0 * reveal) as u8),
+            );
+            x += pitch;
         }
     }
-
-    for (index, &node) in nodes.iter().enumerate() {
-        let emphasized = index % 5 == 0;
-        let color = if emphasized {
-            mix(dim, accent, 0.18)
-        } else {
-            dim
-        };
-        painter.circle_filled(
-            node,
-            if emphasized { 2.7 } else { 1.8 },
-            alpha(
-                color,
-                ((54.0 + if emphasized { 24.0 } else { 0.0 }) * reveal) as u8,
-            ),
-        );
-    }
-}
-
-fn paint_main_message(painter: &egui::Painter, rect: Rect, palette: &Palette, reveal: f32) {
-    let text = palette.text;
-    let dim = palette.text_dim;
-    let y = rect.top() + (1.0 - reveal) * 12.0;
-
-    // This is the user's complete sentence, on one visual line. It scales
-    // down only when the dialog is narrow; no alternate heading or extra copy.
-    let full_color = alpha(text, (255.0 * reveal) as u8);
-    let initial = painter.layout_no_wrap(
-        GLORIOUS_MESSAGE.to_owned(),
-        FontId::proportional(HERO_FONT_SIZE),
-        full_color,
-    );
-    let fitted_size = fitted_hero_font_size(initial.size().x, rect.width());
-    let galley = painter.layout_no_wrap(
-        GLORIOUS_MESSAGE.to_owned(),
-        FontId::proportional(fitted_size),
-        full_color,
-    );
-    painter.galley(
-        pos2(rect.center().x - galley.size().x * 0.5, y),
-        galley,
-        full_color,
-    );
-
-    let line_y = y + 58.0;
-    let half = rect.width().min(360.0) * 0.5 * reveal;
-    painter.line_segment(
-        [
-            pos2(rect.center().x - half, line_y),
-            pos2(rect.center().x + half, line_y),
-        ],
-        Stroke::new(0.8_f32, alpha(dim, (76.0 * reveal) as u8)),
+    painter.rect_filled(
+        Rect::from_min_size(
+            rect.min + vec2(0.0, STRIP),
+            vec2(3.0, rect.height() - STRIP * 2.0),
+        ),
+        0.0,
+        alpha(palette.accent, (170.0 * reveal) as u8),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_name(
-    ui: &Ui,
-    painter: &egui::Painter,
-    rect: Rect,
+fn paint_header(
+    painter: &Painter,
+    inner: Rect,
     palette: &Palette,
-    name: &str,
-    style: NameStyle,
-    progress: f32,
-    response: Response,
-    featured: bool,
-) {
-    let hover = ui.ctx().animate_bool_with_time(
-        Id::new(("q0player_credit_name_hover", name)),
-        response.hovered(),
-        0.20,
+    reveal: f32,
+    elapsed: f32,
+    time: f32,
+    look: MarkLook,
+) -> Rect {
+    let top = inner.top() + STRIP;
+    let mark = Rect::from_min_size(pos2(inner.left(), top + 22.0), vec2(MARK, MARK));
+
+    // The mark breathes; a knock squashes it, heat turns it purple.
+    let breathe = 1.0 + 0.025 * (time * 2.1).sin();
+    let press = look.press.clamp(-0.6, 1.0);
+    let size = vec2(
+        MARK * breathe * (1.0 + 0.16 * press),
+        MARK * breathe * (1.0 - 0.18 * press),
     );
-    let text = palette.text;
-    let dim = palette.text_dim;
-    let accent = palette.accent;
-    let alpha_scale = progress.clamp(0.0, 1.0);
-    if featured {
-        let card = rect.shrink2(vec2(4.0, 3.0));
-        painter.rect_filled(
-            card,
-            Rounding::same(8.0),
-            alpha(
-                mix(palette.panel, accent, 0.16),
-                (118.0 * alpha_scale) as u8,
-            ),
-        );
-        painter.rect_stroke(
-            card,
-            Rounding::same(8.0),
-            Stroke::new(
-                1.2_f32 + hover * 0.7,
-                alpha(
-                    mix(dim, accent, 0.52),
-                    ((122.0 + hover * 70.0) * alpha_scale) as u8,
-                ),
-            ),
-        );
-        let crown_y = rect.top() + 17.0;
-        let crown = [
-            pos2(rect.center().x - 13.0, crown_y + 5.0),
-            pos2(rect.center().x - 6.5, crown_y - 2.0),
-            pos2(rect.center().x, crown_y + 4.0),
-            pos2(rect.center().x + 6.5, crown_y - 2.0),
-            pos2(rect.center().x + 13.0, crown_y + 5.0),
-        ];
-        for points in crown.windows(2) {
-            painter.line_segment(
-                [points[0], points[1]],
-                Stroke::new(1.2_f32, alpha(accent, (190.0 * alpha_scale) as u8)),
+    let shaken = mark.center() + vec2(look.shake[0], look.shake[1]);
+    // Squashed, it stays on the floor it sits on.
+    let drawn = Rect::from_center_size(pos2(shaken.x, shaken.y + (MARK - size.y) * 0.5), size);
+    let heat = look.heat.clamp(0.0, 1.0);
+    let fill = mix(palette.accent, DEMON, heat);
+    if heat > 0.01 {
+        for (grow, strength) in [(14.0, 18.0), (8.0, 30.0), (3.0, 50.0)] {
+            painter.rect_filled(
+                drawn.expand(grow * heat),
+                Rounding::same(12.0 + grow),
+                alpha(DEMON, (strength * heat) as u8),
             );
         }
     }
-    let center = rect.center() + vec2(0.0, if featured { -7.0 } else { 0.0 } - hover * 3.0);
-    let name_color = alpha(
-        mix(
-            text,
-            accent,
-            if featured {
-                0.34 + hover * 0.16
-            } else {
-                hover * 0.12
-            },
-        ),
-        (255.0 * alpha_scale) as u8,
+    painter.rect_filled(
+        drawn.translate(vec2(0.0, 2.0)),
+        Rounding::same(11.0),
+        Color32::from_black_alpha((60.0 * reveal) as u8),
     );
-    let font =
-        FontId::proportional(NAME_FONT_SIZE + if featured { 5.0 } else { 0.0 } + hover * 2.0);
-    let galley = painter.layout_no_wrap(name.to_owned(), font, name_color);
-    let text_pos = pos2(
-        center.x - galley.size().x * 0.5,
-        center.y - galley.size().y * 0.5 - 5.0,
+    painter.rect_filled(
+        drawn,
+        Rounding::same(11.0),
+        alpha(fill, (235.0 * reveal) as u8),
+    );
+    painter.text(
+        drawn.center(),
+        Align2::CENTER_CENTER,
+        "q0",
+        FontId::proportional(20.0 * (size.x / MARK).sqrt()),
+        alpha(on_accent(fill), (255.0 * reveal) as u8),
+    );
+    painter.text(
+        pos2(mark.right() + 14.0, mark.top() + 5.0),
+        Align2::LEFT_TOP,
+        "Q0E  /  CREDITS",
+        FontId::proportional(12.0),
+        alpha(palette.text_dim, (230.0 * reveal) as u8),
+    );
+    painter.text(
+        pos2(mark.right() + 14.0, mark.top() + 22.0),
+        Align2::LEFT_TOP,
+        "The people behind the project",
+        FontId::proportional(12.5),
+        alpha(palette.text, (235.0 * reveal) as u8),
     );
 
-    if hover > 0.0 {
-        painter.galley(
-            text_pos + vec2(0.0, 2.0),
-            galley.clone(),
-            alpha(Color32::BLACK, (28.0 * hover * alpha_scale) as u8),
-        );
-    }
-    if featured {
-        let glow = alpha(accent, ((24.0 + hover * 26.0) * alpha_scale) as u8);
-        for offset in [
-            vec2(-1.5, 0.0),
-            vec2(1.5, 0.0),
-            vec2(0.0, -1.5),
-            vec2(0.0, 1.5),
-        ] {
-            painter.galley(text_pos + offset, galley.clone(), glow);
+    // The title writes itself in, letter by letter, each rising into place.
+    let title = "Made possible by you.";
+    let title_size = if inner.width() < 500.0 { 27.0 } else { 35.0 };
+    let font = FontId::proportional(title_size);
+    let mut x = inner.left();
+    let count = title.chars().count() as f32;
+    for (index, letter) in title.chars().enumerate() {
+        let start = 0.15 + index as f32 / count * 0.55;
+        let t = ease_out_cubic(((elapsed - start) / 0.35).clamp(0.0, 1.0));
+        let galley = painter.layout_no_wrap(letter.to_string(), font.clone(), palette.text);
+        let advance = galley.size().x;
+        if t > 0.0 {
+            painter.galley(
+                pos2(x, top + 84.0 + (1.0 - t) * 12.0),
+                galley,
+                alpha(palette.text, (255.0 * t) as u8),
+            );
         }
+        x += advance;
     }
-    painter.galley(text_pos, galley.clone(), name_color);
+    // A pen stroke underlines it as it finishes.
+    let underline = ease_out_cubic(((elapsed - 0.7) / 0.5).clamp(0.0, 1.0));
+    if underline > 0.0 {
+        let y = top + 84.0 + title_size + 8.0;
+        let points: Vec<Pos2> = (0..=24)
+            .map(|step| {
+                let s = step as f32 / 24.0 * underline;
+                pos2(
+                    inner.left() + (x - inner.left()) * s,
+                    y + (s * 9.0).sin() * 1.6,
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            Stroke::new(2.4_f32, alpha(palette.accent, 220)),
+        ));
+    }
 
-    let underline_width = (galley.size().x * style.line_ratio).max(42.0);
-    let underline_y = center.y + galley.size().y * 0.5 + 9.0;
-    let line_start = pos2(center.x - underline_width * 0.5, underline_y);
-    let line_end = pos2(center.x + underline_width * 0.5, underline_y);
-    painter.line_segment(
-        [line_start, line_end],
+    let message_in = ease_out_cubic(((elapsed - 0.55) / 0.5).clamp(0.0, 1.0));
+    let message_color = alpha(palette.text_dim, (235.0 * message_in) as u8);
+    let message = painter.layout(
+        GLORIOUS_MESSAGE.to_owned(),
+        FontId::proportional(15.0),
+        message_color,
+        inner.width() - 8.0,
+    );
+    painter.galley(
+        pos2(
+            inner.left(),
+            top + 84.0 + title_size + 22.0 + (1.0 - message_in) * 6.0,
+        ),
+        message,
+        message_color,
+    );
+    mark
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_card(
+    ui: &Ui,
+    painter: &Painter,
+    rect: Rect,
+    palette: &Palette,
+    name: &str,
+    index: usize,
+    progress: f32,
+    hovered: bool,
+    time: f32,
+) {
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(("q0credits_hover", name)), hovered, 0.18);
+    let card = rect.translate(vec2(0.0, -3.0 * hover));
+    let hue = hue_shift(palette.accent, index as f32 * 0.16);
+    let fade = |a: f32| (a * progress) as u8;
+
+    painter.rect_filled(
+        card.translate(vec2(0.0, 3.0 + 3.0 * hover)),
+        Rounding::same(12.0),
+        Color32::from_black_alpha(fade(40.0 + 40.0 * hover)),
+    );
+    let fill = mix(palette.panel, palette.window, 0.45 + hover * 0.15);
+    painter.rect_filled(card, Rounding::same(12.0), alpha(fill, fade(255.0)));
+    painter.rect_stroke(
+        card,
+        Rounding::same(12.0),
         Stroke::new(
-            1.0_f32 + hover * 0.6,
+            1.0_f32,
             alpha(
-                mix(dim, text, 0.18 + hover * 0.18),
-                (130.0 * alpha_scale) as u8,
+                mix(palette.text_dim, hue, hover * 0.8),
+                fade(110.0 + 90.0 * hover),
             ),
         ),
     );
-    painter.circle_filled(
-        line_start,
-        2.2 + hover,
-        alpha(mix(dim, accent, 0.10), (150.0 * alpha_scale) as u8),
-    );
-    painter.circle_filled(
-        line_end,
-        2.2 + hover,
-        alpha(mix(dim, accent, 0.10), (150.0 * alpha_scale) as u8),
-    );
-
-    if featured {
-        let badge_color = alpha(mix(dim, accent, 0.45), (210.0 * alpha_scale) as u8);
-        let badge_galley = painter.layout_no_wrap(
-            "first patron".to_owned(),
-            FontId::proportional(11.0 + hover * 0.5),
-            badge_color,
+    // The frame's sprocket edge.
+    for k in 0..3 {
+        let y = card.top() + 24.0 + k as f32 * ((card.height() - 48.0) / 2.0);
+        painter.rect_filled(
+            Rect::from_center_size(pos2(card.left() + 11.0, y), vec2(7.0, 9.0)),
+            Rounding::same(2.0),
+            alpha(mix(palette.deep_bg, palette.window, 0.3), fade(255.0)),
         );
-        painter.galley(
-            pos2(
-                rect.center().x - badge_galley.size().x * 0.5,
-                rect.bottom() - badge_galley.size().y - 8.0,
+    }
+    // Light sweeps across a frame as it is hovered.
+    if hover > 0.01 && hover < 0.99 {
+        let x = card.left() + card.width() * hover;
+        painter.with_clip_rect(card).line_segment(
+            [pos2(x - 30.0, card.bottom()), pos2(x + 10.0, card.top())],
+            Stroke::new(
+                18.0_f32,
+                Color32::from_white_alpha(fade(14.0 * (1.0 - hover))),
             ),
-            badge_galley,
-            badge_color,
         );
     }
-    paint_name_constellation(
-        painter,
-        rect,
-        style,
-        alpha_scale,
-        hover,
-        mix(dim, accent, 0.08),
+
+    let left = card.left() + 26.0;
+    painter.text(
+        pos2(left, card.top() + 14.0),
+        Align2::LEFT_TOP,
+        format!("FRAME {:02} / {:02}", index + 1, CONTRIBUTORS.len()),
+        FontId::monospace(10.5),
+        alpha(mix(palette.text_dim, hue, hover), fade(210.0)),
+    );
+    let viewport = 76.0;
+    let name_size = fitted_name_font_size(painter, name, card.width() - viewport - 60.0);
+    painter.text(
+        pos2(left, card.top() + 36.0 - hover * 1.5),
+        Align2::LEFT_TOP,
+        name,
+        FontId::proportional(name_size),
+        alpha(mix(palette.text, hue, hover * 0.3), fade(255.0)),
+    );
+    painter.text(
+        pos2(left, card.bottom() - 24.0),
+        Align2::LEFT_TOP,
+        "CONTRIBUTOR",
+        FontId::proportional(10.0),
+        alpha(palette.text_dim, fade(215.0)),
     );
 
-    if response.hovered() {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-    }
-}
-
-fn paint_name_constellation(
-    painter: &egui::Painter,
-    rect: Rect,
-    style: NameStyle,
-    alpha_scale: f32,
-    hover: f32,
-    color: Color32,
-) {
-    let side = if style.constellation_flip { -1.0 } else { 1.0 };
-    let anchor = pos2(
-        rect.center().x + side * (rect.width() * 0.37),
-        rect.center().y + style.constellation_lift,
+    // The little loop: a ball bouncing in its own viewport, onion skins
+    // trailing it, its own colour and timing.
+    let view = Rect::from_min_size(
+        pos2(
+            card.right() - viewport - 16.0,
+            card.center().y - viewport * 0.5,
+        ),
+        vec2(viewport, viewport),
     );
-    let points = [
-        anchor,
-        anchor + vec2(side * 13.0, -10.0),
-        anchor + vec2(side * 24.0, 4.0),
-    ];
-    let constellation_color = alpha(color, ((82.0 + hover * 54.0) * alpha_scale) as u8);
+    painter.rect_filled(
+        view,
+        Rounding::same(8.0),
+        alpha(mix(palette.deep_bg, palette.window, 0.25), fade(255.0)),
+    );
+    let floor = view.bottom() - 12.0;
     painter.line_segment(
-        [points[0], points[1]],
-        Stroke::new(0.8_f32, constellation_color),
+        [
+            pos2(view.left() + 10.0, floor),
+            pos2(view.right() - 10.0, floor),
+        ],
+        Stroke::new(1.0_f32, alpha(palette.text_dim, fade(90.0))),
     );
-    painter.line_segment(
-        [points[1], points[2]],
-        Stroke::new(0.8_f32, constellation_color),
-    );
-    for (index, point) in points.into_iter().enumerate() {
-        painter.circle_filled(
-            point,
-            1.8 + index as f32 * 0.45 + hover * 0.4,
-            constellation_color,
+    // Each frame keeps its own steady tempo: the clock alone moves it, so
+    // hovering or clicking around never hurries it along.
+    let speed = 0.9 + 0.12 * (index % 3) as f32;
+    let phase = index as f32 * 0.37;
+    let ball_at = |t: f32| -> (Pos2, f32) {
+        // One bounce a beat, and across and back every four: both repeat
+        // exactly, so the loop has no seam.
+        let height = (std::f32::consts::PI * t.rem_euclid(1.0)).sin();
+        let x = view.left()
+            + 18.0
+            + (view.width() - 36.0)
+                * (0.5 + 0.35 * (std::f32::consts::TAU * (t * 0.25 + phase)).sin());
+        (
+            pos2(x, floor - 7.0 - height * (view.height() - 34.0)),
+            height,
+        )
+    };
+    let now = time * speed + phase;
+    let skins = if hover > 0.5 { 3 } else { 2 };
+    for skin in (1..=skins).rev() {
+        let (at, _) = ball_at(now - skin as f32 * 0.07);
+        painter.circle_stroke(
+            at,
+            6.0,
+            Stroke::new(1.0_f32, alpha(hue, fade(70.0 / skin as f32))),
         );
     }
+    let (at, height) = ball_at(now);
+    let shadow = 1.0 - height;
+    painter.add(egui::Shape::ellipse_filled(
+        pos2(at.x, floor + 1.0),
+        vec2(7.0 * (0.5 + 0.5 * shadow), 2.0),
+        Color32::from_black_alpha(fade(70.0 * shadow)),
+    ));
+    // Squashed against the floor, stretched in flight.
+    let squash = (1.0 - height * 6.0).clamp(0.0, 1.0);
+    let stretch = 1.0 + 0.25 * height.min(0.3);
+    painter.add(egui::Shape::ellipse_filled(
+        at + vec2(0.0, 2.0 * squash),
+        vec2(
+            6.0 * (1.0 + 0.35 * squash),
+            6.0 * stretch * (1.0 - 0.32 * squash),
+        ),
+        alpha(hue, fade(255.0)),
+    ));
 }
 
-fn fitted_hero_font_size(initial_width: f32, available_width: f32) -> f32 {
-    if initial_width > available_width {
-        (HERO_FONT_SIZE * available_width / initial_width).max(MIN_HERO_FONT_SIZE)
+fn fitted_name_font_size(painter: &Painter, name: &str, width: f32) -> f32 {
+    let initial =
+        painter.layout_no_wrap(name.to_owned(), FontId::proportional(26.0), Color32::WHITE);
+    if initial.size().x > width {
+        (26.0 * width / initial.size().x).max(16.0)
     } else {
-        HERO_FONT_SIZE
+        26.0
     }
 }
 
@@ -447,13 +507,40 @@ fn staggered_progress(reveal: f32, index: usize, count: usize) -> f32 {
     let delay = if count <= 1 {
         0.0
     } else {
-        index as f32 / (count - 1) as f32 * 0.30
+        0.25 + index as f32 / (count - 1) as f32 * 0.35
     };
     ease_out_cubic(((reveal - delay) / (1.0 - delay)).clamp(0.0, 1.0))
 }
 
 fn ease_out_cubic(value: f32) -> f32 {
     1.0 - (1.0 - value.clamp(0.0, 1.0)).powi(3)
+}
+
+/// `color` turned round the colour wheel by `turn` (1 is all the way).
+fn hue_shift(color: Color32, turn: f32) -> Color32 {
+    let mut hsva = egui::ecolor::Hsva::from(color);
+    hsva.h = (hsva.h + turn).rem_euclid(1.0);
+    Color32::from(hsva)
+}
+
+/// A cheap well-mixed number from `seed`, for the motes.
+fn hash(seed: u64) -> u64 {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 29)
+}
+
+fn on_accent(color: Color32) -> Color32 {
+    let luminance = (0.2126 * f32::from(color.r())
+        + 0.7152 * f32::from(color.g())
+        + 0.0722 * f32::from(color.b()))
+        / 255.0;
+    if luminance > 0.52 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -472,53 +559,65 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn full_user_message_is_the_main_heading() {
-        assert_eq!(
-            GLORIOUS_MESSAGE,
-            "thanks to our glorious contributers! you guys keep Q0E alive."
-        );
-        assert!(!GLORIOUS_MESSAGE.contains('\n'));
-        assert_eq!(fitted_hero_font_size(500.0, 700.0), HERO_FONT_SIZE);
-        assert!(fitted_hero_font_size(900.0, 600.0) < HERO_FONT_SIZE);
-        assert_eq!(fitted_hero_font_size(9_000.0, 100.0), MIN_HERO_FONT_SIZE);
-    }
-
-    #[test]
     fn contributors_match_the_public_credits() {
         assert_eq!(
             CONTRIBUTORS,
-            [
-                "karma",
-                "Loonmoon",
-                "Poisonous943",
-                "Lapki",
-                "francrafteador",
-                "5feetman",
-            ]
+            ["Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain"]
         );
         assert_eq!(
             CONTRIBUTORS.iter().copied().collect::<HashSet<_>>().len(),
             CONTRIBUTORS.len()
         );
-        assert_eq!(NAME_STYLES.len(), CONTRIBUTORS.len());
-        assert_eq!(FIRST_PATRON, "karma");
         assert_eq!(
-            CONTRIBUTORS
-                .iter()
-                .filter(|name| **name == FIRST_PATRON)
-                .count(),
-            1
+            GLORIOUS_MESSAGE,
+            "thanks to our glorious contributers! you guys keep Q0E alive."
         );
     }
 
     #[test]
     fn contributor_names_reveal_in_staggered_order() {
-        let first = staggered_progress(0.45, 0, CONTRIBUTORS.len());
-        let middle = staggered_progress(0.45, 2, CONTRIBUTORS.len());
-        let last = staggered_progress(0.45, CONTRIBUTORS.len() - 1, CONTRIBUTORS.len());
+        let first = staggered_progress(0.55, 0, CONTRIBUTORS.len());
+        let middle = staggered_progress(0.55, 2, CONTRIBUTORS.len());
+        let last = staggered_progress(0.55, CONTRIBUTORS.len() - 1, CONTRIBUTORS.len());
         assert!(first > middle);
         assert!(middle >= last);
         assert!((0.0..=1.0).contains(&first));
         assert!((0.0..=1.0).contains(&last));
+        assert_eq!(staggered_progress(1.0, 5, CONTRIBUTORS.len()), 1.0);
+    }
+
+    #[test]
+    fn the_credits_draw_and_hand_back_the_mark() {
+        let ctx = egui::Context::default();
+        let palette = Palette {
+            accent: Color32::from_rgb(90, 140, 255),
+            panel: Color32::from_gray(40),
+            window: Color32::from_gray(30),
+            deep_bg: Color32::from_gray(15),
+            text: Color32::WHITE,
+            text_dim: Color32::GRAY,
+        };
+        let mut mark = Rect::NOTHING;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                mark = show_with(
+                    ui,
+                    &palette,
+                    2.0,
+                    MarkLook {
+                        press: 0.5,
+                        heat: 0.7,
+                        shake: [1.0, -1.0],
+                        dim: 0.2,
+                    },
+                );
+            });
+        });
+        assert!(!output.shapes.is_empty());
+        assert_eq!(
+            mark.size(),
+            vec2(MARK, MARK),
+            "the mark answers knocks where it stands"
+        );
     }
 }

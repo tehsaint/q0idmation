@@ -1,17 +1,26 @@
-//! `.q0s` v2 Р Р†Р вЂљРІР‚Сњ vector player format.
+//! `.q0s` v2 — vector player format.
 //!
 //! Same on-disk shape as the corresponding `.q1s` project body, but with
 //! `Q0S\0` magic and independent player-format versions. Lets the editor ship
 //! that q0player can play frame-by-frame using the shared software
-//! rasteriser, with vector data and q0rg transforms intact Р Р†Р вЂљРІР‚Сњ no pre-baked
+//! rasteriser, with vector data and q0rg transforms intact — no pre-baked
 //! bitmaps, dramatically smaller than the snapshot-style v1 output and
 //! resolution-independent on playback.
 //!
 //! v1 (legacy bitmap-only) is still parsed by `parse_q0s` so old movies
-//! keep playing. Current v13 adds per-placement alpha, blend modes, blur,
-//! glow and drop-shadow data; v12 and earlier decode those properties as identity.
+//! keep playing. Current vector revisions mirror the corresponding q1s body:
+//! v21 frame labels, v22 camera, v23 stage background, v24 q0rg playback, and
+//! v25 native linear/radial RGBA fill gradients, and v26 independent X/Y blur
+//! and glow radii. v27 adds manually keyframed q0rg playback, v28 adds
+//! Animate-style project scenes, v29 library folders, and v30 timeline masks.
+//! v33 adds instance tint color/amount, mirroring q1s v34.
+//! v34 adds non-destructive audio cuts, source offsets, balance and fades.
+//! v42 packs the file: after the header come the q1s body version and the
+//! body's length, then the body deflated, with vector paths packed. Older
+//! revisions remain readable.
 
 use crate::error::Error;
+use crate::io::Cursor;
 #[cfg(test)]
 use crate::v2::Q1S_V2_MAGIC;
 use crate::v2::{self, ProjectV2};
@@ -38,18 +47,98 @@ pub const Q0S_VERSION_RIG_POSE_VARIANTS: u16 = 17;
 pub const Q0S_VERSION_AUDIO_CLIP_FX: u16 = 18;
 pub const Q0S_VERSION_AUDIO_TIMELINE_CLIPS: u16 = 19;
 pub const Q0S_VERSION_PROJECT_RUNTIME: u16 = 20;
-pub const Q0S_VERSION_CURRENT: u16 = Q0S_VERSION_PROJECT_RUNTIME;
+pub const Q0S_VERSION_FRAME_LABELS: u16 = 21;
+pub const Q0S_VERSION_CAMERA_TRACK: u16 = 22;
+pub const Q0S_VERSION_STAGE_BACKGROUND: u16 = 23;
+pub const Q0S_VERSION_Q0RG_PLAYBACK: u16 = 24;
+pub const Q0S_VERSION_FILL_GRADIENTS: u16 = 25;
+pub const Q0S_VERSION_ANISOTROPIC_FX: u16 = 26;
+pub const Q0S_VERSION_MANUAL_Q0RG_PLAYBACK: u16 = 27;
+pub const Q0S_VERSION_SCENES: u16 = 28;
+pub const Q0S_VERSION_LIBRARY_FOLDERS: u16 = 29;
+pub const Q0S_VERSION_TIMELINE_MASKS: u16 = 30;
+pub const Q0S_VERSION_LAYER_FRAME_COUNTS: u16 = 31;
+pub const Q0S_VERSION_RIG_POSE_KEYS: u16 = 32;
+pub const Q0S_VERSION_TINT: u16 = 33;
+pub const Q0S_VERSION_AUDIO_EDITING: u16 = 34;
+pub const Q0S_VERSION_Q0RG_CLOCK: u16 = 35;
+pub const Q0S_VERSION_Q0RG_SPEED: u16 = 36;
+pub const Q0S_VERSION_SHARED_MEDIA: u16 = 37;
+pub const Q0S_VERSION_SHAPE_TWEENS: u16 = 38;
+/// Body of q1s v40: physics worlds.
+pub const Q0S_VERSION_PHYSICS: u16 = 39;
+/// Body of q1s v41: liquids, live physics and particle emitters.
+pub const Q0S_VERSION_PARTICLES: u16 = 40;
+pub const Q0S_VERSION_TRANSFORM_PIVOTS: u16 = 41;
+/// Deflated body with packed vector paths: a fraction of the size.
+pub const Q0S_VERSION_PACKED: u16 = 42;
+pub const Q0S_VERSION_CURRENT: u16 = Q0S_VERSION_PACKED;
 
-/// Serialise a `ProjectV2` as the current vector `.q0s` bytes. Internally we
-/// reuse the current `.q1s` writer and patch the magic+version header in-place
-/// so the player can tell `.q0s` apart from `.q1s`.
+/// The most a packed body may inflate to.
+const MAX_PACKED_BODY: usize = 1 << 30;
+
+/// Serialise a `ProjectV2` as the current vector `.q0s` bytes: the `.q1s`
+/// body with packed paths, deflated behind a q0s header.
 pub fn write_q0s_v2(project: &ProjectV2) -> Result<Vec<u8>, Error> {
+    write_q0s_v2_with_level(project, 8)
+}
+
+/// Same as [`write_q0s_v2`] with an explicit deflate compression level (`0`
+/// writes valid stored deflate blocks at memcpy speed for disposable previews).
+pub fn write_q0s_v2_with_level(project: &ProjectV2, level: u8) -> Result<Vec<u8>, Error> {
+    let body = v2::write_with(project, true)?;
+    if body.len() < 6 {
+        return Err(Error::Validation("v2 writer returned a short buffer"));
+    }
+    let body_version = u16::from_le_bytes([body[4], body[5]]);
+    let raw = &body[6..];
+    if raw.len() > MAX_PACKED_BODY {
+        return Err(Error::Overflow("q0s body exceeds 1 GiB"));
+    }
+    let packed = miniz_oxide::deflate::compress_to_vec(raw, level.min(10));
+    let mut out = Vec::with_capacity(12 + packed.len());
+    out.extend_from_slice(&Q0S_V2_MAGIC);
+    out.extend_from_slice(&Q0S_VERSION_PACKED.to_le_bytes());
+    out.extend_from_slice(&body_version.to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&packed);
+    Ok(out)
+}
+
+/// The unpacked `.q0s` layout before v42: the `.q1s` bytes with the magic
+/// and version swapped. Kept so tests can check older files still play.
+#[cfg(test)]
+fn write_unpacked_q0s(project: &ProjectV2) -> Result<Vec<u8>, Error> {
     let mut bytes = v2::write(project)?;
     if bytes.len() < 6 {
         return Err(Error::Validation("v2 writer returned a short buffer"));
     }
     bytes[0..4].copy_from_slice(&Q0S_V2_MAGIC);
-    bytes[4..6].copy_from_slice(&Q0S_VERSION_CURRENT.to_le_bytes());
+    let q1s_version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let version = if q1s_version >= v2::Q1S_VERSION_TRANSFORM_PIVOTS {
+        Q0S_VERSION_TRANSFORM_PIVOTS
+    } else if q1s_version >= v2::Q1S_VERSION_PARTICLES {
+        Q0S_VERSION_PARTICLES
+    } else if q1s_version >= v2::Q1S_VERSION_PHYSICS {
+        Q0S_VERSION_PHYSICS
+    } else if q1s_version >= v2::Q1S_VERSION_SHAPE_TWEENS {
+        Q0S_VERSION_SHAPE_TWEENS
+    } else if q1s_version >= v2::Q1S_VERSION_SHARED_MEDIA {
+        Q0S_VERSION_SHARED_MEDIA
+    } else if q1s_version >= v2::Q1S_VERSION_Q0RG_SPEED {
+        Q0S_VERSION_Q0RG_SPEED
+    } else if q1s_version >= v2::Q1S_VERSION_Q0RG_CLOCK {
+        Q0S_VERSION_Q0RG_CLOCK
+    } else if q1s_version >= v2::Q1S_VERSION_AUDIO_EDITING {
+        Q0S_VERSION_AUDIO_EDITING
+    } else if q1s_version >= v2::Q1S_VERSION_TINT {
+        Q0S_VERSION_TINT
+    } else if q1s_version >= v2::Q1S_VERSION_RIG_POSE_KEYS {
+        Q0S_VERSION_RIG_POSE_KEYS
+    } else {
+        Q0S_VERSION_LAYER_FRAME_COUNTS
+    };
+    bytes[4..6].copy_from_slice(&version.to_le_bytes());
     Ok(bytes)
 }
 
@@ -67,6 +156,7 @@ pub fn parse_q0s_v2(bytes: &[u8]) -> Result<ProjectV2, Error> {
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     match version {
+        Q0S_VERSION_PACKED => parse_packed(bytes),
         Q0S_V2_VERSION => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_SKEW),
         Q0S_VERSION_KEYFRAMES => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_KEYFRAMES),
         Q0S_VERSION_ASSET_NAMES => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_ASSET_NAMES),
@@ -105,9 +195,83 @@ pub fn parse_q0s_v2(bytes: &[u8]) -> Result<ProjectV2, Error> {
         Q0S_VERSION_AUDIO_TIMELINE_CLIPS => {
             v2::parse_body_after_header(bytes, v2::Q1S_VERSION_AUDIO_TIMELINE_CLIPS)
         }
-        Q0S_VERSION_CURRENT => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_CURRENT),
+        Q0S_VERSION_PROJECT_RUNTIME => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_PROJECT_RUNTIME)
+        }
+        Q0S_VERSION_FRAME_LABELS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_FRAME_LABELS)
+        }
+        Q0S_VERSION_CAMERA_TRACK => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_CAMERA_TRACK)
+        }
+        Q0S_VERSION_STAGE_BACKGROUND => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_STAGE_BACKGROUND)
+        }
+        Q0S_VERSION_Q0RG_PLAYBACK => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_Q0RG_PLAYBACK)
+        }
+        Q0S_VERSION_FILL_GRADIENTS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_FILL_GRADIENTS)
+        }
+        Q0S_VERSION_ANISOTROPIC_FX => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_ANISOTROPIC_FX)
+        }
+        Q0S_VERSION_MANUAL_Q0RG_PLAYBACK => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_MANUAL_Q0RG_PLAYBACK)
+        }
+        Q0S_VERSION_SCENES => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_SCENES),
+        Q0S_VERSION_LIBRARY_FOLDERS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_LIBRARY_FOLDERS)
+        }
+        Q0S_VERSION_TIMELINE_MASKS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_TIMELINE_MASKS)
+        }
+        Q0S_VERSION_LAYER_FRAME_COUNTS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_LAYER_FRAME_COUNTS)
+        }
+        Q0S_VERSION_SHARED_MEDIA => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_SHARED_MEDIA)
+        }
+        Q0S_VERSION_SHAPE_TWEENS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_SHAPE_TWEENS)
+        }
+        Q0S_VERSION_PHYSICS => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_PHYSICS),
+        Q0S_VERSION_PARTICLES => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_PARTICLES),
+        Q0S_VERSION_TRANSFORM_PIVOTS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_TRANSFORM_PIVOTS)
+        }
+        Q0S_VERSION_Q0RG_SPEED => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_Q0RG_SPEED),
+        Q0S_VERSION_Q0RG_CLOCK => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_Q0RG_CLOCK),
+        Q0S_VERSION_AUDIO_EDITING => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_AUDIO_EDITING)
+        }
+        Q0S_VERSION_TINT => v2::parse_body_after_header(bytes, v2::Q1S_VERSION_TINT),
+        Q0S_VERSION_RIG_POSE_KEYS => {
+            v2::parse_body_after_header(bytes, v2::Q1S_VERSION_RIG_POSE_KEYS)
+        }
         _ => Err(Error::UnsupportedVersion(version)),
     }
+}
+
+fn parse_packed(bytes: &[u8]) -> Result<ProjectV2, Error> {
+    let mut c = Cursor::new(bytes);
+    c.read_exact(6)?;
+    let body_version = c.read_u16()?;
+    if !v2::is_known_version(body_version) {
+        return Err(Error::UnsupportedVersion(body_version));
+    }
+    let len = c.read_u32()? as usize;
+    let offset = bytes.len() - c.remaining();
+    let packed = c.read_exact(c.remaining())?;
+    if len > MAX_PACKED_BODY {
+        return Err(Error::Validation("q0s body is too large"));
+    }
+    let body = v2::inflate_body(packed, len, offset).map_err(|error| match error {
+        Error::Validation("packed body is too large") => Error::Validation("q0s body is too large"),
+        Error::Validation("packed body is damaged") => Error::Validation("q0s body is damaged"),
+        other => other,
+    })?;
+    v2::parse_body_bytes(&body, body_version)
 }
 
 /// Quick-check: is this byte buffer a `.q0s` v2 file? Used by the player
@@ -139,7 +303,29 @@ pub fn is_q0s_v2(bytes: &[u8]) -> bool {
             | Q0S_VERSION_RIG_POSE_VARIANTS
             | Q0S_VERSION_AUDIO_CLIP_FX
             | Q0S_VERSION_AUDIO_TIMELINE_CLIPS
-            | Q0S_VERSION_CURRENT
+            | Q0S_VERSION_PROJECT_RUNTIME
+            | Q0S_VERSION_FRAME_LABELS
+            | Q0S_VERSION_CAMERA_TRACK
+            | Q0S_VERSION_STAGE_BACKGROUND
+            | Q0S_VERSION_Q0RG_PLAYBACK
+            | Q0S_VERSION_FILL_GRADIENTS
+            | Q0S_VERSION_ANISOTROPIC_FX
+            | Q0S_VERSION_MANUAL_Q0RG_PLAYBACK
+            | Q0S_VERSION_SCENES
+            | Q0S_VERSION_LIBRARY_FOLDERS
+            | Q0S_VERSION_TIMELINE_MASKS
+            | Q0S_VERSION_LAYER_FRAME_COUNTS
+            | Q0S_VERSION_RIG_POSE_KEYS
+            | Q0S_VERSION_TINT
+            | Q0S_VERSION_AUDIO_EDITING
+            | Q0S_VERSION_Q0RG_CLOCK
+            | Q0S_VERSION_Q0RG_SPEED
+            | Q0S_VERSION_SHARED_MEDIA
+            | Q0S_VERSION_SHAPE_TWEENS
+            | Q0S_VERSION_PHYSICS
+            | Q0S_VERSION_PARTICLES
+            | Q0S_VERSION_TRANSFORM_PIVOTS
+            | Q0S_VERSION_PACKED
     )
 }
 
@@ -147,10 +333,19 @@ pub fn is_q0s_v2(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::v2::{
-        Anchor, Asset, Easing, EasingFamily, EasingMode, Layer, Path as VPath, Placement,
-        ProjectMeta, Q0rg, Rgba, RigAsset, RigChannel, RigControl, RigControlKind, RigKey, RigNode,
-        RigPropertyRef, Target, Transform2D, Tween, Vec2, VectorAsset,
+        Anchor, Asset, Easing, EasingFamily, EasingMode, GradientFill, GradientKind, GradientStop,
+        Layer, Path as VPath, Placement, ProjectMeta, Q0rg, Rgba, RigAsset, RigChannel, RigControl,
+        RigControlKind, RigKey, RigNode, RigPropertyRef, Target, Transform2D, Tween, Vec2,
+        VectorAppearance, VectorAsset, VectorMaterial,
     };
+
+    /// The current format always stores the scene table, so a project that relies
+    /// on its implicit scene is read back with that scene spelled out.
+    fn with_scene_table(project: &ProjectV2) -> ProjectV2 {
+        let mut expected = project.clone();
+        expected.runtime.scenes = project.scenes();
+        expected
+    }
 
     fn test_q0v_bytes() -> Vec<u8> {
         let spec = q0video::q0v::Q0vSpec {
@@ -196,6 +391,12 @@ mod tests {
                 fps: 24,
                 stage_width: 64,
                 stage_height: 64,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
                 entry_q0rg_id: 1,
             },
             assets: vec![Asset::Vector(VectorAsset {
@@ -240,9 +441,11 @@ mod tests {
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
+                    timeline_frame_count: None,
                     name: "L".to_string(),
                     explicit_keyframes: vec![1],
                     placements: vec![Placement {
+                        pivot: None,
                         instance_id: 0,
                         frame: 0,
                         target: Target::Asset(1),
@@ -255,6 +458,215 @@ mod tests {
         }
     }
 
+    /// A drawing on Flash's twentieth-of-a-pixel grid, as FLA imports are.
+    fn gridded_project(shapes: u16) -> ProjectV2 {
+        let mut project = small_project();
+        project.assets = (1..=shapes)
+            .map(|id| {
+                let at = |steps: i32| steps as f32 / 20.0;
+                let point =
+                    |i: i32| Vec2::new(at(i32::from(id) * 37 + i * 13), at((i * i) % 211 - 90));
+                let mut anchors: Vec<Anchor> = (0..60)
+                    .map(|i| Anchor {
+                        point: point(i),
+                        in_handle: None,
+                        out_handle: None,
+                    })
+                    .collect();
+                // Curves as the FLA importer makes them from quadratic
+                // segments, with now and then a handle right on the grid.
+                for i in 0..59 {
+                    let (start, end) = (point(i as i32), point(i as i32 + 1));
+                    match i % 4 {
+                        0 => {}
+                        3 => {
+                            anchors[i].out_handle = Some(Vec2::new(start.x + 0.25, start.y - 1.5));
+                            anchors[i + 1].in_handle = Some(Vec2::new(end.x - 0.35, end.y));
+                        }
+                        // Moved after import: a float step or two off the grid.
+                        2 if id % 2 == 0 => {
+                            let nudge = |value: f32, by: i32| {
+                                if value == 0.0 {
+                                    value
+                                } else {
+                                    f32::from_bits((value.to_bits() as i32 + by) as u32)
+                                }
+                            };
+                            anchors[i].point = Vec2::new(nudge(start.x, 1), nudge(start.y, -2));
+                            anchors[i].out_handle =
+                                Some(Vec2::new(nudge(start.x + 0.5, -1), nudge(start.y, 3)));
+                        }
+                        _ => {
+                            let control = Vec2::new(at(i as i32 * 29 - 300), at(i as i32 * 7 % 50));
+                            let third = |from: Vec2| {
+                                Vec2::new(
+                                    from.x + (control.x - from.x) * (2.0 / 3.0),
+                                    from.y + (control.y - from.y) * (2.0 / 3.0),
+                                )
+                            };
+                            anchors[i].out_handle = Some(third(start));
+                            anchors[i + 1].in_handle = Some(third(end));
+                        }
+                    }
+                }
+                Asset::Vector(VectorAsset {
+                    asset_id: id,
+                    paths: vec![VPath {
+                        anchors,
+                        closed: true,
+                    }],
+                    fill: Some(Rgba {
+                        r: 10,
+                        g: 20,
+                        b: 30,
+                        a: 255,
+                    }),
+                    stroke: None,
+                })
+            })
+            .collect();
+        project
+    }
+
+    #[test]
+    fn packed_paths_come_back_exactly_on_and_off_the_grid() {
+        let mut project = gridded_project(2);
+        let Asset::Vector(vector) = &mut project.assets[1] else {
+            unreachable!()
+        };
+        // Drawn by hand: off the grid, and odd values the grid must not touch.
+        vector.paths.push(VPath {
+            anchors: vec![
+                Anchor {
+                    point: Vec2::new(0.1234567, -98765.43),
+                    in_handle: Some(Vec2::new(-0.0, 1.0e-7)),
+                    out_handle: None,
+                },
+                Anchor {
+                    point: Vec2::new(-0.0, 0.05),
+                    in_handle: None,
+                    out_handle: Some(Vec2::new(3_400_000.0, -3.35)),
+                },
+                Anchor {
+                    point: Vec2::new(-3.35, 12.0),
+                    in_handle: Some(Vec2::new(0.1, 0.2)),
+                    out_handle: Some(Vec2::new(0.3, 0.7)),
+                },
+            ],
+            closed: false,
+        });
+        let bytes = write_q0s_v2(&project).unwrap();
+        let parsed = parse_q0s_v2(&bytes).unwrap();
+        let bits = |project: &ProjectV2| -> Vec<u32> {
+            project
+                .assets
+                .iter()
+                .flat_map(|asset| match asset {
+                    Asset::Vector(vector) => vector.paths.clone(),
+                    _ => Vec::new(),
+                })
+                .flat_map(|path| path.anchors)
+                .flat_map(|anchor| {
+                    [Some(anchor.point), anchor.in_handle, anchor.out_handle]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|point| [point.x.to_bits(), point.y.to_bits()])
+                })
+                .collect()
+        };
+        assert_eq!(bits(&parsed), bits(&project), "not a bit moved");
+        assert_eq!(parsed, with_scene_table(&project));
+    }
+
+    #[test]
+    fn packed_q0s_is_a_fraction_of_the_unpacked_size() {
+        let project = gridded_project(200);
+        let packed = write_q0s_v2(&project).unwrap();
+        let unpacked = write_unpacked_q0s(&project).unwrap();
+        assert!(
+            packed.len() * 4 < unpacked.len(),
+            "{} packed vs {} unpacked",
+            packed.len(),
+            unpacked.len()
+        );
+        assert_eq!(
+            parse_q0s_v2(&packed).unwrap(),
+            parse_q0s_v2(&unpacked).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_drawing_repeated_as_another_asset_is_stored_once() {
+        let once = gridded_project(1);
+        let mut twice = gridded_project(1);
+        let Asset::Vector(first) = twice.assets[0].clone() else {
+            unreachable!()
+        };
+        // Same paths, another colour: only the paths are shared.
+        twice.assets.push(Asset::Vector(VectorAsset {
+            asset_id: 7,
+            fill: Some(Rgba {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 4,
+            }),
+            ..first
+        }));
+        let once_bytes = write_q0s_v2(&once).unwrap();
+        let twice_bytes = write_q0s_v2(&twice).unwrap();
+        assert!(
+            twice_bytes.len() < once_bytes.len() + 32,
+            "{} vs {}",
+            twice_bytes.len(),
+            once_bytes.len()
+        );
+        assert_eq!(
+            parse_q0s_v2(&twice_bytes).unwrap(),
+            with_scene_table(&twice)
+        );
+    }
+
+    #[test]
+    fn unpacked_q0s_files_still_play() {
+        let project = gridded_project(3);
+        let bytes = write_unpacked_q0s(&project).unwrap();
+        assert!(is_q0s_v2(&bytes));
+        assert_eq!(parse_q0s_v2(&bytes).unwrap(), with_scene_table(&project));
+    }
+
+    #[test]
+    fn a_damaged_packed_q0s_is_refused_not_misread() {
+        let bytes = write_q0s_v2(&gridded_project(3)).unwrap();
+        assert!(is_q0s_v2(&bytes));
+        for cut in [7, 11, 12, bytes.len() / 2, bytes.len() - 1] {
+            assert!(parse_q0s_v2(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut flipped = bytes.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 0x5a;
+        // A flipped bit either fails to inflate or fails to parse; it never
+        // panics.
+        let _ = parse_q0s_v2(&flipped);
+        let mut longer = bytes;
+        longer[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_q0s_v2(&longer).is_err());
+    }
+
+    #[test]
+    fn a_packed_q0s_with_trailing_bytes_is_refused() {
+        let mut bytes = write_q0s_v2(&small_project()).unwrap();
+        let end = bytes.len();
+        bytes.extend_from_slice(b"junk");
+        assert_eq!(
+            parse_q0s_v2(&bytes).unwrap_err(),
+            Error::TrailingBytes {
+                offset: end,
+                remaining: 4,
+            }
+        );
+    }
+
     #[test]
     fn q0s_v2_round_trip() {
         let mut project = small_project();
@@ -263,12 +675,61 @@ mod tests {
             .insert(1, "player vector / РіРµСЂРѕР№".to_string());
         let bytes = write_q0s_v2(&project).expect("write");
         assert_eq!(&bytes[0..4], &Q0S_V2_MAGIC);
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         let parsed = parse_q0s_v2(&bytes).expect("parse");
-        assert_eq!(parsed, project);
+        assert_eq!(parsed, with_scene_table(&project));
+    }
+
+    #[test]
+    fn current_q0s_roundtrip_preserves_rgba_fill_gradients() {
+        let mut project = small_project();
+        project.asset_appearances.insert(
+            1,
+            VectorAppearance {
+                material: VectorMaterial::Solid,
+                erase_mask: Vec::new(),
+                material_source: Vec::new(),
+                clip_mask: Vec::new(),
+                field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: Some(GradientFill {
+                    kind: GradientKind::Radial,
+                    stops: vec![
+                        GradientStop {
+                            position: 0.0,
+                            color: Rgba {
+                                r: 255,
+                                g: 0,
+                                b: 0,
+                                a: 32,
+                            },
+                        },
+                        GradientStop {
+                            position: 1.0,
+                            color: Rgba {
+                                r: 0,
+                                g: 0,
+                                b: 255,
+                                a: 224,
+                            },
+                        },
+                    ],
+                    transform: crate::transform::Affine {
+                        a11: 30.0,
+                        a12: 5.0,
+                        a21: -2.0,
+                        a22: 24.0,
+                        tx: 12.0,
+                        ty: 9.0,
+                    },
+                }),
+            },
+        );
+        let bytes = write_q0s_v2(&project).expect("write gradient q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
+        assert_eq!(
+            parse_q0s_v2(&bytes).expect("parse gradient q0s"),
+            with_scene_table(&project)
+        );
     }
 
     #[test]
@@ -276,8 +737,13 @@ mod tests {
         let mut project = small_project();
         project.q0rgs[0].layers[0].placements[0].fx = v2::PlacementFx {
             opacity: 0.55,
+            tint: None,
             blend_mode: v2::BlendMode::Multiply,
-            blur: Some(v2::BlurFx { radius: 4.0 }),
+            blur: Some(v2::BlurFx {
+                radius_x: 4.0,
+                radius_y: 4.0,
+                quality: 3,
+            }),
             glow: Some(v2::GlowFx {
                 color: v2::Rgba {
                     r: 250,
@@ -285,10 +751,13 @@ mod tests {
                     b: 20,
                     a: 200,
                 },
-                radius: 8.0,
+                radius_x: 8.0,
+                radius_y: 8.0,
                 strength: 1.2,
+                quality: 3,
             }),
             shadow: Some(v2::DropShadowFx {
+                quality: 3,
                 color: v2::Rgba {
                     r: 0,
                     g: 0,
@@ -300,17 +769,25 @@ mod tests {
                 offset_y: 3.0,
                 strength: 0.75,
             }),
+            outline: Some(v2::Outline2d {
+                width: 2.5,
+                color: v2::Rgba {
+                    r: 11,
+                    g: 22,
+                    b: 33,
+                    a: 240,
+                },
+            }),
             audio_gain: 1.0,
             audio_muted: false,
+            q0rg_playback: Default::default(),
+            three: None,
         };
         let bytes = write_q0s_v2(&project).expect("write placement fx q0s");
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
             parse_q0s_v2(&bytes).expect("parse placement fx q0s"),
-            project
+            with_scene_table(&project)
         );
     }
 
@@ -320,11 +797,11 @@ mod tests {
         project.q0rgs[0].layers[0].placements[0].fx.audio_gain = 0.625;
         project.q0rgs[0].layers[0].placements[0].fx.audio_muted = true;
         let bytes = write_q0s_v2(&project).expect("write audio clip q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse audio clip q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse audio clip q0s"), project);
     }
 
     #[test]
@@ -332,7 +809,7 @@ mod tests {
         let mut project = small_project();
         project.assets = vec![Asset::Q0v(v2::Q0vAsset {
             asset_id: 77,
-            bytes: test_audio_q0v_bytes(),
+            bytes: (test_audio_q0v_bytes()).into(),
         })];
         project.q0rgs[0].frame_count = 20;
         project.q0rgs[0].layers[0].placements.clear();
@@ -344,15 +821,13 @@ mod tests {
             asset_id: 77,
             gain: 0.625,
             muted: true,
+            ..Default::default()
         });
 
         let bytes = write_q0s_v2(&project).expect("write timeline audio q0s");
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         let parsed = parse_q0s_v2(&bytes).expect("parse timeline audio q0s");
-        assert_eq!(parsed, project);
+        assert_eq!(parsed, with_scene_table(&project));
         assert_eq!(parsed.audio_clips, project.audio_clips);
     }
 
@@ -394,7 +869,8 @@ mod tests {
         project.assets.swap(0, 1);
         project.q0rgs[0].frame_count = 5;
         let layer = &mut project.q0rgs[0].layers[0];
-        layer.placements.push(v2::Placement {
+        layer.push_placement(v2::Placement {
+            pivot: None,
             instance_id: 0,
             frame: 4,
             target: Target::Asset(1),
@@ -416,7 +892,7 @@ mod tests {
         project.assets.clear();
         project.assets.push(Asset::Q0v(v2::Q0vAsset {
             asset_id: 7,
-            bytes: test_q0v_bytes(),
+            bytes: (test_q0v_bytes()).into(),
         }));
         project
             .asset_names
@@ -448,14 +924,14 @@ mod tests {
         target.frame = 3;
         target.transform.tx = 90.0;
         target.tween = Tween::None;
-        project.q0rgs[0].layers[0].placements.push(target);
+        project.q0rgs[0].layers[0].push_placement(target);
 
         let bytes = write_q0s_v2(&project).expect("write eased q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse eased q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse eased q0s"), project);
     }
 
     #[test]
@@ -497,15 +973,16 @@ mod tests {
                 material_source: Vec::new(),
                 clip_mask: Vec::new(),
                 field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
 
         let bytes = write_q0s_v2(&project).expect("write appearance q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse appearance q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse appearance q0s"), project);
     }
 
     #[test]
@@ -522,6 +999,7 @@ mod tests {
                 material_source: Vec::new(),
                 clip_mask: Vec::new(),
                 field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
         let mut bytes = v2::write_version(&project, v2::Q1S_VERSION_APPEARANCE_MASKS)
@@ -553,14 +1031,15 @@ mod tests {
                 material_source: source.clone(),
                 clip_mask: source,
                 field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
         let bytes = write_q0s_v2(&project).expect("write q0s fragments");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse q0s fragments"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse q0s fragments"), project);
     }
 
     #[test]
@@ -581,6 +1060,7 @@ mod tests {
                 material_source: source.clone(),
                 clip_mask: source,
                 field_transform: crate::transform::Affine::IDENTITY,
+                fill_gradient: None,
             },
         );
         let mut bytes = v2::write_version(&project, v2::Q1S_VERSION_APPEARANCE_FRAGMENTS)
@@ -621,19 +1101,17 @@ mod tests {
                 material_source: source.clone(),
                 clip_mask: source,
                 field_transform,
+                fill_gradient: None,
             },
         );
         let bytes = write_q0s_v2(&project).expect("write affine q0s");
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         let parsed = parse_q0s_v2(&bytes).expect("parse affine q0s");
         assert_eq!(
             parsed.asset_appearances[&1].field_transform,
             field_transform
         );
-        assert_eq!(parsed, project);
+        assert_eq!(parsed, with_scene_table(&project));
     }
 
     #[test]
@@ -695,6 +1173,7 @@ mod tests {
         let mut project = small_project();
         project.q0rgs[0].layers.push(Layer {
             layer_id: 9,
+            timeline_frame_count: None,
             name: "Folder".to_string(),
             explicit_keyframes: Vec::new(),
             placements: Vec::new(),
@@ -704,9 +1183,13 @@ mod tests {
             v2::LayerMetadata {
                 kind: v2::LayerKind::Normal,
                 parent_folder_id: Some(9),
+                mask_layer_id: None,
                 collapsed: false,
                 hidden: false,
                 locked: false,
+                mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
         project.layer_metadata.insert(
@@ -714,15 +1197,19 @@ mod tests {
             v2::LayerMetadata {
                 kind: v2::LayerKind::Folder,
                 parent_folder_id: None,
+                mask_layer_id: None,
                 collapsed: true,
                 hidden: false,
                 locked: false,
+                mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
 
         let bytes = write_q0s_v2(&project).expect("write folder q0s");
         let parsed = parse_q0s_v2(&bytes).expect("parse folder q0s");
-        assert_eq!(parsed, project);
+        assert_eq!(parsed, with_scene_table(&project));
         assert_eq!(
             parsed.q0rgs[0]
                 .layers
@@ -738,12 +1225,14 @@ mod tests {
         let mut project = small_project();
         project.q0rgs[0].layers.push(Layer {
             layer_id: 8,
+            timeline_frame_count: None,
             name: "inner".into(),
             explicit_keyframes: Vec::new(),
             placements: Vec::new(),
         });
         project.q0rgs[0].layers.push(Layer {
             layer_id: 9,
+            timeline_frame_count: None,
             name: "outer".into(),
             explicit_keyframes: Vec::new(),
             placements: Vec::new(),
@@ -773,11 +1262,11 @@ mod tests {
         v2::validate(&project).expect("nested q0s fixture");
 
         let bytes = write_q0s_v2(&project).expect("write nested q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse nested q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse nested q0s"), project);
     }
 
     #[test]
@@ -805,17 +1294,17 @@ mod tests {
         project.assets.clear();
         project.assets.push(Asset::Q0v(v2::Q0vAsset {
             asset_id: 7,
-            bytes: test_q0v_bytes(),
+            bytes: (test_q0v_bytes()).into(),
         }));
         project.asset_names.insert(7, "embedded video".to_string());
         project.q0rgs[0].layers[0].placements[0].target = Target::Asset(7);
 
         let bytes = write_q0s_v2(&project).expect("write q0v q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse q0v q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse q0v q0s"), project);
     }
 
     #[test]
@@ -823,7 +1312,7 @@ mod tests {
         let project = small_project();
         let bytes = write_q0s_v2(&project).expect("write");
         assert!(is_q0s_v2(&bytes));
-        // Patch magic to legacy Q1S Р Р†Р вЂљРІР‚Сњ should no longer be flagged.
+        // Patch magic to legacy Q1S — should no longer be flagged.
         let mut tampered = bytes.clone();
         tampered[0..4].copy_from_slice(&Q1S_V2_MAGIC);
         assert!(!is_q0s_v2(&tampered));
@@ -831,7 +1320,7 @@ mod tests {
 
     #[test]
     fn q0s_v2_rejects_nonzero_reserved_flags() {
-        let mut bytes = write_q0s_v2(&small_project()).expect("write");
+        let mut bytes = write_unpacked_q0s(&small_project()).expect("write");
         bytes[6..8].copy_from_slice(&7_u16.to_le_bytes());
 
         assert_eq!(
@@ -842,7 +1331,7 @@ mod tests {
 
     #[test]
     fn q0s_v2_rejects_trailing_bytes() {
-        let mut bytes = write_q0s_v2(&small_project()).expect("write");
+        let mut bytes = write_unpacked_q0s(&small_project()).expect("write");
         let expected_offset = bytes.len();
         bytes.extend_from_slice(b"junk");
 
@@ -867,12 +1356,9 @@ mod tests {
         );
 
         let bytes = write_q0s_v2(&project).expect("write layer-state q0s");
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         let parsed = parse_q0s_v2(&bytes).expect("parse layer-state q0s");
-        assert_eq!(parsed, project);
+        assert_eq!(parsed, with_scene_table(&project));
         assert!(!parsed.layer_is_visible(1, 1));
         assert!(parsed.layer_is_locked(1, 1));
     }
@@ -974,11 +1460,11 @@ mod tests {
         let mut project = small_project();
         add_player_test_rig(&mut project);
         let bytes = write_q0s_v2(&project).expect("write rigged q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse rigged q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse rigged q0s"), project);
     }
 
     #[test]
@@ -1030,11 +1516,11 @@ mod tests {
             end_control: 5,
         });
         let bytes = write_q0s_v2(&project).expect("write deformer q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse deformer q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse deformer q0s"), project);
     }
 
     #[test]
@@ -1083,11 +1569,11 @@ mod tests {
             }],
         });
         let bytes = write_q0s_v2(&project).expect("write phase h q0s");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_CURRENT
+            parse_q0s_v2(&bytes).expect("parse phase h q0s"),
+            with_scene_table(&project)
         );
-        assert_eq!(parse_q0s_v2(&bytes).expect("parse phase h q0s"), project);
     }
 
     #[test]
@@ -1117,13 +1603,63 @@ mod tests {
             .insert(v2::InstanceKey::new(1, 77), "actor".into());
 
         let bytes = write_q0s_v2(&project).expect("write project runtime q0s");
-        assert_eq!(
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            Q0S_VERSION_PROJECT_RUNTIME
-        );
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(
             parse_q0s_v2(&bytes).expect("parse project runtime q0s"),
-            project
+            with_scene_table(&project)
+        );
+    }
+
+    #[test]
+    fn q0s_v21_migrates_to_identity_camera() {
+        let mut project = small_project();
+        project
+            .runtime
+            .frame_labels
+            .insert(v2::FrameLabelKey::new(1, 0), "start".into());
+        let mut legacy = v2::write_version(&project, v2::Q1S_VERSION_FRAME_LABELS).unwrap();
+        legacy[0..4].copy_from_slice(&Q0S_V2_MAGIC);
+        legacy[4..6].copy_from_slice(&Q0S_VERSION_FRAME_LABELS.to_le_bytes());
+        let decoded = parse_q0s_v2(&legacy).unwrap();
+        assert_eq!(decoded.runtime.camera, v2::CameraTrack::default());
+        assert_eq!(decoded.runtime.frame_labels, project.runtime.frame_labels);
+        assert_eq!(
+            decoded.camera_affine_at(0),
+            crate::transform::Affine::IDENTITY
+        );
+    }
+
+    #[test]
+    fn frame_labels_survive_q0s_export_and_previous_runtime_version_still_loads() {
+        let mut project = small_project();
+        let mut legacy = v2::write_version(&project, v2::Q1S_VERSION_PROJECT_RUNTIME).unwrap();
+        legacy[0..4].copy_from_slice(&Q0S_V2_MAGIC);
+        legacy[4..6].copy_from_slice(&Q0S_VERSION_PROJECT_RUNTIME.to_le_bytes());
+        assert!(is_q0s_v2(&legacy));
+        assert_eq!(parse_q0s_v2(&legacy).unwrap(), project);
+        project
+            .runtime
+            .frame_labels
+            .insert(v2::FrameLabelKey::new(1, 0), "start".into());
+        project
+            .runtime
+            .frame_labels
+            .insert(v2::FrameLabelKey::new(1, 1), "finish".into());
+        let bytes = write_q0s_v2(&project).unwrap();
+        assert!(is_q0s_v2(&bytes));
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
+        assert_eq!(parse_q0s_v2(&bytes).unwrap(), with_scene_table(&project));
+    }
+
+    #[test]
+    fn fast_preview_level_zero_q0s_roundtrips_through_parse_q0s_v2() {
+        let project = small_project();
+        let bytes = write_q0s_v2_with_level(&project, 0).expect("write level-0 q0s");
+        assert!(is_q0s_v2(&bytes));
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
+        assert_eq!(
+            parse_q0s_v2(&bytes).expect("parse level-0 q0s"),
+            with_scene_table(&project)
         );
     }
 }

@@ -1,5 +1,9 @@
 # q0idmation roadmap
 
+(Post-Seperation)
+1. q0idmation discord server is now real, sanitizing from MattQ0
+
+
 ## First beta
 
 The first public test focuses on a dependable editor-to-player workflow:
