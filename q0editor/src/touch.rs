@@ -131,11 +131,27 @@ fn main_menu_items(app: &mut EditorApp, ui: &mut Ui) {
     crate::panels::menu::menus(app, ui);
     ui.separator();
     if app.has_active_project() && !app.home_visible() {
-        if ui.button("Project...").clicked() {
+        if crate::panels::menu::tool_button(
+            ui,
+            Icon::Parenting,
+            "Project...",
+            app.project_tree_open(),
+            false,
+        )
+        .clicked()
+        {
             app.queue(Action::ToggleProjectTree);
             ui.close_menu();
         }
-        if ui.button("Export (q0enc)...").clicked() {
+        if crate::panels::menu::tool_button(
+            ui,
+            Icon::Export,
+            "Export (q0enc)...",
+            app.q0enc.open,
+            false,
+        )
+        .clicked()
+        {
             app.queue(Action::ToggleQ0Enc);
             ui.close_menu();
         }
@@ -145,31 +161,46 @@ fn main_menu_items(app: &mut EditorApp, ui: &mut Ui) {
         // Phones have no room for the desktop's tool buttons, so
         // the extra tools live here; one that is off in Settings
         // switches on when picked.
-        for (label, on, action) in [
+        for (label, on, action, icon) in [
+            (
+                "Force",
+                app.settings.physics_enabled,
+                Action::ToggleForce,
+                Icon::Force,
+            ),
             (
                 "Physics",
                 app.settings.physics_enabled,
                 Action::TogglePhysics,
+                Icon::Physics,
             ),
             (
                 "Particles",
                 app.settings.particles_enabled,
                 Action::ToggleParticles,
+                Icon::Particles,
             ),
-            ("Light", app.settings.light_enabled, Action::ToggleLight),
+            (
+                "Light",
+                app.settings.light_enabled,
+                Action::ToggleLight,
+                Icon::Light,
+            ),
         ] {
             let open = match action {
                 Action::TogglePhysics => app.session.physics.open,
+                Action::ToggleForce => app.session.force.open,
                 Action::ToggleParticles => app.session.particles.open,
                 _ => app.session.lights.open,
             };
-            if ui
-                .selectable_label(on && open, format!("{label}..."))
+            if crate::panels::menu::tool_button(ui, icon, &format!("{label}..."), on && open, false)
                 .clicked()
             {
                 if !on {
                     match action {
-                        Action::TogglePhysics => app.settings.physics_enabled = true,
+                        Action::TogglePhysics | Action::ToggleForce => {
+                            app.settings.physics_enabled = true
+                        }
                         Action::ToggleParticles => {
                             app.settings.particles_enabled = true;
                         }
@@ -183,19 +214,40 @@ fn main_menu_items(app: &mut EditorApp, ui: &mut Ui) {
         }
         ui.separator();
     }
-    if ui.button("Import Animate files (q0fla)...").clicked() {
+    if crate::panels::menu::tool_button(
+        ui,
+        Icon::Import,
+        "Import Animate files (q0fla)...",
+        app.q0fla_open,
+        false,
+    )
+    .clicked()
+    {
         app.queue(Action::ToggleQ0Fla);
         ui.close_menu();
     }
     // The desktop's menu bar has Online; phones had no way to it.
-    if ui
-        .selectable_label(app.online.open, app.online.menu_label())
-        .clicked()
+    if crate::panels::menu::tool_button(
+        ui,
+        Icon::Online,
+        &app.online.menu_label(),
+        app.online.open,
+        false,
+    )
+    .clicked()
     {
         app.online.open = !app.online.open;
         ui.close_menu();
     }
-    if ui.button("Settings...").clicked() {
+    if crate::panels::menu::tool_button(
+        ui,
+        Icon::Gear,
+        "Settings...",
+        app.session.show_settings,
+        false,
+    )
+    .clicked()
+    {
         app.queue(Action::ToggleSettings);
         ui.close_menu();
     }

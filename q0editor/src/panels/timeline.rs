@@ -1489,6 +1489,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 let hovered =
                     look::fade(ui.ctx(), row_look.with("hover"), hover_row == Some(li), 0.1);
                 let accent = theme.accent.to_color32();
+                let force = matches!(metadata.kind, q0s_format::v2::LayerKind::Force(_));
+                let zebra = if force { look::mix(zebra, crate::force::COLOR, 0.16) } else { zebra };
                 let lit = look::mix(zebra, accent, 0.07 * hovered);
                 if current > 0.0 {
                     label_painter.add(crate::ui::gradient_shape(
@@ -1530,7 +1532,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     label_rect.left_center() + vec2(11.0 + hierarchy_indent, 0.0),
                     vec2(13.0, 13.0),
                 );
-                if metadata.raster && metadata.kind == q0s_format::v2::LayerKind::Normal {
+                if force {
+                    label_painter.rect_filled(Rect::from_min_size(label_rect.min, vec2(3.0, label_rect.height())), 0.0, crate::force::COLOR);
+                    crate::ui::paint_icon(&label_painter, icon_rect.expand(1.0), crate::ui::Icon::Force, theme.text.to_color32());
+                } else if metadata.raster && metadata.kind == q0s_format::v2::LayerKind::Normal {
                     crate::raster::ui::paint_layer_icon(
                         &label_painter,
                         icon_rect,
@@ -3313,7 +3318,9 @@ fn layer_drop_target_at(
             return Some(match target_metadata.kind {
                 q0s_format::v2::LayerKind::Folder => LayerDropTarget::IntoFolder(target_id),
                 q0s_format::v2::LayerKind::Mask => LayerDropTarget::IntoMask(target_id),
-                q0s_format::v2::LayerKind::Normal => return None,
+                q0s_format::v2::LayerKind::Normal | q0s_format::v2::LayerKind::Force(_) => {
+                    return None
+                }
             });
         }
         return Some(if row_fraction < 0.5 {
@@ -3553,7 +3560,13 @@ fn timeline_layer_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
         crate::raster::add_raster_layer(app, ui.ctx());
         ui.close_menu();
     }
-    if metadata.kind != q0s_format::v2::LayerKind::Folder {
+    if matches!(metadata.kind, q0s_format::v2::LayerKind::Force(_)) {
+        if app.settings.physics_enabled && ui.button("Edit force...").clicked() {
+            app.session.current_layer_id = layer_id;
+            app.session.force.open = true;
+            ui.close_menu();
+        }
+    } else if metadata.kind != q0s_format::v2::LayerKind::Folder {
         let empty = app
             .state
             .project

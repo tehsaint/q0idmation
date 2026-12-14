@@ -1,8 +1,54 @@
-use egui::{Key, Ui};
 use std::path::{Path, PathBuf};
 
 use crate::app::{Action, EditorApp};
 use crate::hotkeys::{HotkeySettings, ShortcutChord, ShortcutCommand, ShortcutKey};
+
+use crate::ui::Icon;
+use egui::{Key, Ui};
+
+/// Reserve the icon width even with variable-width UI fonts.
+pub(crate) fn tool_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    compact: bool,
+) -> egui::Response {
+    if compact {
+        return crate::ui::sized_icon_toggle(ui, icon, label, selected, 23.0);
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    let size = egui::vec2(
+        galley.size().x + 29.0,
+        (galley.size().y + 5.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, selected, label));
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect(rect, 4.0, visuals.weak_bg_fill, visuals.bg_stroke);
+    }
+    let ink = visuals.fg_stroke.color;
+    crate::ui::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            rect.left_center() + egui::vec2(12.0, 0.0),
+            egui::vec2(15.0, 15.0),
+        ),
+        icon,
+        ink,
+    );
+    ui.painter().galley_with_override_text_color(
+        rect.left_center() + egui::vec2(23.0, -galley.size().y * 0.5),
+        galley,
+        ink,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     egui::menu::bar(ui, |ui| {
@@ -10,35 +56,56 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 
         ui.separator();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let compact = ui.available_width() < 1050.0;
+            ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 4.0 };
             crate::workspace::render_menu(app, ui);
-            let online_resp = ui
-                .selectable_label(app.online.open, app.online.menu_label())
-                .on_hover_text("Rooms, friends and shared projects on q0id");
+            let online_resp = tool_button(
+                ui,
+                Icon::Online,
+                &app.online.menu_label(),
+                app.online.open,
+                compact,
+            )
+            .on_hover_text("Rooms, friends and shared projects on q0id");
             if online_resp.clicked() {
                 app.online.open = !app.online.open;
             }
-            let settings_resp = ui
-                .selectable_label(app.session.show_settings, "Settings")
-                .on_hover_text("Open or close settings");
+            let settings_resp = tool_button(
+                ui,
+                Icon::Gear,
+                "Settings",
+                app.session.show_settings,
+                compact,
+            )
+            .on_hover_text("Open or close settings");
             if settings_resp.clicked() {
                 app.queue(Action::ToggleSettings);
             }
-            let credits_resp = ui
-                .selectable_label(app.session.show_credits, "Credits")
-                .on_hover_text("Open or close contributor credits");
+            let credits_resp = tool_button(
+                ui,
+                Icon::Credits,
+                "Credits",
+                app.session.show_credits,
+                compact,
+            )
+            .on_hover_text("Open or close contributor credits");
             if credits_resp.clicked() {
                 app.queue(Action::ToggleCredits);
             }
             if app.has_active_project() && !app.home_visible() {
-                let project_resp = ui
-                    .selectable_label(app.project_tree_open(), "Project")
-                    .on_hover_text("Open or close the project dependency tree");
+                let project_resp = tool_button(
+                    ui,
+                    Icon::Parenting,
+                    "Project",
+                    app.project_tree_open(),
+                    compact,
+                )
+                .on_hover_text("Open or close the project dependency tree");
                 if project_resp.clicked() {
                     app.queue(Action::ToggleProjectTree);
                 }
             }
-            let home_resp = ui
-                .selectable_label(app.home_visible(), "Home")
+            let home_resp = tool_button(ui, Icon::Home, "Home", app.home_visible(), compact)
                 .on_hover_text("Open the q0editor home page");
             if home_resp.clicked() {
                 app.queue(if app.home_visible() && app.has_active_project() {
@@ -54,47 +121,61 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             ui.separator();
             ui.add_space(4.0);
             if app.has_active_project() && !app.home_visible() {
-                let q0enc_resp = ui
-                    .selectable_label(app.q0enc.open, "q0enc")
+                let q0enc_resp = tool_button(ui, Icon::Export, "q0enc", app.q0enc.open, compact)
                     .on_hover_text("Open or close the export workshop");
                 if q0enc_resp.clicked() {
                     app.queue(Action::ToggleQ0Enc);
                 }
             }
             if app.settings.physics_enabled && app.has_active_project() && !app.home_visible() {
-                let physics_resp = ui
-                    .selectable_label(app.session.physics.open, "Physics")
-                    .on_hover_text("Open or close the physics editor");
+                if tool_button(ui, Icon::Force, "Force", app.session.force.open, compact)
+                    .on_hover_text("Animate wind, explosions and gravity on force layers")
+                    .clicked()
+                {
+                    app.queue(Action::ToggleForce);
+                }
+                let physics_resp = tool_button(
+                    ui,
+                    Icon::Physics,
+                    "Physics",
+                    app.session.physics.open,
+                    compact,
+                )
+                .on_hover_text("Open or close the physics editor");
                 if physics_resp.clicked() {
                     app.queue(Action::TogglePhysics);
                 }
             }
             if app.settings.particles_enabled && app.has_active_project() && !app.home_visible() {
-                let particles_resp = ui
-                    .selectable_label(app.session.particles.open, "Particles")
-                    .on_hover_text("Open or close the particle system");
+                let particles_resp = tool_button(
+                    ui,
+                    Icon::Particles,
+                    "Particles",
+                    app.session.particles.open,
+                    compact,
+                )
+                .on_hover_text("Open or close the particle system");
                 if particles_resp.clicked() {
                     app.queue(Action::ToggleParticles);
                 }
             }
             if app.has_active_project() && !app.home_visible() {
-                let scene_resp = ui
-                    .selectable_label(app.session.scene3d.open, "3D")
-                    .on_hover_text("Open or close the 3D window: models, camera and 3D lights");
+                let scene_resp =
+                    tool_button(ui, Icon::Cube, "3D", app.session.scene3d.open, compact)
+                        .on_hover_text("Open or close the 3D window: models, camera and 3D lights");
                 if scene_resp.clicked() {
                     app.queue(Action::ToggleScene3d);
                 }
             }
             if app.settings.light_enabled && app.has_active_project() && !app.home_visible() {
-                let light_resp = ui
-                    .selectable_label(app.session.lights.open, "Light")
-                    .on_hover_text("Open or close the light editor");
+                let light_resp =
+                    tool_button(ui, Icon::Light, "Light", app.session.lights.open, compact)
+                        .on_hover_text("Open or close the light editor");
                 if light_resp.clicked() {
                     app.queue(Action::ToggleLight);
                 }
             }
-            let q0fla_resp = ui
-                .selectable_label(app.q0fla_open, "q0fla")
+            let q0fla_resp = tool_button(ui, Icon::Import, "q0fla", app.q0fla_open, compact)
                 .on_hover_text("Open or close the FLA/XFL import workshop");
             if q0fla_resp.clicked() {
                 app.queue(Action::ToggleQ0Fla);
@@ -479,24 +560,39 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
                 ui.separator();
             }
             if app.settings.physics_enabled
-                && ui
-                    .selectable_label(app.session.physics.open, "Physics...")
-                    .clicked()
+                && tool_button(
+                    ui,
+                    Icon::Physics,
+                    "Physics...",
+                    app.session.physics.open,
+                    false,
+                )
+                .clicked()
             {
                 app.queue(Action::TogglePhysics);
                 ui.close_menu();
             }
+            if app.settings.physics_enabled
+                && tool_button(ui, Icon::Force, "Force...", app.session.force.open, false).clicked()
+            {
+                app.queue(Action::ToggleForce);
+                ui.close_menu();
+            }
             if app.settings.particles_enabled
-                && ui
-                    .selectable_label(app.session.particles.open, "Particles...")
-                    .clicked()
+                && tool_button(
+                    ui,
+                    Icon::Particles,
+                    "Particles...",
+                    app.session.particles.open,
+                    false,
+                )
+                .clicked()
             {
                 app.queue(Action::ToggleParticles);
                 ui.close_menu();
             }
             if app.settings.light_enabled
-                && ui
-                    .selectable_label(app.session.lights.open, "Light...")
+                && tool_button(ui, Icon::Light, "Light...", app.session.lights.open, false)
                     .clicked()
             {
                 app.queue(Action::ToggleLight);

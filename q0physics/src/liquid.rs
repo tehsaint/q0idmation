@@ -254,6 +254,8 @@ impl Liquid {
         gravity: [f32; 2],
         obstacles: &[Obstacle],
         pushes: &mut [[f32; 2]],
+        fields: &[crate::force::Field],
+        first: bool,
     ) {
         self.pour(dt);
         if self.positions.is_empty() {
@@ -263,7 +265,10 @@ impl Liquid {
             gravity[0] * self.params.gravity_scale,
             gravity[1] * self.params.gravity_scale,
         ];
-        for velocity in &mut self.velocities {
+        for (position, velocity) in self.positions.iter().zip(&mut self.velocities) {
+            let [dx, dy] = crate::force::delta(fields, *position, dt, first, |s| s.liquids);
+            velocity[0] += dx;
+            velocity[1] += dy;
             velocity[0] += gravity[0] * dt;
             velocity[1] += gravity[1] * dt;
         }
@@ -760,7 +765,7 @@ mod tests {
     fn settle(liquid: &mut Liquid, obstacles: &[Obstacle], frames: usize) {
         let mut pushes = vec![[0.0; 2]; 4];
         for _ in 0..frames * 4 {
-            liquid.step(1.0 / 96.0, [0.0, 980.0], obstacles, &mut pushes);
+            liquid.step(1.0 / 96.0, [0.0, 980.0], obstacles, &mut pushes, &[], true);
         }
     }
 
@@ -820,6 +825,8 @@ mod tests {
                 [0.0, 980.0],
                 std::slice::from_ref(&block),
                 &mut pushes,
+                &[],
+                true,
             );
         }
         assert!(

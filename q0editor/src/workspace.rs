@@ -1490,7 +1490,17 @@ pub(crate) fn persist(app: &mut EditorApp, ctx: &Context) {
 
 pub(crate) fn render_menu(app: &mut EditorApp, ui: &mut Ui) {
     let mut workspace = std::mem::take(&mut app.workspace_layout);
-    ui.menu_button("Layout", |ui| {
+    let mut label = egui::text::LayoutJob::default();
+    label.append(
+        "Layout",
+        18.0,
+        egui::TextFormat {
+            font_id: egui::TextStyle::Button.resolve(ui.style()),
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
+    let layout_menu = ui.menu_button(label, |ui| {
         ui.set_min_width(220.0);
         if ui.button("Save layout…").clicked() {
             workspace.manager_open = true;
@@ -1543,6 +1553,15 @@ pub(crate) fn render_menu(app: &mut EditorApp, ui: &mut Ui) {
         ui.separator();
         ui.weak("Drag panel tabs to rearrange the workspace");
     });
+    crate::ui::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            layout_menu.response.rect.left_center() + egui::vec2(10.0, 0.0),
+            egui::vec2(14.0, 14.0),
+        ),
+        crate::ui::Icon::Layout,
+        ui.visuals().text_color(),
+    );
     app.workspace_layout = workspace;
 }
 

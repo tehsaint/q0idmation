@@ -153,7 +153,9 @@ pub const Q1S_VERSION_LAYER_FX: u16 = 50;
 pub const Q1S_VERSION_OUTLINE_FX: u16 = 51;
 /// v52: 32-bit placement counts per layer (baked particle layers can exceed u16::MAX).
 pub const Q1S_VERSION_WIDE_PLACEMENT_COUNTS: u16 = 52;
-pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_WIDE_PLACEMENT_COUNTS;
+/// v53: force layers and their simulation settings.
+pub const Q1S_VERSION_FORCE: u16 = 53;
+pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_FORCE;
 /// A packed `.q1s`: not a body version but a container around one, as
 /// `.q0s` v42 is. After it come the body's own version and length, then the
 /// body, with packed paths, deflated. A tenth of the size or less for most
@@ -193,6 +195,7 @@ const EASING_KIND_HOLD: u8 = 3;
 const LAYER_KIND_NORMAL: u8 = 0;
 const LAYER_KIND_FOLDER: u8 = 1;
 const LAYER_KIND_MASK: u8 = 2;
+const LAYER_KIND_FORCE: u8 = 3;
 const VECTOR_MATERIAL_SOLID: u8 = 0;
 const VECTOR_MATERIAL_SOFT_HALO: u8 = 1;
 const PLACEMENT_FX_OPACITY: u8 = 1 << 0;
@@ -1791,6 +1794,47 @@ pub enum LayerKind {
     Normal,
     Folder,
     Mask,
+    Force(ForceSettings),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum ForceKind {
+    Wind = 0,
+    Gravity = 1,
+    Explosion = 2,
+    Attraction = 3,
+    Vortex = 4,
+}
+
+/// Layer-wide behavior. Keys use the regular placement transform for the
+/// field centre, direction, reach and magnitude (see q0physics::force).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ForceSettings {
+    pub kind: ForceKind,
+    pub global: bool,
+    pub impulse: bool,
+    pub bodies: bool,
+    pub liquids: bool,
+    pub particles: bool,
+    /// Percentage of the radius over which acceleration fades to zero.
+    pub falloff: u8,
+}
+
+impl ForceSettings {
+    pub fn new(kind: ForceKind) -> Self {
+        Self {
+            kind,
+            global: kind == ForceKind::Gravity,
+            impulse: kind == ForceKind::Explosion,
+            bodies: true,
+            liquids: true,
+            particles: true,
+            falloff: 65,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -4579,6 +4623,11 @@ pub fn validate(project: &ProjectV2) -> Result<(), Error> {
                     return Err(Error::Validation("layer folder must not contain keyframes"));
                 }
             }
+            LayerKind::Force(settings) => {
+                if settings.falloff > 100 || metadata.raster || metadata.collapsed {
+                    return Err(Error::Validation("invalid force layer"));
+                }
+            }
             LayerKind::Normal => {
                 if metadata.collapsed {
                     return Err(Error::Validation("ordinary layer cannot be collapsed"));
@@ -5106,7 +5155,9 @@ pub(crate) const BODY_FLAG_PACKED_PATHS: u16 = 1;
 
 /// `write`, optionally packing vector paths. Packed bodies are for .q0s.
 pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, Error> {
-    let version = if has_wide_placement_count(project) {
+    let version = if uses_force(project) {
+        Q1S_VERSION_FORCE
+    } else if has_wide_placement_count(project) {
         Q1S_VERSION_WIDE_PLACEMENT_COUNTS
     } else if has_instance_outline(project) {
         Q1S_VERSION_OUTLINE_FX
@@ -5386,6 +5437,7 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         && version != Q1S_VERSION_LAYER_FX
         && version != Q1S_VERSION_OUTLINE_FX
         && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
+        && version != Q1S_VERSION_FORCE
     {
         return Err(Error::UnsupportedVersion(version));
     }
@@ -5402,6 +5454,11 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
     if version < Q1S_VERSION_OUTLINE_FX && has_instance_outline(project) {
         return Err(Error::Validation(
             "legacy versions cannot store instance outlines",
+        ));
+    }
+    if version < Q1S_VERSION_FORCE && uses_force(project) {
+        return Err(Error::Validation(
+            "legacy q1s versions cannot store force layers",
         ));
     }
     if version < Q1S_VERSION_RASTER && uses_raster(project) {
@@ -5849,7 +5906,16 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
                 LayerKind::Normal => LAYER_KIND_NORMAL,
                 LayerKind::Folder => LAYER_KIND_FOLDER,
                 LayerKind::Mask => LAYER_KIND_MASK,
+                LayerKind::Force(_) => LAYER_KIND_FORCE,
             });
+            if let LayerKind::Force(field) = value.kind {
+                let flags = u8::from(field.global)
+                    | (u8::from(field.impulse) << 1)
+                    | (u8::from(field.bodies) << 2)
+                    | (u8::from(field.liquids) << 3)
+                    | (u8::from(field.particles) << 4);
+                out.extend_from_slice(&[field.kind as u8, flags, field.falloff]);
+            }
             match value.parent_folder_id {
                 Some(parent_id) => {
                     out.push(1);
@@ -6168,6 +6234,13 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
 }
 
 /// Whether any camera ends before its scene does.
+fn uses_force(project: &ProjectV2) -> bool {
+    project
+        .layer_metadata
+        .values()
+        .any(|metadata| matches!(metadata.kind, LayerKind::Force(_)))
+}
+
 /// Whether the project has raster layers or drawings, which need q1s v49.
 pub fn uses_raster(project: &ProjectV2) -> bool {
     project
@@ -7806,7 +7879,8 @@ pub(crate) fn is_known_version(version: u16) -> bool {
         && version != Q1S_VERSION_RASTER
         && version != Q1S_VERSION_LAYER_FX
         && version != Q1S_VERSION_OUTLINE_FX
-        && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS)
+        && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
+        && version != Q1S_VERSION_FORCE)
 }
 
 /// Parse a project body after a six-byte wrapper header without copying the
@@ -7881,6 +7955,29 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
                 LAYER_KIND_NORMAL => LayerKind::Normal,
                 LAYER_KIND_FOLDER => LayerKind::Folder,
                 LAYER_KIND_MASK if version >= Q1S_VERSION_TIMELINE_MASKS => LayerKind::Mask,
+                LAYER_KIND_FORCE if version >= Q1S_VERSION_FORCE => {
+                    let kind = match c.read_u8()? {
+                        0 => ForceKind::Wind,
+                        1 => ForceKind::Gravity,
+                        2 => ForceKind::Explosion,
+                        3 => ForceKind::Attraction,
+                        4 => ForceKind::Vortex,
+                        _ => return Err(Error::Validation("invalid force type")),
+                    };
+                    let flags = c.read_u8()?;
+                    if flags & !31 != 0 {
+                        return Err(Error::Validation("invalid force flags"));
+                    }
+                    LayerKind::Force(ForceSettings {
+                        kind,
+                        global: flags & 1 != 0,
+                        impulse: flags & 2 != 0,
+                        bodies: flags & 4 != 0,
+                        liquids: flags & 8 != 0,
+                        particles: flags & 16 != 0,
+                        falloff: c.read_u8()?,
+                    })
+                }
                 _ => return Err(Error::Validation("invalid layer metadata kind")),
             };
             let parent_folder_id = match c.read_u8()? {

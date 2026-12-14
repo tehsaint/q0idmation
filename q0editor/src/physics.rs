@@ -824,7 +824,8 @@ pub fn simulate_with(
                 world.set_geometry(*index, collider_of(body, &fit, &parts).1);
             }
         }
-        world.step_frame()?;
+        let fields = q0physics::force::fields_at(project, q0rg_id, frame - 1, true);
+        world.step_with_fields(&fields)?;
         for (track, &world_index) in tracks.iter_mut().zip(&track_world_indices) {
             track.poses.push(world.pose(world_index));
         }
@@ -4019,6 +4020,50 @@ mod tests {
         assert!(
             (total - 23.0 / 24.0 * 4.0 * std::f32::consts::PI).abs() < 0.05,
             "two turns a second, got {total}"
+        );
+    }
+
+    #[test]
+    fn force_wind_drives_physics_liquid_and_baked_keys() {
+        use q0s_format::v2::{ForceKind, ForceSettings, LayerKey, LayerKind};
+        let mut field = placed(0, 0, 200.0, 150.0);
+        field.transform.sy = 2.0;
+        let mut project = project(vec![
+            layer(1, vec![placed(1, 0, 200.0, 50.0)]),
+            layer(2, vec![field]),
+        ]);
+        project.runtime.physics.scenes.push(scene(5));
+        project.runtime.physics.bodies.push(PhysicsBody::new(1, 1));
+        project
+            .runtime
+            .physics
+            .liquids
+            .push(PhysicsLiquid::new(1, 1, [150.0, 160.0, 80.0, 45.0]));
+        let calm = simulate(&project, 1).unwrap();
+        let mut settings = ForceSettings::new(ForceKind::Wind);
+        settings.global = true;
+        project
+            .layer_metadata
+            .entry(LayerKey::new(1, 2))
+            .or_default()
+            .kind = LayerKind::Force(settings);
+        let wind = simulate(&project, 1).unwrap();
+        let x = wind.tracks[0].poses[5].center[0];
+        assert!(x > calm.tracks[0].poses[5].center[0] + 15.0);
+        assert!(wind.liquids[0].frames[5][0][0] > calm.liquids[0].frames[5][0][0] + 15.0);
+        let before = project.q0rgs[0].layers[1].clone();
+        bake(&mut project, &wind, BakeOptions::default()).unwrap();
+        assert_eq!(project.q0rgs[0].layers[1], before);
+        assert!(
+            (project.q0rgs[0].layers[0]
+                .placements
+                .last()
+                .unwrap()
+                .transform
+                .tx
+                - x)
+                .abs()
+                < 0.01
         );
     }
 

@@ -373,11 +373,12 @@ fn general(app: &mut EditorApp, ui: &mut Ui) {
     if toggle_row(
         ui,
         "Physics editor",
-        "Objects fall, bounce and collide, and the result is baked into keyframes. Adds Modify > Physics and a Physics button.",
+        "Objects fall, bounce and collide, and the result is baked into keyframes. Adds Physics and Force buttons for simulation and animated force layers.",
         &mut app.settings.physics_enabled,
     ) {
         if !app.settings.physics_enabled {
             app.session.physics.open = false;
+            app.session.force.open = false;
             app.session.physics.stop_preview();
         }
         save_or_report(app, "the physics preference");

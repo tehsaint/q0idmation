@@ -144,7 +144,8 @@ pub fn simulate_with(
                 if let Some(anchor) = anchor_at(frame) {
                     system.set_anchor(anchor);
                 }
-                system.step(1.0 / fps);
+                let fields = q0physics::force::fields_at(project, q0rg_id, frame - 1, true);
+                system.step_with_fields(1.0 / fps, &fields);
             }
             track.frames.push(system.draws());
         }

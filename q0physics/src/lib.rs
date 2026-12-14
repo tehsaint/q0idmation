@@ -5,6 +5,7 @@
 //! angles turning clockwise.
 
 pub mod contour;
+pub mod force;
 pub mod links;
 pub mod liquid;
 pub mod liquid3d;

@@ -1125,6 +1125,7 @@ pub enum Action {
     ToggleSettings,
     ToggleProjectTree,
     TogglePhysics,
+    ToggleForce,
     ToggleParticles,
     ToggleLight,
     /// Show or hide the 3D window (camera and 3D lights).
@@ -1314,6 +1315,7 @@ impl Action {
             "toggle-settings" => Self::ToggleSettings,
             "toggle-project-tree" => Self::ToggleProjectTree,
             "toggle-physics" => Self::TogglePhysics,
+            "toggle-force" => Self::ToggleForce,
             "toggle-particles" => Self::ToggleParticles,
             "toggle-light" => Self::ToggleLight,
             "zoom-in" => Self::ZoomIn,
@@ -1461,6 +1463,7 @@ impl Action {
             Self::ToggleSettings => "toggle-settings",
             Self::ToggleProjectTree => "toggle-project-tree",
             Self::TogglePhysics => "toggle-physics",
+            Self::ToggleForce => "toggle-force",
             Self::ToggleParticles => "toggle-particles",
             Self::ToggleLight => "toggle-light",
             Self::ToggleScene3d => "toggle-scene-3d",
@@ -5872,6 +5875,9 @@ impl EditorApp {
             Action::ToggleProjectTree => {
                 self.show_project_tree = !self.show_project_tree;
             }
+            Action::ToggleForce => {
+                self.session.force.open = self.settings.physics_enabled && !self.session.force.open;
+            }
             Action::TogglePhysics => {
                 let physics = &mut self.session.physics;
                 if self.settings.physics_enabled {
@@ -6271,8 +6277,8 @@ impl EditorApp {
                                     .to_string();
                             return;
                         }
-                        if self.current_layer_is_folder() {
-                            self.session.status = "folders cannot contain artwork".to_string();
+                        if self.current_layer_rejects_artwork() {
+                            self.session.status = "choose an artwork layer first".to_string();
                             return;
                         }
                         if payload.is_empty() {
@@ -6454,8 +6460,8 @@ impl EditorApp {
                         self.session.status = "nothing to duplicate".to_string();
                     }
                 } else {
-                    if self.current_layer_is_folder() {
-                        self.session.status = "folders cannot contain artwork".to_string();
+                    if self.current_layer_rejects_artwork() {
+                        self.session.status = "choose an artwork layer first".to_string();
                         return;
                     }
                     let payload = crate::selection_edit::capture_clipboard(
@@ -6509,8 +6515,8 @@ impl EditorApp {
                     }
                     return;
                 }
-                if self.current_layer_is_folder() {
-                    self.session.status = "folders cannot contain artwork".to_string();
+                if self.current_layer_rejects_artwork() {
+                    self.session.status = "choose an artwork layer first".to_string();
                     return;
                 }
                 let payload = crate::selection_edit::capture_clipboard(
@@ -7404,6 +7410,16 @@ impl EditorApp {
             .layer_is_folder(self.session.current_q0rg_id, self.session.current_layer_id)
     }
 
+    fn current_layer_rejects_artwork(&self) -> bool {
+        matches!(
+            self.state
+                .project
+                .layer_metadata(self.session.current_q0rg_id, self.session.current_layer_id)
+                .kind,
+            LayerKind::Folder | LayerKind::Force(_)
+        )
+    }
+
     fn current_layer_is_locked(&self) -> bool {
         self.state
             .project
@@ -8161,6 +8177,7 @@ impl EditorApp {
         self.session.status = match metadata.kind {
             LayerKind::Folder => "deleted layer folder",
             LayerKind::Mask => "deleted mask layer",
+            LayerKind::Force(_) => "deleted force layer",
             LayerKind::Normal => "deleted layer",
         }
         .to_string();
@@ -9374,8 +9391,8 @@ impl EditorApp {
                 "create the future frame with F5, F6, or F7 before pasting a bitmap".to_string();
             return;
         }
-        if self.current_layer_is_folder() {
-            self.session.status = "folders cannot contain artwork".to_string();
+        if self.current_layer_rejects_artwork() {
+            self.session.status = "choose an artwork layer first".to_string();
             return;
         }
         let Some(asset_id) = self
@@ -11657,8 +11674,8 @@ impl EditorApp {
                 "show and unlock the target layer before placing artwork".to_string();
             return;
         }
-        if self.current_layer_is_folder() {
-            self.session.status = "folders cannot contain artwork".to_string();
+        if self.current_layer_rejects_artwork() {
+            self.session.status = "choose an artwork layer first".to_string();
             return;
         }
         let parent_q0rg_id = self.session.current_q0rg_id;
@@ -14116,6 +14133,7 @@ impl EditorApp {
         }
         if inserted > 0 {
             crate::lights::retarget_drag_after_keyframe(self);
+            crate::force::retarget_drag_after_keyframe(self);
         }
     }
 
@@ -16739,6 +16757,7 @@ impl EditorApp {
         crate::physics::render_window(self, ctx);
         crate::particles::render_window(self, ctx);
         crate::lights::render_window(self, ctx);
+        crate::force::render_window(self, ctx);
         if self.model_studio.is_none() {
             crate::scene3d::render_window(self, ctx);
         }
@@ -18841,6 +18860,61 @@ mod tests {
         assert!(app.history.can_undo());
         q0s_format::v2::validate(&app.state.project).expect("clipboard bitmap paste remains valid");
     }
+    #[test]
+    fn force_toolbar_follows_physics_and_fits_the_menu() {
+        let ctx = Context::default();
+        let mut app = EditorApp {
+            project_active: true,
+            show_home: false,
+            ..Default::default()
+        };
+        crate::theme::install(&ctx);
+        app.settings.theme.apply(&ctx);
+        app.settings.light_enabled = true;
+        app.settings.particles_enabled = true;
+        app.settings.physics_enabled = false;
+        app.handle(&ctx, Action::ToggleForce);
+        assert!(!app.session.force.open);
+        for (width, enabled) in [(1600.0, false), (1600.0, true), (900.0, true)] {
+            app.settings.physics_enabled = enabled;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("menu_bar")
+                        .show(ctx, |ui| crate::panels::menu::render(&mut app, ui));
+                },
+            );
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text(), t.pos.x, t.pos.x + t.galley.size().x))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                text.iter().any(|(s, _, _)| *s == "Force"),
+                enabled && width > 1000.0,
+                "{text:?}"
+            );
+            assert!(
+                text.iter()
+                    .all(|(_, left, right)| *left >= -1.0 && *right <= width + 1.0),
+                "{text:?}"
+            );
+        }
+        app.handle(&ctx, Action::ToggleForce);
+        assert!(app.session.force.open);
+    }
+
     #[test]
     fn physics_editor_stays_hidden_until_enabled() {
         assert!(!crate::settings::Settings::default().physics_enabled);

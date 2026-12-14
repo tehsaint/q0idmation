@@ -1052,7 +1052,31 @@ impl World {
 
     /// Advances one timeline frame.
     pub fn step_frame(&mut self) -> Result<(), String> {
+        self.step_with_fields(&[])
+    }
+
+    pub fn step_with_fields(&mut self, fields: &[crate::force::Field]) -> Result<(), String> {
         for substep in 1..=self.substeps {
+            if !fields.is_empty() {
+                // Includes the dynamic segments of ropes and chains.
+                for (_, body) in self.rapier.bodies.iter_mut() {
+                    if !body.is_dynamic() {
+                        continue;
+                    }
+                    let pos = body.translation();
+                    let [x, y] = crate::force::delta(
+                        fields,
+                        [pos.x, pos.y],
+                        self.substep_dt,
+                        substep == 1,
+                        |s| s.bodies,
+                    );
+                    if x != 0.0 || y != 0.0 {
+                        let v = body.linvel();
+                        body.set_linvel(Vector::new(v.x + x, v.y + y), true);
+                    }
+                }
+            }
             let t = substep as f32 / self.substeps as f32;
             for slot in &self.slots {
                 if slot.kind != BodyKind::Animated {
@@ -1074,7 +1098,7 @@ impl World {
                 self.break_overloaded();
             }
             if !self.liquids.is_empty() {
-                self.step_liquids();
+                self.step_liquids(fields, substep == 1);
             }
         }
         for slot in &mut self.slots {
@@ -1095,7 +1119,7 @@ impl World {
         Ok(())
     }
 
-    fn step_liquids(&mut self) {
+    fn step_liquids(&mut self, fields: &[crate::force::Field], first: bool) {
         let obstacles = self
             .slots
             .iter()
@@ -1118,7 +1142,14 @@ impl World {
             .collect::<Vec<_>>();
         let mut pushes = vec![[0.0_f32; 2]; self.slots.len()];
         for liquid in &mut self.liquids {
-            liquid.step(self.substep_dt, self.gravity, &obstacles, &mut pushes);
+            liquid.step(
+                self.substep_dt,
+                self.gravity,
+                &obstacles,
+                &mut pushes,
+                fields,
+                first,
+            );
         }
         for (slot, push) in self.slots.iter().zip(pushes) {
             if push == [0.0, 0.0] || slot.mass <= 0.0 {

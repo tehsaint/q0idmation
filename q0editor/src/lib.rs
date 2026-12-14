@@ -36,6 +36,7 @@ pub(crate) mod layer_flags;
 pub(crate) mod layer_parenting_ui;
 pub mod library_transfer;
 pub mod lights;
+pub mod force;
 pub mod model_studio;
 mod new_project;
 pub mod online;

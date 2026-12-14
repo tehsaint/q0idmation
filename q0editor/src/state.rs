@@ -396,6 +396,7 @@ pub struct TimelineFrameClipboardRow {
     /// Original layer. Paste uses this only to distinguish a temporal copy on
     /// the same track from a spatial copy into another layer.
     pub source_layer_id: u16,
+    pub force: bool,
     /// Relative frame offsets that were actually selected. Ordinary range
     /// selections store every offset; ctrl-selected cells can stay sparse.
     pub selected_frames: Vec<u16>,
@@ -1261,6 +1262,7 @@ pub struct Session {
     pub particles: crate::particles::ParticleSession,
     /// Light editor window; hidden unless enabled in Settings.
     pub lights: crate::lights::LightSession,
+    pub force: crate::force::ForceSession,
     pub scene3d: crate::scene3d::Scene3dSession,
     /// The 3D tools on the stage and the free 3D view.
     pub tools3d: crate::tools3d::Tools3dSession,
@@ -1577,6 +1579,7 @@ impl Session {
             physics: Default::default(),
             particles: Default::default(),
             lights: Default::default(),
+            force: Default::default(),
             scene3d: Default::default(),
             tools3d: Default::default(),
             raster: Default::default(),

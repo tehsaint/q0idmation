@@ -37,6 +37,7 @@ pub struct Particle {
     origin: [f32; 2],
     /// Radius mode: the centre it circles, from `origin`.
     hub: [f32; 2],
+    hub_velocity: [f32; 2],
     size: [f32; 2],
     /// Radians at birth and at death.
     spin: [f32; 2],
@@ -135,7 +136,7 @@ impl ParticleSystem {
             let steps = ((ahead * 30.0).ceil() as u32).clamp(1, QUICK_START_STEPS);
             let dt = ahead / steps as f32;
             for _ in 0..steps {
-                system.advance(dt, false);
+                system.advance(dt, false, &[]);
             }
             system.elapsed = 0.0;
         }
@@ -236,14 +237,18 @@ impl ParticleSystem {
     /// Advances `dt` seconds: ages and moves every particle, retires the
     /// spent ones and emits new ones at the emitter's rate.
     pub fn step(&mut self, dt: f32) {
-        self.advance(dt, true);
+        self.step_with_fields(dt, &[]);
+    }
+
+    pub fn step_with_fields(&mut self, dt: f32, fields: &[crate::force::Field]) {
+        self.advance(dt, true, fields);
     }
 
     fn emission_over(&self) -> bool {
         self.emitter.emit_seconds > 0.0 && self.elapsed > self.emitter.emit_seconds
     }
 
-    fn advance(&mut self, dt: f32, timed: bool) {
+    fn advance(&mut self, dt: f32, timed: bool, fields: &[crate::force::Field]) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -254,6 +259,31 @@ impl ParticleSystem {
         let space = self.emitter.space;
         let [width, height] = self.stage_size;
         for particle in &mut self.particles {
+            if !fields.is_empty() {
+                let anchor = match space {
+                    ParticleSpace::Free => Follow::at(particle.origin),
+                    ParticleSpace::Relative => Follow {
+                        point: reference_now,
+                        turn: self
+                            .anchor
+                            .map_or(q0s_format::transform::Affine::IDENTITY, |a| a.turn),
+                    },
+                };
+                let position = anchor.place(particle.offset);
+                let [dx, dy] = crate::force::delta(fields, position, dt, true, |s| s.particles);
+                // A velocity is a vector: invert only the linear part.
+                let local = Follow {
+                    point: [0.0; 2],
+                    ..anchor
+                }
+                .offset_of([dx, dy]);
+                let velocity = match motion {
+                    ParticleMotion::Gravity => &mut particle.velocity,
+                    ParticleMotion::Radius => &mut particle.hub_velocity,
+                };
+                velocity[0] += local[0];
+                velocity[1] += local[1];
+            }
             particle.age += dt;
             match motion {
                 ParticleMotion::Gravity => {
@@ -281,6 +311,8 @@ impl ParticleSystem {
                     }
                 }
                 ParticleMotion::Radius => {
+                    particle.hub[0] += particle.hub_velocity[0] * dt;
+                    particle.hub[1] += particle.hub_velocity[1] * dt;
                     particle.angle += particle.orbit * dt;
                     let t = particle.progress();
                     let radius = particle.radius[0] + (particle.radius[1] - particle.radius[0]) * t;
@@ -415,6 +447,7 @@ impl ParticleSystem {
             life,
             origin: centre,
             hub: place,
+            hub_velocity: [0.0; 2],
             size: [
                 size_start,
                 if emitter.size_end_same {

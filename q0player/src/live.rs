@@ -42,6 +42,7 @@ struct LiveWorld {
 
 #[derive(Default)]
 pub(crate) struct Live {
+    force_frame: Option<(u16, u16)>,
     physics: Option<LiveWorld>,
     emitters: HashMap<String, ParticleSystem>,
 }
@@ -99,6 +100,7 @@ impl Live {
     pub(crate) fn clear(&mut self) {
         self.physics = None;
         self.emitters.clear();
+        self.force_frame = None;
     }
 
     fn build_world(
@@ -369,11 +371,17 @@ impl Live {
         scene_state: &mut RuntimeSceneState,
     ) -> Result<(), String> {
         // Physics first, so emitters riding on bodies see where they are now.
-        let moved = self.step_physics(project, q0rg_id, frame, scene_state);
+        if self.emitters.is_empty() && !self.is_active() {
+            self.force_frame = None;
+            return Ok(());
+        }
+        let entered = self.force_frame.replace((q0rg_id, frame)) != Some((q0rg_id, frame));
+        let fields = q0physics::force::fields_at(project, q0rg_id, frame, entered);
+        let moved = self.step_physics(project, q0rg_id, frame, scene_state, &fields);
         let fps = f32::from(project.meta.fps.max(1));
         for system in self.emitters.values_mut() {
             follow(system, project, q0rg_id, frame, scene_state);
-            system.step(1.0 / fps);
+            system.step_with_fields(1.0 / fps, &fields);
         }
         moved
     }
@@ -384,6 +392,7 @@ impl Live {
         q0rg_id: u16,
         frame: u16,
         scene_state: &mut RuntimeSceneState,
+        fields: &[q0physics::force::Field],
     ) -> Result<(), String> {
         let Some(live) = self
             .physics
@@ -403,7 +412,7 @@ impl Live {
                 live.world.drive(body.index, pose);
             }
         }
-        if let Err(error) = live.world.step_frame() {
+        if let Err(error) = live.world.step_with_fields(fields) {
             live.running = false;
             return Err(error);
         }
@@ -670,6 +679,33 @@ mod tests {
         emitter.live = true;
         project.runtime.particles.emitters.push(emitter);
         project
+    }
+
+    #[test]
+    fn force_impulse_does_not_repeat_on_a_paused_frame() {
+        use q0s_format::v2::{ForceKind, ForceSettings, LayerKey, LayerKind};
+        let mut project = project();
+        let mut layer = project.q0rgs[0].layers[0].clone();
+        layer.layer_id = 2;
+        let anchor = &mut layer.placements[0];
+        anchor.instance_id = 0;
+        anchor.transform.tx = 180.0;
+        anchor.transform.sy = 1.24;
+        project.q0rgs[0].layers.push(layer);
+        project
+            .layer_metadata
+            .entry(LayerKey::new(1, 2))
+            .or_default()
+            .kind = LayerKind::Force(ForceSettings::new(ForceKind::Explosion));
+        let mut live = Live::default();
+        let mut scene = RuntimeSceneState::new();
+        live.physics(&PhysicsCommand::Start, &project, 1, 0, &mut scene)
+            .unwrap();
+        for _ in 0..3 {
+            live.step(&project, 1, 0, &mut scene).unwrap();
+        }
+        let pos = scene.effective_transform(InstanceKey::new(1, 9), Transform2D::IDENTITY);
+        assert!((pos.tx - 230.0).abs() < 0.5, "{pos:?}");
     }
 
     #[test]

@@ -1949,6 +1949,7 @@ impl q0ex::Host for EditorHost<'_> {
                         LayerKind::Normal => "normal",
                         LayerKind::Folder => "folder",
                         LayerKind::Mask => "mask",
+                        LayerKind::Force(_) => "force",
                     }),
                     "visible" => Value::Bool(!metadata.hidden),
                     "locked" => Value::Bool(metadata.locked),

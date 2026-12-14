@@ -340,12 +340,28 @@ fn handle_tool(
 
     // Effect gizmos on the stage (hitboxes, emitters) take the pointer
     // before any tool does.
-    if crate::physics::handle_stage(app, response, cursor_stage, view)
+    if crate::force::handle_stage(app, response, cursor_stage, view)
+        || crate::physics::handle_stage(app, response, cursor_stage, view)
         || crate::particles::handle_stage(app, response, cursor_stage, view)
         || crate::lights::handle_stage(app, response, cursor_stage, view)
         || crate::scene3d_stage::handle_stage(app, response, view)
     {
         ctx.request_repaint();
+        return;
+    }
+    if edits_current_layer
+        && matches!(
+            app.state
+                .project
+                .layer_metadata(app.session.current_q0rg_id, app.session.current_layer_id)
+                .kind,
+            q0s_format::v2::LayerKind::Force(_)
+        )
+    {
+        if response.clicked() || response.drag_started() {
+            app.session.status =
+                "choose an artwork layer to draw, or open Force to edit this field".into();
+        }
         return;
     }
     if handle_curve_drag(app, response, cursor_stage) {
@@ -526,6 +542,7 @@ pub fn draw_overlay(app: &mut EditorApp, response: &Response, painter: &Painter,
     crate::physics::paint_stage_overlay(app, painter, view);
     crate::particles::paint_stage_overlay(app, painter, view);
     crate::lights::paint_stage_overlay(app, painter, view);
+    crate::force::paint_stage_overlay(app, painter, view);
     crate::scene3d_stage::paint_stage_overlay(app, painter, view);
     if app.session.viewport.hand_active || app.session.viewport.panning {
         return;

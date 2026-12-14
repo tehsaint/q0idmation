@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use q0s_format::v2::{
-    FrameScript, Layer, LayerKey, LayerMetadata, ProjectV2, RigChannel, RigConstraint, RigDeformer,
-    RigPropertyRef, Tween,
+    FrameScript, Layer, LayerKey, LayerKind, LayerMetadata, ProjectV2, RigChannel, RigConstraint,
+    RigDeformer, RigPropertyRef, Tween,
 };
 
 use crate::state::{
@@ -744,6 +744,10 @@ pub fn capture_frames(
             .collect();
         rows.push(TimelineFrameClipboardRow {
             source_layer_id: layer_id,
+            force: matches!(
+                project.layer_metadata(q0rg_id, layer_id).kind,
+                LayerKind::Force(_)
+            ),
             selected_frames: (0..=last_frame - first_frame).collect(),
             explicit_keyframes,
             placements,
@@ -869,6 +873,10 @@ pub fn capture_frame_cells(
             .collect();
         rows.push(TimelineFrameClipboardRow {
             source_layer_id: layer_id,
+            force: matches!(
+                project.layer_metadata(q0rg_id, layer_id).kind,
+                LayerKind::Force(_)
+            ),
             selected_frames,
             explicit_keyframes,
             placements,
@@ -2118,6 +2126,22 @@ fn ensure_target_frame_layers(
     target_frame_layer_ids(project, q0rg_id, start_layer_id, count)
 }
 
+// Check before cutting the originals or growing the destination timeline.
+fn compatible_frame_rows(
+    project: &ProjectV2,
+    q: u16,
+    layer: u16,
+    clipboard: &TimelineFrameClipboard,
+) -> bool {
+    let targets = target_frame_layer_ids(project, q, layer, clipboard.rows.len());
+    clipboard.rows.iter().enumerate().all(|(i, row)| {
+        let force = targets
+            .get(i)
+            .is_some_and(|id| matches!(project.layer_metadata(q, *id).kind, LayerKind::Force(_)));
+        row.force == force
+    })
+}
+
 pub fn paste_frames(
     project: &mut ProjectV2,
     q0rg_id: u16,
@@ -2125,7 +2149,10 @@ pub fn paste_frames(
     target_frame: u16,
     clipboard: &TimelineFrameClipboard,
 ) -> Option<TimelineSelection> {
-    if clipboard.width == 0 || clipboard.rows.is_empty() {
+    if clipboard.width == 0
+        || clipboard.rows.is_empty()
+        || !compatible_frame_rows(project, q0rg_id, target_layer_id, clipboard)
+    {
         return None;
     }
     q0s_format::v2::validate_q0rg_insertions(
@@ -2423,6 +2450,9 @@ pub fn move_frames(
     let crossing = crossing_tweens(project, q0rg_id, selection);
     let (source_layer_ids, first_frame, _) = selected_frame_bounds(project, q0rg_id, selection)?;
     let clipboard = capture_frames(project, q0rg_id, selection)?;
+    if !compatible_frame_rows(project, q0rg_id, target_layer_id, &clipboard) {
+        return None;
+    }
     remove_frames_for_move(project, q0rg_id, selection)?;
     let moved = paste_frames(project, q0rg_id, target_layer_id, target_frame, &clipboard)?;
     let stayed_on_layer = source_layer_ids
@@ -2799,6 +2829,12 @@ pub fn q0rgify_frames(
         .max(1);
 
     for &layer_id in layer_ids_bottom_to_top {
+        if matches!(
+            project.layer_metadata(parent_q0rg_id, layer_id).kind,
+            LayerKind::Force(_)
+        ) {
+            return Err("keep force layers on the timeline with the bodies they affect");
+        }
         if project.layer_is_folder(parent_q0rg_id, layer_id) {
             return Err("folders cannot be q0rgified directly");
         }
