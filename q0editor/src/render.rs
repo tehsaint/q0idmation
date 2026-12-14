@@ -9952,7 +9952,15 @@ impl LayerFrameIndex {
                             .tween_destinations
                             .get(&(to_frame, target.0, target.1))
                             .and_then(|indices| indices.get(source_occurrence))
-                            .and_then(|target_index| layer.placements.get(*target_index));
+                            .copied()
+                            .or_else(|| {
+                                q0s_format::motion_tween::single_q0rg_destination(
+                                    &layer.placements,
+                                    placement,
+                                    to_frame,
+                                )
+                            })
+                            .and_then(|target_index| layer.placements.get(target_index));
                         let denominator = f32::from(to_frame - keyframe);
                         let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
                         let t = placement.tween.easing().sample(raw_t);

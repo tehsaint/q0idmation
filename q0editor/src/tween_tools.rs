@@ -149,21 +149,11 @@ pub(crate) fn spun_turn(from: f32, to: f32, spin: Spin) -> f32 {
 }
 
 /// Which placement on `layer` the motion tween of `source_index` goes to:
-/// the same object, matched in order, on the keyframe it tweens to.
+/// use the same pairing as playback.
 pub(crate) fn tween_destination(layer: &Layer, source_index: usize) -> Option<usize> {
     let source = layer.placements.get(source_index)?;
     let to_frame = source.tween.to_frame()?;
-    let occurrence = layer.placements[..source_index]
-        .iter()
-        .filter(|placement| placement.frame == source.frame && placement.target == source.target)
-        .count();
-    layer
-        .placements
-        .iter()
-        .enumerate()
-        .filter(|(_, placement)| placement.frame == to_frame && placement.target == source.target)
-        .nth(occurrence)
-        .map(|(index, _)| index)
+    q0s_format::motion_tween::destination_index(&layer.placements, source_index, to_frame)
 }
 
 fn layer_of(app: &EditorApp, target: TweenRef) -> Option<&Layer> {

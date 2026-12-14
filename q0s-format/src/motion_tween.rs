@@ -3,6 +3,49 @@ use crate::transform::Affine;
 use crate::v2::{Asset, LayerKey, LayerKind, Placement, ProjectV2, Target, Transform2D, Vec2};
 use std::collections::HashMap;
 
+/// A different symbol is unambiguous only with one q0rg on each key.
+pub fn single_q0rg_destination(
+    placements: &[Placement],
+    source: &Placement,
+    to_frame: u16,
+) -> Option<usize> {
+    if !matches!(source.target, Target::Q0rg(_)) {
+        return None;
+    }
+    let mut destination = None;
+    let mut seen_source = false;
+    for (i, p) in placements.iter().enumerate() {
+        if !matches!(p.target, Target::Q0rg(_)) {
+            continue;
+        }
+        if p.frame == source.frame {
+            if seen_source {
+                return None;
+            }
+            seen_source = true;
+        } else if p.frame == to_frame && destination.replace(i).is_some() {
+            return None;
+        }
+    }
+    destination
+}
+
+/// Match repeated targets in placement order before trying a symbol swap.
+pub fn destination_index(placements: &[Placement], index: usize, to_frame: u16) -> Option<usize> {
+    let source = placements.get(index)?;
+    let occurrence = placements[..index]
+        .iter()
+        .filter(|p| p.frame == source.frame && p.target == source.target)
+        .count();
+    placements
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.frame == to_frame && p.target == source.target)
+        .nth(occurrence)
+        .map(|(i, _)| i)
+        .or_else(|| single_q0rg_destination(placements, source, to_frame))
+}
+
 /// Interpolate the anchor's stage position and the object's authored linear
 /// components independently, then solve translation around that anchor. Keep
 /// unwrapped angles and the supplied easing progress (including overshoot).
@@ -166,19 +209,10 @@ fn legacy_pivot_repairs(project: &ProjectV2) -> PivotRepairs {
                 let Some(to_frame) = source.tween.to_frame() else {
                     continue;
                 };
-                let occurrence = layer.placements[..si]
-                    .iter()
-                    .filter(|p| p.frame == source.frame && p.target == source.target)
-                    .count();
-                let Some((di, dest)) = layer
-                    .placements
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.frame == to_frame && p.target == source.target)
-                    .nth(occurrence)
-                else {
+                let Some(di) = destination_index(&layer.placements, si, to_frame) else {
                     continue;
                 };
+                let dest = &layer.placements[di];
                 if dest.pivot.is_some()
                     || (source.transform.rotation - dest.transform.rotation).abs() < 1.0e-5
                 {

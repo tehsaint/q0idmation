@@ -341,29 +341,18 @@ pub fn create_tweens_of_kind(
             }
 
             let mut placement_indices = Vec::new();
-            for (source_order, placement_idx) in source_indices.iter().copied().enumerate() {
+            for &placement_idx in &source_indices {
                 let source = &layer.placements[placement_idx];
                 if source.tween.to_frame().is_some() {
                     return Err(TweenCreateError::AlreadyTweened);
                 }
                 let destination_exists = match kind {
-                    TweenKind::Motion => {
-                        let occurrence = source_indices[..source_order]
-                            .iter()
-                            .filter(|candidate| {
-                                layer.placements[**candidate].target == source.target
-                            })
-                            .count();
-                        layer
-                            .placements
-                            .iter()
-                            .filter(|placement| {
-                                placement.frame == destination_frame
-                                    && placement.target == source.target
-                            })
-                            .nth(occurrence)
-                            .is_some()
-                    }
+                    TweenKind::Motion => q0s_format::motion_tween::destination_index(
+                        &layer.placements,
+                        placement_idx,
+                        destination_frame,
+                    )
+                    .is_some(),
                     TweenKind::Shape => {
                         is_shape(source.target)
                             && layer.placements.iter().any(|placement| {
@@ -438,22 +427,12 @@ pub fn create_tweens_of_kind(
                     .find(|(id, index, _)| *id == plan.layer_id && *index == placement_idx)
                     .and_then(|(_, _, pivot)| *pivot);
                 layer.placements[placement_idx].pivot = pivot;
-                let source = &layer.placements[placement_idx];
-                let occurrence = layer.placements[..placement_idx]
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.frame == source.frame && candidate.target == source.target
-                    })
-                    .count();
-                let target = source.target;
-                if let Some(destination) = layer
-                    .placements
-                    .iter_mut()
-                    .filter(|placement| {
-                        placement.frame == plan.destination_frame && placement.target == target
-                    })
-                    .nth(occurrence)
-                {
+                if let Some(index) = q0s_format::motion_tween::destination_index(
+                    &layer.placements,
+                    placement_idx,
+                    plan.destination_frame,
+                ) {
+                    let destination = &mut layer.placements[index];
                     if destination.pivot.is_none() {
                         destination.pivot = pivot;
                     }
@@ -1260,6 +1239,31 @@ mod tests {
             },
         ];
         project
+    }
+
+    #[test]
+    fn single_q0rg_swap_requires_unique_endpoints() {
+        use q0s_format::v2::Target;
+        let mut project = timeline_project();
+        let placements = &mut project.q0rgs[0].layers[0].placements;
+        placements[0].target = Target::Q0rg(2);
+        placements[1].target = Target::Q0rg(3);
+        let create = |p: &mut ProjectV2| {
+            create_tweens_for_selection(p, 1, TimelineSelection::single(1, 3), &[1])
+        };
+        for extra in [0, 1] {
+            let mut ambiguous = project.clone();
+            let placements = &mut ambiguous.q0rgs[0].layers[0].placements;
+            placements.push(placements[extra].clone());
+            let before = ambiguous.clone();
+            assert!(create(&mut ambiguous).is_err());
+            assert_eq!(ambiguous, before);
+        }
+        create(&mut project).unwrap();
+        let layer = &project.q0rgs[0].layers[0];
+        assert_eq!(crate::tween_tools::tween_destination(layer, 0), Some(1));
+        let active = crate::render::active_placements_at(layer, 3);
+        assert!((active[0].1.tx - 30.0).abs() < 1e-5);
     }
 
     #[test]
