@@ -4603,7 +4603,15 @@ fn active_placement_states_in(
                     let target = destinations
                         .get(&(to_frame, key.0, key.1))
                         .and_then(|indices| indices.get(source_occurrence))
-                        .and_then(|target_index| layer.placements.get(*target_index));
+                        .copied()
+                        .or_else(|| {
+                            crate::motion_tween::single_q0rg_destination(
+                                &layer.placements,
+                                placement,
+                                to_frame,
+                            )
+                        })
+                        .and_then(|target_index| layer.placements.get(target_index));
                     let denominator = f32::from(to_frame - keyframe);
                     let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
                     let t = placement.tween.easing().sample(raw_t);
@@ -6726,6 +6734,26 @@ mod resolver_tests {
     }
 
     #[test]
+    fn raster_resolver_single_q0rg_swap() {
+        let mut layer = Layer {
+            layer_id: 1,
+            timeline_frame_count: None,
+            name: "layer".into(),
+            explicit_keyframes: Vec::new(),
+            placements: vec![
+                placement(0, 1, 0.0, Tween::Linear { to_frame: 10 }),
+                placement(10, 2, 80.0, Tween::None),
+            ],
+        };
+        layer.placements[0].target = crate::v2::Target::Q0rg(1);
+        layer.placements[1].target = crate::v2::Target::Q0rg(2);
+        assert_eq!(active_placements_at(&layer, 5)[0].1.tx, 40.0);
+        assert_eq!(active_placements_at(&layer, 10)[0].0, 1);
+        layer.placements.push(layer.placements[1].clone());
+        assert_eq!(active_placements_at(&layer, 5)[0].1.tx, 0.0);
+    }
+
+    #[test]
     fn raster_resolver_keeps_duplicate_instances_and_tweens_by_order() {
         let layer = Layer {
             layer_id: 1,
@@ -6762,8 +6790,7 @@ mod resolver_tests {
             .collect();
         source_indices
             .iter()
-            .enumerate()
-            .map(|(source_order, index)| {
+            .map(|index| {
                 let placement = &layer.placements[*index];
                 let (transform, fx) = match placement.tween.to_frame() {
                     Some(to_frame)
@@ -6771,19 +6798,12 @@ mod resolver_tests {
                             && frame >= keyframe
                             && !placement.tween.is_shape() =>
                     {
-                        let occurrence = source_indices[..source_order]
-                            .iter()
-                            .filter(|candidate| {
-                                layer.placements[**candidate].target == placement.target
-                            })
-                            .count();
-                        let target = layer
-                            .placements
-                            .iter()
-                            .filter(|candidate| {
-                                candidate.frame == to_frame && candidate.target == placement.target
-                            })
-                            .nth(occurrence);
+                        let target = crate::motion_tween::destination_index(
+                            &layer.placements,
+                            *index,
+                            to_frame,
+                        )
+                        .map(|i| &layer.placements[i]);
                         let denominator = f32::from(to_frame - keyframe);
                         let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
                         let t = placement.tween.easing().sample(raw_t);
