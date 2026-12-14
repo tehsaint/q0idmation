@@ -270,7 +270,9 @@ impl ParticleSystem {
                     },
                 };
                 let position = anchor.place(particle.offset);
-                let [dx, dy] = crate::force::delta(fields, position, dt, true, |s| s.particles);
+                let [dx, dy] = crate::force::delta(fields, position, dt, true, |s| {
+                    s.particles && s.options.includes(self.emitter.force_group)
+                });
                 // A velocity is a vector: invert only the linear part.
                 let local = Follow {
                     point: [0.0; 2],

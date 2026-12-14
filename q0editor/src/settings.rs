@@ -2176,9 +2176,18 @@ impl OnlineChatSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuButtons {
+    Text,
+    Icons,
+    #[default]
+    Adaptive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub menu_buttons: MenuButtons,
     #[serde(default)]
     pub language: Language,
     pub theme: Theme,
@@ -2442,6 +2451,7 @@ impl Default for Settings {
             new_project_fps: default_new_project_fps(),
             new_project_frame_count: default_new_project_frame_count(),
             new_project_background: default_new_project_background(),
+            menu_buttons: MenuButtons::default(),
             physics_enabled: false,
             particles_enabled: false,
             light_enabled: false,

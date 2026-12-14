@@ -155,7 +155,8 @@ pub const Q1S_VERSION_OUTLINE_FX: u16 = 51;
 pub const Q1S_VERSION_WIDE_PLACEMENT_COUNTS: u16 = 52;
 /// v53: force layers and their simulation settings.
 pub const Q1S_VERSION_FORCE: u16 = 53;
-pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_FORCE;
+pub const Q1S_VERSION_FORCE_OPTIONS: u16 = 54;
+pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_FORCE_OPTIONS;
 /// A packed `.q1s`: not a body version but a container around one, as
 /// `.q0s` v42 is. After it come the body's own version and length, then the
 /// body, with packed paths, deflated. A tenth of the size or less for most
@@ -1821,6 +1822,37 @@ pub struct ForceSettings {
     pub particles: bool,
     /// Percentage of the radius over which acceleration fades to zero.
     pub falloff: u8,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub options: ForceOptions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ForceOptions {
+    /// Bit zero selects ungrouped objects. Bits 1..31 use physics group numbers.
+    pub groups: u32,
+    pub reverse: bool,
+    pub inner_percent: u8,
+    pub arc_degrees: u16,
+    /// Extra pulses on holds, in movie frames. Zero means keys only.
+    pub repeat: u16,
+}
+impl Default for ForceOptions {
+    fn default() -> Self {
+        Self {
+            groups: u32::MAX,
+            reverse: false,
+            inner_percent: 0,
+            arc_degrees: 360,
+            repeat: 0,
+        }
+    }
+}
+impl ForceOptions {
+    pub fn includes(self, group: u8) -> bool {
+        group <= crate::physics::MAX_COLLISION_GROUP && self.groups & (1u32 << group) != 0
+    }
 }
 
 impl ForceSettings {
@@ -1833,6 +1865,7 @@ impl ForceSettings {
             liquids: true,
             particles: true,
             falloff: 65,
+            options: Default::default(),
         }
     }
 }
@@ -4624,7 +4657,12 @@ pub fn validate(project: &ProjectV2) -> Result<(), Error> {
                 }
             }
             LayerKind::Force(settings) => {
-                if settings.falloff > 100 || metadata.raster || metadata.collapsed {
+                if settings.options.inner_percent > 99
+                    || !(1..=360).contains(&settings.options.arc_degrees)
+                    || settings.falloff > 100
+                    || metadata.raster
+                    || metadata.collapsed
+                {
                     return Err(Error::Validation("invalid force layer"));
                 }
             }
@@ -5155,7 +5193,9 @@ pub(crate) const BODY_FLAG_PACKED_PATHS: u16 = 1;
 
 /// `write`, optionally packing vector paths. Packed bodies are for .q0s.
 pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, Error> {
-    let version = if uses_force(project) {
+    let version = if uses_force_options(project) {
+        Q1S_VERSION_FORCE_OPTIONS
+    } else if uses_force(project) {
         Q1S_VERSION_FORCE
     } else if has_wide_placement_count(project) {
         Q1S_VERSION_WIDE_PLACEMENT_COUNTS
@@ -5438,6 +5478,7 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         && version != Q1S_VERSION_OUTLINE_FX
         && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
         && version != Q1S_VERSION_FORCE
+        && version != Q1S_VERSION_FORCE_OPTIONS
     {
         return Err(Error::UnsupportedVersion(version));
     }
@@ -5454,6 +5495,11 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
     if version < Q1S_VERSION_OUTLINE_FX && has_instance_outline(project) {
         return Err(Error::Validation(
             "legacy versions cannot store instance outlines",
+        ));
+    }
+    if version < Q1S_VERSION_FORCE_OPTIONS && uses_force_options(project) {
+        return Err(Error::Validation(
+            "legacy q1s versions cannot store force options",
         ));
     }
     if version < Q1S_VERSION_FORCE && uses_force(project) {
@@ -5915,6 +5961,13 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
                     | (u8::from(field.liquids) << 3)
                     | (u8::from(field.particles) << 4);
                 out.extend_from_slice(&[field.kind as u8, flags, field.falloff]);
+                if version >= Q1S_VERSION_FORCE_OPTIONS {
+                    let o = field.options;
+                    out.extend_from_slice(&o.groups.to_le_bytes());
+                    out.extend_from_slice(&[u8::from(o.reverse), o.inner_percent]);
+                    out.extend_from_slice(&o.arc_degrees.to_le_bytes());
+                    out.extend_from_slice(&o.repeat.to_le_bytes());
+                }
             }
             match value.parent_folder_id {
                 Some(parent_id) => {
@@ -6204,6 +6257,14 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
     }
     if version >= Q1S_VERSION_PARTICLES {
         crate::particles::write(&mut out, &project.runtime.particles)?;
+        if version >= Q1S_VERSION_FORCE_OPTIONS {
+            for emitter in &project.runtime.particles.emitters {
+                if emitter.force_group > crate::physics::MAX_COLLISION_GROUP {
+                    return Err(Error::Validation("invalid particle group"));
+                }
+                out.push(emitter.force_group);
+            }
+        }
         crate::lighting::write(&mut out, &project.runtime.lighting)?;
     }
     if version >= Q1S_VERSION_THREE_D {
@@ -6234,6 +6295,19 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
 }
 
 /// Whether any camera ends before its scene does.
+fn uses_force_options(project: &ProjectV2) -> bool {
+    project
+        .layer_metadata
+        .values()
+        .any(|m| matches!(m.kind,LayerKind::Force(s) if s.options!=ForceOptions::default()))
+        || project
+            .runtime
+            .particles
+            .emitters
+            .iter()
+            .any(|e| e.force_group != 1)
+}
+
 fn uses_force(project: &ProjectV2) -> bool {
     project
         .layer_metadata
@@ -7880,7 +7954,8 @@ pub(crate) fn is_known_version(version: u16) -> bool {
         && version != Q1S_VERSION_LAYER_FX
         && version != Q1S_VERSION_OUTLINE_FX
         && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
-        && version != Q1S_VERSION_FORCE)
+        && version != Q1S_VERSION_FORCE
+        && version != Q1S_VERSION_FORCE_OPTIONS)
 }
 
 /// Parse a project body after a six-byte wrapper header without copying the
@@ -7976,6 +8051,21 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
                         liquids: flags & 8 != 0,
                         particles: flags & 16 != 0,
                         falloff: c.read_u8()?,
+                        options: if version >= Q1S_VERSION_FORCE_OPTIONS {
+                            ForceOptions {
+                                groups: c.read_u32()?,
+                                reverse: match c.read_u8()? {
+                                    0 => false,
+                                    1 => true,
+                                    _ => return Err(Error::Validation("invalid force reversal")),
+                                },
+                                inner_percent: c.read_u8()?,
+                                arc_degrees: c.read_u16()?,
+                                repeat: c.read_u16()?,
+                            }
+                        } else {
+                            Default::default()
+                        },
                     })
                 }
                 _ => return Err(Error::Validation("invalid layer metadata kind")),
@@ -8346,6 +8436,14 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
     }
     if version >= Q1S_VERSION_PARTICLES {
         runtime.particles = crate::particles::read(&mut c)?;
+        if version >= Q1S_VERSION_FORCE_OPTIONS {
+            for emitter in &mut runtime.particles.emitters {
+                emitter.force_group = c.read_u8()?;
+                if emitter.force_group > crate::physics::MAX_COLLISION_GROUP {
+                    return Err(Error::Validation("invalid particle group"));
+                }
+            }
+        }
         // The first particle builds wrote no lighting block.
         if c.remaining() > 0 {
             runtime.lighting = crate::lighting::read(&mut c)?;

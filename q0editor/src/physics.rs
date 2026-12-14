@@ -4024,6 +4024,43 @@ mod tests {
     }
 
     #[test]
+    fn force_multiple_groups_filter_bodies_and_liquid() {
+        use q0s_format::v2::{ForceKind, ForceSettings, LayerKey, LayerKind};
+        let mut field = placed(0, 0, 200., 150.);
+        field.transform.sy = 2.;
+        let mut p = project(vec![
+            layer(1, vec![placed(1, 0, 60., 50.)]),
+            layer(2, vec![placed(2, 0, 150., 50.)]),
+            layer(3, vec![placed(3, 0, 240., 50.)]),
+            layer(4, vec![field]),
+        ]);
+        p.runtime.physics.scenes.push(scene(5));
+        for n in 1..=3 {
+            let mut b = PhysicsBody::new(1, n);
+            b.group = n as u8;
+            p.runtime.physics.bodies.push(b);
+        }
+        let mut liquid = PhysicsLiquid::new(1, 1, [150., 160., 80., 45.]);
+        liquid.group = 2;
+        p.runtime.physics.liquids.push(liquid);
+        let mut s = ForceSettings::new(ForceKind::Wind);
+        s.global = true;
+        s.options.groups = (1 << 1) | (1 << 3);
+        p.layer_metadata
+            .entry(LayerKey::new(1, 4))
+            .or_default()
+            .kind = LayerKind::Force(s);
+        let sim = simulate(&p, 1).unwrap();
+        for (i, track) in sim.tracks.iter().enumerate() {
+            let dx = track.poses[5].center[0] - track.poses[0].center[0];
+            assert_eq!(dx > 15., i != 1);
+        }
+        p.runtime.physics.liquids[0].group = 3;
+        let selected = simulate(&p, 1).unwrap();
+        assert!(selected.liquids[0].frames[5][0][0] > sim.liquids[0].frames[5][0][0] + 15.);
+    }
+
+    #[test]
     fn force_wind_drives_physics_liquid_and_baked_keys() {
         use q0s_format::v2::{ForceKind, ForceSettings, LayerKey, LayerKind};
         let mut field = placed(0, 0, 200.0, 150.0);

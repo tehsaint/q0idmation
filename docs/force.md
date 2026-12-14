@@ -2,7 +2,11 @@
 
 turn on **settings → extra tools → physics editor**. open **force** next to
 physics and choose a preset. each click creates a separate teal timeline row
-at the playhead. pick a row in the window if fields overlap.
+at the playhead. search the force list by name or type and click a row to select its layer.
+this also lets you pick a field when several centres overlap.
+
+under **settings → general → extra tools → toolbar**, choose **text only**,
+**icons only** or **adaptive**. adaptive hides labels in narrow windows.
 
 | preset | default behavior |
 | --- | --- |
@@ -32,18 +36,37 @@ at the playhead. pick a row in the window if fields overlap.
 
 **continuous** applies acceleration in pixels per second squared on every
 frame, including holds. **pulse on keys** applies a velocity change in pixels
-per second on entering a filled key. a pulse does not repeat during solver
+per second on entering a filled key. **repeat every** adds another kick every
+n movie frames after that key. use zero for keys only. pulses do not repeat during solver
 substeps or while a live game holds the same frame. the resulting movement
 first appears on the next frame. choose continuous for an animated outward
 push between explosion keys.
 
-**pro** adds numeric coordinates, whole-scene reach, edge fade and separate
-switches for bodies, liquid and particles. position, radius, direction and
-strength belong to keys. timing mode, reach mode, fade and target switches
-belong to the entire layer. fields add together, including with physics
+## choosing targets
+
+both modes let you switch bodies and ropes, liquid and particles on or off.
+**collision groups** filters those targets again. for example, right-click 2
+to select only group 2, then click 5 to add group 5. **all**, **none** and
+**invert** change the entire set. group 0 includes ungrouped objects.
+the filter leaves physical contacts between bodies unchanged.
+
+bodies, ropes and liquid use their existing physics groups. assign a
+**force group** in particles for each emitter. it defaults to 1. older
+fields start with every group selected.
+
+## shaping a field
+
+**simple** includes quick directions, reverse, local or whole-scene reach,
+edge fade, pulse interval and target filters. **pro** also has precise
+coordinates and lets you cut out a hollow centre and restrict the field
+to a sector. aim the sector using the direction handle. reverse changes
+the force direction while keeping the affected area in place.
+
+position, radius, direction and strength belong to keys. timing, region
+settings and target filters belong to the entire layer. fields add together, including with physics
 world gravity. set world gravity to zero to control it entirely with keys.
 
 hide the layer to mute it. lock it to keep it active while preventing edits.
-closing the force window hides the handles. force projects use q1s v53,
-including inside q0s. projects without force layers keep their existing
-version selection.
+closing the force window hides the handles. the original force settings use q1s v53. custom group masks,
+emitter groups and the new field options require v54, including inside q0s.
+keep a copy of your project if you also use an older build.

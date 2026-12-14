@@ -541,6 +541,11 @@ fn render_contents(app: &mut EditorApp, ui: &mut Ui) {
         .show(ui, |ui| {
             let mut emitter = emitter.clone();
             let mut edit = Edit::default();
+            ui.horizontal(|ui| {
+                ui.label("Force group")
+                    .on_hover_text("Select this group on a force layer to affect these particles.");
+                crate::physics::group_number(ui, &mut edit, &mut emitter.force_group);
+            });
             match mode {
                 RigMode::Simple => render_emitter_simple(app, ui, &mut edit, &mut emitter, dim),
                 RigMode::Pro => match app.session.particles.page {
@@ -857,6 +862,7 @@ fn v(value: f32, variance: f32) -> Varied {
 fn reset(e: &mut ParticleEmitter) {
     let kept = e.clone();
     *e = ParticleEmitter::new(kept.q0rg_id, kept.emitter_id, kept.position);
+    e.force_group = kept.force_group;
     e.name = kept.name;
     e.start_frame = kept.start_frame;
     e.end_frame = kept.end_frame;
@@ -2188,7 +2194,20 @@ pub fn handle_stage(
     let [cx, cy] = emitter_centre_from_anchor(&emitter, anchor);
     let centre = view.stage_to_screen(Vec2::new(cx, cy));
     let near = |screen: egui::Pos2| screen.distance(centre) <= 10.0;
-    if response.drag_started_by(egui::PointerButton::Primary) {
+    let primary = egui::PointerButton::Primary;
+    if response.is_pointer_button_down_on()
+        && !response.dragged()
+        && response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(near)
+    {
+        return true;
+    }
+    if response.clicked_by(primary) && response.interact_pointer_pos().is_some_and(near) {
+        return true;
+    }
+    if response.drag_started_by(primary) {
         let press = response
             .ctx
             .input(|input| input.pointer.press_origin())
@@ -2201,9 +2220,9 @@ pub fn handle_stage(
                 press: view.screen_to_stage(press),
                 centre: [cx, cy],
             });
-            return true;
+        } else {
+            return false;
         }
-        return false;
     }
     let Some(drag) = app.session.particles.drag else {
         if response.hover_pos().is_some_and(near) {
@@ -2211,11 +2230,16 @@ pub fn handle_stage(
         }
         return false;
     };
-    if response.drag_stopped() || !response.dragged() {
+    let released = response.drag_stopped_by(primary);
+    if !response.dragged_by(primary) && !released {
         app.session.particles.drag = None;
         return true;
     }
-    if let Some(cursor) = cursor {
+    if let Some(cursor) = cursor.or_else(|| {
+        response
+            .interact_pointer_pos()
+            .map(|p| view.screen_to_stage(p))
+    }) {
         let centre = [
             drag.centre[0] + cursor.x - drag.press.x,
             drag.centre[1] + cursor.y - drag.press.y,
@@ -2241,6 +2265,9 @@ pub fn handle_stage(
                 app.state.mark_dirty();
             }
         }
+    }
+    if released {
+        app.session.particles.drag = None;
     }
     true
 }

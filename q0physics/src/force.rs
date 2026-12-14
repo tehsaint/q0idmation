@@ -6,6 +6,7 @@ pub struct Field {
     pub settings: ForceSettings,
     pub pose: Transform2D,
     direction: [f32; 2],
+    cone_cos: f32,
 }
 
 impl Field {
@@ -14,6 +15,9 @@ impl Field {
             settings,
             pose,
             direction: [pose.rotation.cos(), pose.rotation.sin()],
+            cone_cos: (f32::from(settings.options.arc_degrees) * 0.5)
+                .to_radians()
+                .cos(),
         }
     }
 
@@ -48,9 +52,18 @@ impl Field {
             };
         let (x, y) = (point[0] - self.pose.tx, point[1] - self.pose.ty);
         let distance = (x * x + y * y).sqrt();
+        let o = self.settings.options;
+        if o.reverse {
+            amount = -amount;
+        }
+        if o.arc_degrees < 360
+            && x * self.direction[0] + y * self.direction[1] < distance * self.cone_cos
+        {
+            return [0.; 2];
+        }
         if !self.settings.global {
             let radius = self.radius();
-            if distance >= radius {
+            if distance >= radius || distance < radius * f32::from(o.inner_percent) * 0.01 {
                 return [0.0; 2];
             }
             if self.settings.falloff > 0 {
@@ -86,7 +99,10 @@ pub fn fields_at(project: &ProjectV2, owner: u16, frame: u16, entered: bool) -> 
                 continue;
             }
             if let Some((i, field)) = Field::on_layer(layer, settings, frame) {
-                if !settings.impulse || (entered && layer.placements[i].frame == frame) {
+                let age = frame.saturating_sub(layer.placements[i].frame);
+                let repeat = settings.options.repeat;
+                if !settings.impulse || (entered && (age == 0 || (repeat > 0 && age % repeat == 0)))
+                {
                     fields.push(field);
                 }
             }
@@ -116,6 +132,24 @@ pub(crate) fn delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn force_sector_hollow_reverse() {
+        let mut s = ForceSettings::new(ForceKind::Wind);
+        s.options.inner_percent = 20;
+        s.options.arc_degrees = 60;
+        s.options.reverse = true;
+        let f = Field::new(
+            s,
+            Transform2D {
+                sy: 2.,
+                ..Transform2D::IDENTITY
+            },
+        );
+        assert_eq!(f.sample([10., 0.], 1., true), [0.; 2]);
+        assert_eq!(f.sample([0., 30.], 1., true), [0.; 2]);
+        assert_eq!(f.sample([30., 0.], 1., true), [-1000., 0.]);
+    }
+
     #[test]
     fn force_local_fade_rotated_wind_radial_and_impulse() {
         let mut cfg = ForceSettings::new(ForceKind::Wind);

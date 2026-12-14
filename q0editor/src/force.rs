@@ -17,6 +17,7 @@ pub const COLOR: Color32 = Color32::from_rgb(48, 201, 184);
 pub struct ForceSession {
     pub open: bool,
     pro: bool,
+    filter: String,
     drag: Option<Drag>,
     editing: Option<(u16, u16, u16)>,
 }
@@ -171,6 +172,7 @@ fn add(app: &mut EditorApp, kind: ForceKind, existing: Option<u16>) -> Result<()
         }],
     );
     app.state.mark_dirty();
+    app.session.force.filter.clear();
     select(app, id);
     app.session.status =
         "drag the centre to move the force, or key and tween it on the timeline".into();
@@ -232,7 +234,7 @@ pub fn render_window(app: &mut EditorApp, ctx: &Context) {
     let mut open = true;
     crate::dialog::Dialog::new("Force")
         .open(&mut open)
-        .default_size([342.0, 490.0])
+        .default_size([385.0, 660.0])
         .default_pos(ctx.screen_rect().right_top() + vec2(-720.0, 80.0))
         .max_height((ctx.screen_rect().height() - 100.0).max(240.0))
         .resizable(true)
@@ -313,6 +315,125 @@ fn preset(ui: &mut Ui, kind: ForceKind, width: f32) -> egui::Response {
         })
 }
 
+fn group_mask(ui: &mut Ui, groups: &mut u32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Collision groups");
+        ui.weak(format!("{} / 32", groups.count_ones()));
+        if ui.small_button("All").clicked() {
+            *groups = u32::MAX;
+        }
+        if ui.small_button("None").clicked() {
+            *groups = 0;
+        }
+        if ui.small_button("Invert").clicked() {
+            *groups = !*groups;
+        }
+    });
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4., 4.);
+        let width = ((ui.available_width() - 28.) / 8.).floor().clamp(29., 46.);
+        ui.horizontal_wrapped(|ui| {
+            for n in 0..=q0s_format::physics::MAX_COLLISION_GROUP {
+                let bit = 1u32 << n;
+                let active = *groups & bit != 0;
+                let response = ui.add_sized(
+                    [width, 24.],
+                    egui::Button::new(n.to_string()).selected(active),
+                );
+                let color = crate::physics::group_color(n);
+                let r = response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(r.left_bottom() + vec2(3., -4.), vec2(width - 6., 3.)),
+                    1.,
+                    if active {
+                        color
+                    } else {
+                        color.gamma_multiply(0.2)
+                    },
+                );
+                if response.secondary_clicked() {
+                    *groups = bit;
+                }
+                if response
+                    .on_hover_text(if n == 0 {
+                        "Ungrouped objects, including ropes set to None. Right-click to solo."
+                            .into()
+                    } else {
+                        format!("Group {n}. Right-click to solo.")
+                    })
+                    .clicked()
+                {
+                    *groups ^= bit;
+                }
+            }
+        });
+    });
+    if *groups == 0 {
+        ui.weak("No groups selected. This field is muted.");
+    }
+}
+
+fn layer_controls(ui: &mut Ui, cfg: &mut ForceSettings, pro: bool) {
+    ui.separator();
+    crate::ui::section_header(ui, "Whole layer");
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut cfg.impulse, false, "Continuous");
+        ui.selectable_value(&mut cfg.impulse, true, "Pulse on keys");
+        ui.checkbox(&mut cfg.options.reverse, "Reverse");
+    });
+    if cfg.impulse {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Repeat every");
+            ui.add(
+                egui::DragValue::new(&mut cfg.options.repeat)
+                    .clamp_range(0..=65535)
+                    .suffix(" frames"),
+            );
+            ui.weak("0 = keys only");
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut cfg.global, false, "Local");
+        ui.selectable_value(&mut cfg.global, true, "Entire scene");
+    });
+    if !cfg.global {
+        ui.add(
+            egui::Slider::new(&mut cfg.falloff, 0..=100)
+                .text("Edge fade")
+                .suffix("%"),
+        );
+        if pro || cfg.options.inner_percent > 0 {
+            ui.add(
+                egui::Slider::new(&mut cfg.options.inner_percent, 0..=99)
+                    .text("Hollow centre")
+                    .suffix("%"),
+            );
+        }
+    }
+    if pro || cfg.options.arc_degrees < 360 {
+        ui.add(
+            egui::Slider::new(&mut cfg.options.arc_degrees, 1..=360)
+                .text("Sector")
+                .suffix(" deg"),
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut cfg.bodies, "Bodies & ropes");
+        ui.checkbox(&mut cfg.liquids, "Liquid");
+        ui.checkbox(&mut cfg.particles, "Particles");
+    });
+    group_mask(ui, &mut cfg.options.groups);
+    if pro {
+        if ui
+            .small_button("Reset layer settings")
+            .on_hover_text("Keep keyframes and motion tweens")
+            .clicked()
+        {
+            *cfg = ForceSettings::new(cfg.kind);
+        }
+    }
+}
+
 fn contents(app: &mut EditorApp, ui: &mut Ui) {
     let q = app.session.current_q0rg_id;
     let frame = app.session.current_frame;
@@ -381,16 +502,70 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
         return;
     }
     ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        for (id, label, _) in &rows {
-            if ui
-                .selectable_label(*id == app.session.current_layer_id, label)
-                .clicked()
-            {
-                select(app, *id);
-            }
-        }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.session.force.filter)
+                .hint_text("Search forces")
+                .desired_width((ui.available_width() * 0.62).max(60.)),
+        );
+        ui.weak(format!("{} forces", rows.len()));
     });
+    let filter = app.session.force.filter.trim().to_lowercase();
+    egui::ScrollArea::vertical()
+        .id_source("force_list")
+        .max_height(160.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let mut shown = false;
+            for (id, label, cfg) in rows.iter().rev() {
+                if !label.to_lowercase().contains(&filter)
+                    && !name(cfg.kind).to_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                shown = true;
+                ui.push_id(*id, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+                        glyph(ui.painter(), r, cfg.kind, ui.visuals().text_color());
+                        let active = app.session.current_layer_id == *id;
+                        let shown = app.state.project.layer_is_visible(q, *id);
+                        let locked = app.state.project.layer_is_locked(q, *id);
+                        let info = if !shown {
+                            "hidden"
+                        } else if locked {
+                            "locked"
+                        } else if cfg.impulse {
+                            "pulse"
+                        } else {
+                            "continuous"
+                        };
+                        let title = format!("{label} / {info}");
+                        // Allocate the actual themed button first. A guessed
+                        // text width feeds any overflow back into the next frame.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!locked, egui::Button::new("Remove").small())
+                                .clicked()
+                            {
+                                app.queue(Action::DeleteLayer(q, *id));
+                            }
+                            let width = ui.available_width();
+                            let response = ui.add_sized(
+                                [width, 23.],
+                                egui::SelectableLabel::new(active, &title),
+                            );
+                            if response.on_hover_text(&title).clicked() {
+                                select(app, *id);
+                            }
+                        });
+                    })
+                });
+            }
+            if !shown {
+                ui.weak("No matching forces");
+            }
+        });
     let id = app.session.current_layer_id;
     let Some(&(_, _, mut cfg)) = rows.iter().find(|r| r.0 == id) else {
         ui.weak("Select a force above or on the stage.");
@@ -407,11 +582,14 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
         .0;
     let Some((i, field)) = Field::on_layer(layer, cfg, frame) else {
         ui.weak("No force on this frame.");
+        let previous = cfg;
         if ui.button("Add force key here").clicked() {
             if let Err(e) = add(app, cfg.kind, Some(id)) {
                 app.session.status = e;
             }
         }
+        layer_controls(ui, &mut cfg, app.session.force.pro);
+        store_options(app, id, previous, cfg);
         return;
     };
     let source = &layer.placements[i];
@@ -466,7 +644,7 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
     {
         pose.sx = radius / 100.0;
     }
-    if directional(cfg.kind)
+    if (directional(cfg.kind) || cfg.options.arc_degrees < 360)
         && ui
             .add(
                 egui::DragValue::new(&mut degrees)
@@ -478,40 +656,48 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
     {
         pose.rotation = degrees.to_radians();
     }
+    if directional(cfg.kind) || cfg.options.arc_degrees < 360 {
+        ui.horizontal_wrapped(|ui| {
+            for (label, angle) in [
+                ("Right", 0_f32),
+                ("Down", 90.),
+                ("Left", 180.),
+                ("Up", -90.),
+            ] {
+                if ui.small_button(label).clicked() {
+                    pose.rotation = angle.to_radians();
+                }
+            }
+        });
+    }
     if pro {
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut pose.tx).speed(0.5).prefix("X  "));
             ui.add(egui::DragValue::new(&mut pose.ty).speed(0.5).prefix("Y  "));
         });
     }
-    ui.separator();
-    ui.strong("Whole layer");
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut cfg.impulse, false, "Continuous");
-        ui.selectable_value(&mut cfg.impulse, true, "Pulse on keys");
-    });
-    ui.weak(if cfg.impulse {
-        "One kick on each filled key. Holds stay quiet."
-    } else {
-        "Acts every frame until a blank key (F7)."
-    });
-    if pro {
-        ui.checkbox(&mut cfg.global, "Entire scene");
-        if !cfg.global {
-            ui.add(
-                egui::Slider::new(&mut cfg.falloff, 0..=100)
-                    .text("Edge fade")
-                    .suffix("%"),
-            );
+    layer_controls(ui, &mut cfg, pro);
+    let snapshot = store_options(app, id, field.settings, cfg);
+    if pose != field.pose {
+        if let Some(index) = key(app, id, snapshot) {
+            set_pose(app, id, index, pose);
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut cfg.bodies, "Bodies");
-            ui.checkbox(&mut cfg.liquids, "Liquid");
-            ui.checkbox(&mut cfg.particles, "Particles");
-        });
+        app.session.force.editing = Some((q, id, frame));
+    } else if in_span {
+        crate::easing::render_tween_properties(app, ui, q, id, i, tween);
     }
+}
+
+fn store_options(
+    app: &mut EditorApp,
+    id: u16,
+    previous: ForceSettings,
+    cfg: ForceSettings,
+) -> bool {
+    let q = app.session.current_q0rg_id;
+    let frame = app.session.current_frame;
     let snapshot = app.session.force.editing != Some((q, id, frame));
-    if cfg != field.settings {
+    if cfg != previous {
         if snapshot {
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
@@ -525,14 +711,7 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
         app.state.mark_dirty();
         app.session.force.editing = Some((q, id, frame));
     }
-    if pose != field.pose {
-        if let Some(index) = key(app, id, snapshot) {
-            set_pose(app, id, index, pose);
-        }
-        app.session.force.editing = Some((q, id, frame));
-    } else if in_span {
-        crate::easing::render_tween_properties(app, ui, q, id, i, tween);
-    }
+    snapshot && cfg == previous
 }
 
 fn directional(kind: ForceKind) -> bool {
@@ -550,7 +729,8 @@ fn handles(view: &StageView, f: Field) -> Handles {
     let centre = view.stage_to_screen(Vec2::new(pose.tx, pose.ty));
     let (sin, cos) = pose.rotation.sin_cos();
     let along = view.stage_to_screen(Vec2::new(pose.tx + cos, pose.ty + sin)) - centre;
-    let aim = directional(f.settings.kind).then(|| centre + along.normalized() * 64.0);
+    let aim = (directional(f.settings.kind) || f.settings.options.arc_degrees < 360)
+        .then(|| centre + along.normalized() * 64.0);
     let radius = (!f.settings.global).then(|| {
         let (x, y) = if aim.is_some() {
             (sin, -cos)
@@ -638,10 +818,12 @@ pub fn paint_stage_overlay(app: &EditorApp, p: &Painter, view: &StageView) {
         };
         let c = h.centre;
         if selected {
+            let options = f.settings.options;
+            let arc = f32::from(options.arc_degrees).to_radians();
             if let Some(handle) = h.radius {
                 // Sample the actual local circle, including in-place nonuniform transforms.
                 let point = |i: usize, scale: f32| {
-                    let angle = i as f32 * std::f32::consts::TAU / 96.0;
+                    let angle = f.pose.rotation + (i as f32 / 96.0 - 0.5) * arc;
                     view.stage_to_screen(Vec2::new(
                         f.pose.tx + f.radius() * scale * angle.cos(),
                         f.pose.ty + f.radius() * scale * angle.sin(),
@@ -653,8 +835,20 @@ pub fn paint_stage_overlay(app: &EditorApp, p: &Painter, view: &StageView) {
                     Stroke::new(3.5_f32, Color32::from_black_alpha(115)),
                 ));
                 p.add(egui::Shape::line(ring, stroke(Grip::Radius)));
+                let hole = f32::from(options.inner_percent) * 0.01;
+                if hole > 0.0 {
+                    p.add(egui::Shape::line(
+                        (0..=96).map(|i| point(i, hole)).collect(),
+                        stroke(Grip::Radius),
+                    ));
+                }
+                if options.arc_degrees < 360 {
+                    for i in [0, 96] {
+                        p.line_segment([point(i, hole), point(i, 1.)], stroke(Grip::Radius));
+                    }
+                }
                 let inner = 1.0 - f32::from(f.settings.falloff) * 0.01;
-                if inner > 0.0 && inner < 1.0 {
+                if inner > hole && inner < 1.0 {
                     for i in (0..96).step_by(3) {
                         p.line_segment(
                             [point(i, inner), point(i + 1, inner)],
@@ -673,10 +867,30 @@ pub fn paint_stage_overlay(app: &EditorApp, p: &Painter, view: &StageView) {
                     stroke(Grip::Radius),
                 );
             }
+            if f.settings.global && options.arc_degrees < 360 {
+                for angle in [f.pose.rotation - arc * 0.5, f.pose.rotation + arc * 0.5] {
+                    let end = view.stage_to_screen(Vec2::new(
+                        f.pose.tx + angle.cos(),
+                        f.pose.ty + angle.sin(),
+                    ));
+                    p.line_segment(
+                        [
+                            c,
+                            c + (end - c).normalized() * p.clip_rect().size().length(),
+                        ],
+                        Stroke::new(1.4_f32, accent),
+                    );
+                }
+            }
             if let Some(aim) = h.aim {
                 let d = (aim - c).normalized();
-                p.arrow(c + d * 14.0, d * 50.0, Stroke::new(5.0_f32, ink));
-                p.arrow(c + d * 14.0, d * 50.0, stroke(Grip::Aim));
+                let (start, delta) = if options.reverse && directional(f.settings.kind) {
+                    (aim, -d * 50.)
+                } else {
+                    (c + d * 14., d * 50.)
+                };
+                p.arrow(start, delta, Stroke::new(5.0_f32, ink));
+                p.arrow(start, delta, stroke(Grip::Aim));
                 p.circle(aim, 5.0, ink, stroke(Grip::Aim));
             } else {
                 for i in 0..8 {
@@ -686,6 +900,7 @@ pub fn paint_stage_overlay(app: &EditorApp, p: &Painter, view: &StageView) {
                         ForceKind::Vortex => (v * 30.0, vec2(-v.y, v.x) * 16.0),
                         _ => (v * 20.0, v * 18.0),
                     };
+                    let (a, b) = if options.reverse { (a + b, -b) } else { (a, b) };
                     p.arrow(c + a, b, Stroke::new(3.6_f32, ink));
                     p.arrow(c + a, b, Stroke::new(1.65_f32, accent));
                 }
@@ -748,6 +963,17 @@ pub fn handle_stage(
     let primary = egui::PointerButton::Primary;
     let q = app.session.current_q0rg_id;
     let frame = app.session.current_frame;
+    // Select starts a marquee before egui reports drag_started. Reserve a
+    // handle press immediately, without creating an undo step for a click.
+    if response.is_pointer_button_down_on()
+        && !response.dragged()
+        && response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| hit(app, view, p).is_some())
+    {
+        return true;
+    }
     if response.drag_started_by(primary) || response.clicked_by(primary) {
         app.session.force.drag = None;
         let Some(origin) = response
@@ -928,6 +1154,43 @@ mod tests {
     }
 
     #[test]
+    fn force_and_emitter_reserve_slow_drags_before_marquee() {
+        for emitter in [false, true] {
+            let mut app = editor(ForceKind::Wind);
+            let ctx = Context::default();
+            app.session.current_tool = crate::state::Tool::Select;
+            if emitter {
+                app.session.force.open = false;
+                app.settings.particles_enabled = true;
+                app.session.particles.open = true;
+                app.session.particles.selected = Some(1);
+                app.state.project.runtime.particles.emitters.push(
+                    q0s_format::particles::ParticleEmitter::new(1, 1, [200., 150.]),
+                );
+            }
+            for (x, b) in [
+                (200., None),
+                (200., Some(true)),
+                (204., None),
+                (210., None),
+                (230., Some(false)),
+            ] {
+                pointer(&mut app, &ctx, pos2(x, 150.), b);
+                assert!(
+                    matches!(app.session.tool_state, crate::state::ToolState::Idle),
+                    "emitter={emitter}, x={x}"
+                );
+            }
+            let x = if emitter {
+                app.state.project.runtime.particles.emitters[0].position[0]
+            } else {
+                fields_at(&app.state.project, 1, 0, true)[0].pose.tx
+            };
+            assert_eq!(x, 230.);
+        }
+    }
+
+    #[test]
     fn force_drag_f6_tween_easing_and_save() {
         let mut app = editor(ForceKind::Wind);
         let ctx = Context::default();
@@ -1077,6 +1340,14 @@ mod tests {
         };
         let wind = sample(p);
         let mut cfg = ForceSettings::new(ForceKind::Wind);
+        cfg.options.groups = (1 << 3) | (1 << 31);
+        p.layer_metadata
+            .get_mut(&LayerKey::new(1, id))
+            .unwrap()
+            .kind = LayerKind::Force(cfg);
+        assert!(wind > sample(p) + 0.5);
+        p.runtime.particles.emitters[0].force_group = 31;
+        assert_eq!(wind, sample(p));
         cfg.particles = false;
         p.layer_metadata
             .get_mut(&LayerKey::new(1, id))
@@ -1089,6 +1360,32 @@ mod tests {
                 .is_none()
         );
         assert_eq!(*p, before);
+    }
+
+    #[test]
+    fn force_advanced_options_round_trip_and_repeat() {
+        let mut app = editor(ForceKind::Explosion);
+        let p = &mut app.state.project;
+        let key = LayerKey::new(1, app.session.current_layer_id);
+        let mut cfg = ForceSettings::new(ForceKind::Explosion);
+        cfg.options = q0s_format::v2::ForceOptions {
+            groups: 0x80000009,
+            reverse: true,
+            repeat: 4,
+            inner_percent: 27,
+            arc_degrees: 90,
+        };
+        p.layer_metadata.get_mut(&key).unwrap().kind = LayerKind::Force(cfg);
+        let mut e = q0s_format::particles::ParticleEmitter::new(1, 1, [200., 150.]);
+        e.force_group = 31;
+        p.runtime.particles.emitters.push(e);
+        let bytes = q0s_format::write_q0s_v2(p).unwrap();
+        let restored = q0s_format::parse_q0s_v2(&bytes).unwrap();
+        assert_eq!(restored.runtime.particles.emitters[0].force_group, 31);
+        assert_eq!(restored.layer_metadata[&key].kind, LayerKind::Force(cfg));
+        assert!(fields_at(&restored, 1, 3, true).is_empty());
+        assert_eq!(fields_at(&restored, 1, 4, true).len(), 1);
+        assert!(fields_at(&restored, 1, 4, false).is_empty());
     }
 
     #[test]

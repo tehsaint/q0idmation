@@ -68,7 +68,7 @@ impl Page {
     fn keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "physics particles light lights extra tools vsync vertical sync display stutter refresh restart fps frame rate counter frames per second performance lag"
+                "toolbar text icons adaptive force physics particles light lights extra tools vsync vertical sync display stutter refresh restart fps frame rate counter frames per second performance lag"
             }
             Self::Appearance => {
                 "theme colour color palette preset q7s gradient canvas photo stage border background onion tint syntax accent dark light window cursor cursors pointer mouse arrow animated animation wrap number drag blender squash stretch subselect library preview checkerboard checker interface ui size scale zoom resolution dpi bigger smaller font typeface typography flash classic retro studio bevel chrome toolbar timeline workspace looks matte drafting grid cinema aurora blueprint pixel arcade swiss glass cyber hud animator desk broadcast nle tab trim rulers"
@@ -370,6 +370,30 @@ fn general(app: &mut EditorApp, ui: &mut Ui) {
         "Extra tools",
         "Bigger features that stay out of sight until you turn them on.",
     );
+    use crate::settings::MenuButtons;
+    let old = app.settings.menu_buttons;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Toolbar");
+        ui.selectable_value(
+            &mut app.settings.menu_buttons,
+            MenuButtons::Text,
+            "Text only",
+        );
+        ui.selectable_value(
+            &mut app.settings.menu_buttons,
+            MenuButtons::Icons,
+            "Icons only",
+        );
+        ui.selectable_value(
+            &mut app.settings.menu_buttons,
+            MenuButtons::Adaptive,
+            "Adaptive",
+        )
+        .on_hover_text("Show labels with icons when the window has room");
+    });
+    if app.settings.menu_buttons != old {
+        save_or_report(app, "toolbar style");
+    }
     if toggle_row(
         ui,
         "Physics editor",

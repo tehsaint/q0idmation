@@ -18875,7 +18875,15 @@ mod tests {
         app.settings.physics_enabled = false;
         app.handle(&ctx, Action::ToggleForce);
         assert!(!app.session.force.open);
-        for (width, enabled) in [(1600.0, false), (1600.0, true), (900.0, true)] {
+        use crate::settings::MenuButtons::*;
+        for (width, enabled, mode, labels) in [
+            (1600.0, false, Adaptive, false),
+            (1600., true, Adaptive, true),
+            (900., true, Adaptive, false),
+            (1600., true, Icons, false),
+            (900., true, Text, true),
+        ] {
+            app.settings.menu_buttons = mode;
             app.settings.physics_enabled = enabled;
             let output = ctx.run(
                 egui::RawInput {
@@ -18902,7 +18910,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 text.iter().any(|(s, _, _)| *s == "Force"),
-                enabled && width > 1000.0,
+                labels,
                 "{text:?}"
             );
             assert!(

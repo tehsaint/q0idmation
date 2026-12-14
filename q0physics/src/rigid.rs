@@ -500,6 +500,7 @@ impl World {
             BodyKind::Animated => RigidBodyBuilder::kinematic_position_based(),
         }
         .translation(Vector::new(x, y))
+        .user_data(u128::from(body.group))
         .rotation(start.pose.angle);
         let collider = start
             .geometry
@@ -579,6 +580,7 @@ impl World {
                         from_point[1] + (to_point[1] - from_point[1]) * t,
                     ];
                     let body = RigidBodyBuilder::dynamic()
+                        .user_data(u128::from(link.group))
                         .translation(Vector::new(at[0], at[1]))
                         .lock_rotations()
                         .linear_damping(self.air_drag + link.damping * 2.0);
@@ -1069,7 +1071,7 @@ impl World {
                         [pos.x, pos.y],
                         self.substep_dt,
                         substep == 1,
-                        |s| s.bodies,
+                        |s| s.bodies && s.options.includes(body.user_data as u8),
                     );
                     if x != 0.0 || y != 0.0 {
                         let v = body.linvel();

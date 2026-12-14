@@ -219,6 +219,9 @@ impl ParticleLook {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParticleEmitter {
+    /// Which force layers can affect this emitter's particles.
+    #[cfg_attr(feature = "serde", serde(default = "default_force_group"))]
+    pub force_group: u8,
     pub q0rg_id: u16,
     pub emitter_id: u16,
     /// How q0lang calls it.
@@ -319,11 +322,16 @@ pub struct ParticleEmitter {
     pub layer_id: Option<u16>,
 }
 
+fn default_force_group() -> u8 {
+    1
+}
+
 impl ParticleEmitter {
     pub fn new(q0rg_id: u16, emitter_id: u16, position: [f32; 2]) -> Self {
         Self {
             q0rg_id,
             emitter_id,
+            force_group: default_force_group(),
             name: format!("emitter{emitter_id}"),
             start_frame: 0,
             end_frame: 47,
@@ -395,6 +403,7 @@ impl ParticleEmitter {
     }
 
     pub fn sanitize(&mut self) {
+        self.force_group = self.force_group.min(crate::physics::MAX_COLLISION_GROUP);
         const FAR: f32 = 100_000.0;
         if self.end_frame < self.start_frame {
             std::mem::swap(&mut self.start_frame, &mut self.end_frame);

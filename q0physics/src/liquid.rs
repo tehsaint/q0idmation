@@ -266,7 +266,9 @@ impl Liquid {
             gravity[1] * self.params.gravity_scale,
         ];
         for (position, velocity) in self.positions.iter().zip(&mut self.velocities) {
-            let [dx, dy] = crate::force::delta(fields, *position, dt, first, |s| s.liquids);
+            let [dx, dy] = crate::force::delta(fields, *position, dt, first, |s| {
+                s.liquids && s.options.includes(self.params.group)
+            });
             velocity[0] += dx;
             velocity[1] += dy;
             velocity[0] += gravity[0] * dt;

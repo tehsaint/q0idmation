@@ -1488,12 +1488,13 @@ pub(crate) fn persist(app: &mut EditorApp, ctx: &Context) {
     app.workspace_layout = workspace;
 }
 
-pub(crate) fn render_menu(app: &mut EditorApp, ui: &mut Ui) {
+pub(crate) fn render_menu(app: &mut EditorApp, ui: &mut Ui, compact: bool) {
+    let icon = app.settings.menu_buttons != crate::settings::MenuButtons::Text;
     let mut workspace = std::mem::take(&mut app.workspace_layout);
     let mut label = egui::text::LayoutJob::default();
     label.append(
-        "Layout",
-        18.0,
+        if compact { " " } else { "Layout" },
+        if icon { 18.0 } else { 0.0 },
         egui::TextFormat {
             font_id: egui::TextStyle::Button.resolve(ui.style()),
             color: ui.visuals().text_color(),
@@ -1553,15 +1554,20 @@ pub(crate) fn render_menu(app: &mut EditorApp, ui: &mut Ui) {
         ui.separator();
         ui.weak("Drag panel tabs to rearrange the workspace");
     });
-    crate::ui::paint_icon(
-        ui.painter(),
-        egui::Rect::from_center_size(
-            layout_menu.response.rect.left_center() + egui::vec2(10.0, 0.0),
-            egui::vec2(14.0, 14.0),
-        ),
-        crate::ui::Icon::Layout,
-        ui.visuals().text_color(),
-    );
+    if icon {
+        crate::ui::paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                layout_menu.response.rect.left_center() + egui::vec2(10.0, 0.0),
+                egui::vec2(14.0, 14.0),
+            ),
+            crate::ui::Icon::Layout,
+            ui.visuals().text_color(),
+        );
+    }
+    if compact {
+        layout_menu.response.on_hover_text("Layout");
+    }
     app.workspace_layout = workspace;
 }
 
