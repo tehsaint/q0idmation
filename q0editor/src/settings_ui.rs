@@ -163,11 +163,6 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
             d.remove::<String>(search_id);
         }
     });
-    crate::ui::hidden_palette_note(
-        ctx,
-        app.session.show_settings,
-        app.settings.theme.accent.to_color32(),
-    );
 }
 
 fn paint_nav_backdrop(ui: &Ui, rect: Rect) {
@@ -1165,15 +1160,12 @@ fn canvas_photo(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
 }
 
 fn color_row(ui: &mut Ui, label: &str, target: &mut ColorRgb) {
-    let (name, _) = row(ui, label, "", |ui| {
+    row(ui, label, "", |ui| {
         let mut c = [target.r, target.g, target.b];
         if crate::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
             *target = ColorRgb::new(c[0], c[1], c[2]);
         }
     });
-    if label == "Window stroke" {
-        crate::ui::hidden_palette_note_trigger(ui, &name);
-    }
 }
 
 fn drawing(app: &mut EditorApp, ui: &mut Ui) {
