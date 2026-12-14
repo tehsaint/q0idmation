@@ -835,7 +835,7 @@ pub(crate) struct Q0langDocument {
 }
 
 /// Said when a room layer this editor may only watch refuses a timeline edit.
-const ROOM_READ_ONLY: &str = "you can only watch that layer in this room";
+const ROOM_READ_ONLY: &str = "You are not allowed to edit this layer.";
 
 enum DocumentKind {
     Project {

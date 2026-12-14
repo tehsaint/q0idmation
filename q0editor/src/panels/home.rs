@@ -214,7 +214,7 @@ fn quick_start(app: &mut EditorApp, ui: &mut Ui) {
         ui.label(RichText::new("Start from a size").size(15.0).strong());
         ui.label(
             RichText::new(format!(
-                "{} fps, {} frames: change them under More options",
+                "Currently your settings are {} fps, {} frames, but you can change them in Custom.",
                 app.settings.new_project_fps, app.settings.new_project_frame_count
             ))
             .small()
@@ -246,7 +246,7 @@ fn quick_start(app: &mut EditorApp, ui: &mut Ui) {
         let (name, w, h) = QUICK_SIZES
             .get(index)
             .copied()
-            .unwrap_or(("More options…", 0, 0));
+            .unwrap_or(("Custom..", 0, 0));
         let response = ui
             .interact(rect, ui.id().with(("home_quick", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -323,7 +323,7 @@ fn quick_start(app: &mut EditorApp, ui: &mut Ui) {
             pos2(text_left, drawn.center().y + 10.0),
             Align2::LEFT_CENTER,
             if custom {
-                "Choose everything".to_string()
+                "Custom Properties".to_string()
             } else {
                 format!("{w} × {h}")
             },
