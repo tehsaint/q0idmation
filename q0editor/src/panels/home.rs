@@ -14,7 +14,8 @@ use crate::release_feed::{
 };
 
 /// Stage sizes a project can start from in one click: name, width, height.
-pub(crate) const QUICK_SIZES: [(&str, u16, u16); 5] = [
+pub(crate) const QUICK_SIZES: [(&str, u16, u16); 6] = [
+    ("Standard", 640, 360),
     ("Classic", 640, 480),
     ("HD", 1280, 720),
     ("Full HD", 1920, 1080),

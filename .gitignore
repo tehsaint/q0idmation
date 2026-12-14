@@ -12,4 +12,5 @@
 /android/player/src/main/jniLibs/
 /android/local.properties
 __pycache__/
+/.vs/
 *.pyc

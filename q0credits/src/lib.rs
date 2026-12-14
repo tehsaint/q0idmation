@@ -23,8 +23,8 @@ pub struct Palette {
 }
 
 pub const GLORIOUS_MESSAGE: &str = "thanks to our glorious contributers! you guys keep Q0E alive.";
-pub const CONTRIBUTORS: [&str; 6] = [
-    "Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain",
+pub const CONTRIBUTORS: [&str; 7] = [
+    "Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain", "azenolith"
 ];
 
 /// How the "q0" mark looks this frame, for a host that plays with it.
@@ -562,7 +562,7 @@ mod tests {
     fn contributors_match_the_public_credits() {
         assert_eq!(
             CONTRIBUTORS,
-            ["Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain"]
+            ["Walibite", "ykenomad", "PoBoi", "XENON", "Dodonse", "AerAgain", "azenolith"]
         );
         assert_eq!(
             CONTRIBUTORS.iter().copied().collect::<HashSet<_>>().len(),
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(
             mark.size(),
             vec2(MARK, MARK),
-            "the mark answers knocks where it stands"
+            "we can be bees, mark."
         );
     }
 }
