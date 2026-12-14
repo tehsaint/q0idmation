@@ -29,8 +29,15 @@ under **settings → general → extra tools → toolbar**, choose **text only**
    inside the span splits it into two tweens.
 4. turn on physics or particles preview and scrub. use f7 to stop the field
    at a blank key. to resume after a blank, use **add force key here**.
-5. bake in physics or particles for ordinary animation playback and exports.
+5. in force, use **bake physics** for bodies and liquid, or **bake particles**
+   for emitters. these commands use the same range, selection and spacing as
+   the corresponding physics or particles window. all visible fields contribute.
+   undo reverses each bake. for ordinary animation playback and exports,
    rebake after changes. live q0player simulations use the fields directly.
+
+to turn the field motion itself into editable keys, select a continuous
+tween and use **bake tween**. each intermediate frame keeps its eased pose.
+pulse layers keep their original keys to avoid triggering extra impulses.
 
 ## timing and scope
 
@@ -45,9 +52,11 @@ push between explosion keys.
 ## choosing targets
 
 both modes let you switch bodies and ropes, liquid and particles on or off.
-**collision groups** filters those targets again. for example, right-click 2
-to select only group 2, then click 5 to add group 5. **all**, **none** and
-**invert** change the entire set. group 0 includes ungrouped objects.
+**collision groups** starts with all groups enabled. type a number or use
+the arrows. choose **use only** for the first group and **+ add** for each
+additional group. click a numbered chip to remove it or right-click to
+keep only that group. **all**, **clear** and **invert** operate on the set.
+group 0 includes ungrouped objects.
 the filter leaves physical contacts between bodies unchanged.
 
 bodies, ropes and liquid use their existing physics groups. assign a

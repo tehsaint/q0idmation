@@ -807,7 +807,7 @@ fn report(app: &mut EditorApp, message: String) {
     app.session.particles.message = message;
 }
 
-fn bake_into_project(app: &mut EditorApp, q0rg_id: u16) {
+pub(crate) fn bake_into_project(app: &mut EditorApp, q0rg_id: u16) {
     let only = app
         .session
         .particles

@@ -18,6 +18,7 @@ pub struct ForceSession {
     pub open: bool,
     pro: bool,
     filter: String,
+    bake_message: String,
     drag: Option<Drag>,
     editing: Option<(u16, u16, u16)>,
 }
@@ -315,61 +316,238 @@ fn preset(ui: &mut Ui, kind: ForceKind, width: f32) -> egui::Response {
         })
 }
 
+fn add_group(groups: &mut u32, n: u8) {
+    if *groups == u32::MAX {
+        *groups = 0;
+    }
+    *groups |= 1u32 << n;
+}
+
+/// The dark rim and the small baseline shadow keep each group readable
+/// independently of the theme's rectangular button style.
+fn group_chip(ui: &mut Ui, n: u8) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(vec2(47., 26.), egui::Sense::click());
+    let label = n.to_string();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, format!("Remove group {n}"))
+    });
+    let tint = crate::physics::group_color(n);
+    let rim = Color32::from_rgb(21, 26, 32);
+    let face = crate::ui::blend(rim, tint, if response.hovered() { 0.5 } else { 0.26 });
+    let p = ui.painter();
+    let rect = r.shrink(1.).translate(vec2(
+        0.,
+        if response.is_pointer_button_down_on() {
+            1.
+        } else {
+            0.
+        },
+    ));
+    p.rect_filled(rect.translate(vec2(0., 1.5)), 9., rim);
+    p.rect(
+        rect,
+        9.,
+        face,
+        Stroke::new(
+            1.3_f32,
+            if response.hovered() {
+                Color32::WHITE
+            } else {
+                tint
+            },
+        ),
+    );
+    let at = rect.center() + vec2(-6., 0.);
+    p.text(
+        at,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.),
+        Color32::WHITE,
+    );
+    let x = rect.right_center() - vec2(10., 0.);
+    for d in [vec2(3., 3.), vec2(3., -3.)] {
+        p.line_segment([x - d, x + d], Stroke::new(1.5_f32, Color32::WHITE));
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "Remove group {n}. Right-click to keep only this group."
+        ))
+}
+
 fn group_mask(ui: &mut Ui, groups: &mut u32) {
+    const MAX: u8 = q0s_format::physics::MAX_COLLISION_GROUP;
+    let id = ui.make_persistent_id("force_group_number");
+    let mut number = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(1);
+    ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.strong("Collision groups");
         ui.weak(format!("{} / 32", groups.count_ones()));
         if ui.small_button("All").clicked() {
             *groups = u32::MAX;
         }
-        if ui.small_button("None").clicked() {
+        if ui.small_button("Clear").clicked() {
             *groups = 0;
         }
         if ui.small_button("Invert").clicked() {
             *groups = !*groups;
         }
     });
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4., 4.);
-        let width = ((ui.available_width() - 28.) / 8.).floor().clamp(29., 46.);
-        ui.horizontal_wrapped(|ui| {
-            for n in 0..=q0s_format::physics::MAX_COLLISION_GROUP {
-                let bit = 1u32 << n;
-                let active = *groups & bit != 0;
-                let response = ui.add_sized(
-                    [width, 24.],
-                    egui::Button::new(n.to_string()).selected(active),
-                );
-                let color = crate::physics::group_color(n);
-                let r = response.rect;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(r.left_bottom() + vec2(3., -4.), vec2(width - 6., 3.)),
-                    1.,
-                    if active {
-                        color
-                    } else {
-                        color.gamma_multiply(0.2)
-                    },
-                );
-                if response.secondary_clicked() {
-                    *groups = bit;
-                }
-                if response
-                    .on_hover_text(if n == 0 {
-                        "Ungrouped objects, including ropes set to None. Right-click to solo."
-                            .into()
-                    } else {
-                        format!("Group {n}. Right-click to solo.")
-                    })
-                    .clicked()
-                {
-                    *groups ^= bit;
-                }
-            }
-        });
+    ui.horizontal_wrapped(|ui| {
+        if crate::ui::sized_icon_button(ui, crate::ui::Icon::Previous, "Previous group", 26.)
+            .clicked()
+        {
+            number = number.checked_sub(1).unwrap_or(MAX);
+        }
+        let entry = ui.add_sized(
+            [48., 26.],
+            egui::DragValue::new(&mut number)
+                .clamp_range(0..=MAX)
+                .speed(0.15),
+        );
+        if crate::ui::sized_icon_button(ui, crate::ui::Icon::Next, "Next group", 26.).clicked() {
+            number = (number + 1) % 32;
+        }
+        let all = *groups == u32::MAX;
+        let exists = !all && *groups & (1u32 << number) != 0;
+        let button = egui::Button::new(if all {
+            "Use only"
+        } else if exists {
+            "Added"
+        } else {
+            "+ Add"
+        })
+        .rounding(8.)
+        .min_size(vec2(76., 26.));
+        if ui.add_enabled(!exists, button).clicked()
+            || (entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        {
+            add_group(groups, number);
+            number = (1..=32)
+                .map(|step| (number + step) % 32)
+                .find(|n| *groups & (1u32 << *n) == 0)
+                .unwrap_or(number);
+        }
+        if number == 0 {
+            ui.weak("Ungrouped");
+        }
     });
-    if *groups == 0 {
-        ui.weak("No groups selected. This field is muted.");
+    ui.data_mut(|d| d.insert_temp(id, number));
+    let fill = ui.visuals().extreme_bg_color;
+    egui::Frame::none()
+        .inner_margin(7.)
+        .rounding(9.)
+        .fill(fill)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5., 5.);
+                match *groups {
+                    0 => {
+                        ui.weak("No groups selected. This field is muted.");
+                    }
+                    u32::MAX => {
+                        ui.label("All groups");
+                        ui.weak("including ungrouped objects");
+                    }
+                    mask => {
+                        for n in 0..=MAX {
+                            let bit = 1u32 << n;
+                            if mask & bit == 0 {
+                                continue;
+                            }
+                            let response = group_chip(ui, n);
+                            if response.clicked() {
+                                *groups &= !bit;
+                            }
+                            if response.secondary_clicked() {
+                                *groups = bit;
+                            }
+                        }
+                    }
+                }
+            });
+        });
+}
+
+/// Sample the original span before changing it. Extra keys on a pulse
+/// layer would trigger extra impulses, so only expand continuous fields.
+fn bake_tween(app: &mut EditorApp, id: u16, index: usize) -> Option<usize> {
+    let q = app.session.current_q0rg_id;
+    let project = &app.state.project;
+    let (layer, cfg) = layers(project, q).find(|(l, _)| l.layer_id == id)?;
+    if cfg.impulse || project.layer_is_locked(q, id) || !project.layer_is_visible(q, id) {
+        return None;
+    }
+    let source = layer.placements.get(index)?;
+    let end = source.tween.to_frame()?;
+    if !source.tween.is_motion() || end <= source.frame.saturating_add(1) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    let timeline = q0s_format::raster::LayerTimeline::new(layer);
+    for frame in source.frame + 1..end {
+        let sample = q0s_format::raster::active_placement_states_with(layer, frame, &timeline)
+            .into_iter()
+            .find(|s| s.index == index)?;
+        keys.push(Placement {
+            frame,
+            transform: sample.transform,
+            fx: sample.fx,
+            tween: Tween::None,
+            ..source.clone()
+        });
+    }
+    let count = keys.len();
+    app.history
+        .snapshot_layers_with_session(project, &app.session, &[(q, id)], &[]);
+    let layer = app
+        .state
+        .project
+        .q0rgs
+        .iter_mut()
+        .find(|s| s.q0rg_id == q)?
+        .layers
+        .iter_mut()
+        .find(|l| l.layer_id == id)?;
+    layer.placements[index].tween = Tween::None;
+    layer.placements.extend(keys);
+    layer.placements.sort_by_key(|p| p.frame);
+    app.mark_timeline_render_dirty();
+    Some(count)
+}
+
+fn bake_controls(app: &mut EditorApp, ui: &mut Ui, q: u16) {
+    let physics = app.session.physics.bake_options();
+    let particles = &app.session.particles;
+    let one_emitter = particles.only_selected && particles.selected.is_some();
+    let body_label = if physics.only.is_some() {
+        "Bake selected body"
+    } else {
+        "Bake physics"
+    };
+    let emitter_label = if one_emitter {
+        "Bake selected emitter"
+    } else {
+        "Bake particles"
+    };
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(body_label)
+            .on_hover_text("Bake bodies and liquid using the Physics range and key spacing. Includes all visible forces.")
+            .clicked(){
+            crate::physics::bake_into_project(app,q);
+            app.session.force.bake_message=app.session.physics.message.clone();
+        }
+        if ui.button(emitter_label)
+            .on_hover_text("Bake particles over their emitter ranges with all visible forces.")
+            .clicked(){
+            crate::particles::bake_into_project(app,q);
+            app.session.force.bake_message=app.session.particles.message.clone();
+        }
+    });
+    if !app.session.force.bake_message.is_empty() {
+        ui.small(&app.session.force.bake_message);
     }
 }
 
@@ -473,6 +651,7 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
             }
         }
     });
+    bake_controls(app, ui, q);
     ui.separator();
     ui.strong("Add force layer");
     let width = ((ui.available_width() - 16.0) / 5.0)
@@ -551,9 +730,34 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
                                 app.queue(Action::DeleteLayer(q, *id));
                             }
                             let width = ui.available_width();
-                            let response = ui.add_sized(
-                                [width, 23.],
-                                egui::SelectableLabel::new(active, &title),
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(width, 23.), egui::Sense::click());
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::WidgetType::Button, active, &title)
+                            });
+                            if active || response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    6.,
+                                    COLOR.gamma_multiply(if active { 0.25 } else { 0.1 }),
+                                );
+                            }
+                            if active {
+                                ui.painter().rect_filled(
+                                    Rect::from_center_size(
+                                        rect.left_center() + vec2(3., 0.),
+                                        vec2(3., 15.),
+                                    ),
+                                    1.5,
+                                    COLOR,
+                                );
+                            }
+                            crate::ui::clipped_label(
+                                ui.painter(),
+                                rect.shrink2(vec2(8., 0.)),
+                                &title,
+                                egui::FontId::proportional(12.),
+                                ui.visuals().text_color(),
                             );
                             if response.on_hover_text(&title).clicked() {
                                 select(app, *id);
@@ -594,14 +798,20 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
     };
     let source = &layer.placements[i];
     let tween = source.tween;
-    let keyed = source.frame == frame;
+    let source_frame = source.frame;
+    let keyed = source_frame == frame;
     let in_span = tween.to_frame().is_some_and(|f| frame < f);
     let pro = app.session.force.pro;
     let mut pose = field.pose;
     let mut strength = field.strength();
     let mut radius = field.radius();
     let mut degrees = pose.rotation.to_degrees();
-    ui.horizontal(|ui| {
+    let mut expand = false;
+    let can_bake = !cfg.impulse
+        && tween
+            .to_frame()
+            .is_some_and(|end| end > source_frame.saturating_add(1));
+    ui.horizontal_wrapped(|ui| {
         ui.strong(format!("Frame {}", u32::from(frame) + 1));
         ui.weak(if keyed {
             "Key"
@@ -613,10 +823,22 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
         if ui.button("Key  F6").clicked() {
             app.queue(Action::InsertKeyframe);
         }
+        if in_span {
+            expand = ui.add_enabled(can_bake,egui::Button::new("Bake tween"))
+                .on_disabled_hover_text("Needs a continuous tween with intermediate frames. Extra keys would retrigger pulses.")
+                .on_hover_text("Replace this force tween with one editable key per frame").clicked();
+        }
         if !keyed && !in_span && ui.button("Motion tween").clicked() {
             app.queue(Action::CreateMotionTween);
         }
     });
+    if expand {
+        if let Some(count) = bake_tween(app, id, i) {
+            app.session.force.bake_message =
+                format!("Added {count} force keys. Undo restores the tween.");
+        }
+        return;
+    }
     ui.label(
         "Drag the centre to move, Ctrl-drag vertically for strength. Shift locks an axis or snaps direction to 15 degrees.",
     );
@@ -1292,6 +1514,109 @@ mod tests {
         let locked = app.state.project.clone();
         drag(&mut app, &ctx, pos2(200., 150.), pos2(100., 150.));
         assert_eq!(app.state.project, locked);
+    }
+
+    #[test]
+    fn force_group_picker_adds_only_requested_groups() {
+        let mut groups = u32::MAX;
+        for n in [1, 5, 5, 31, 0] {
+            add_group(&mut groups, n);
+        }
+        assert_eq!(groups, 0x80000023);
+    }
+
+    #[test]
+    fn force_bake_tween_samples_easing_and_undo() {
+        let mut app = editor(ForceKind::Wind);
+        let ctx = Context::default();
+        let id = app.session.current_layer_id;
+        app.session.current_frame = 8;
+        app.handle(&ctx, Action::InsertKeyframe);
+        let layer = app.state.project.q0rgs[0].layers.last_mut().unwrap();
+        layer.placements[1].transform.tx = 330.;
+        layer.placements[1].transform.sy = 2.5;
+        layer.placements[0].tween = Tween::Eased {
+            to_frame: 8,
+            easing: q0s_format::v2::Easing::Preset {
+                family: q0s_format::v2::EasingFamily::Sine,
+                mode: q0s_format::v2::EasingMode::In,
+            },
+        };
+        let before = app.state.project.clone();
+        assert_eq!(bake_tween(&mut app, id, 0), Some(7));
+        for frame in 0..=8 {
+            assert_eq!(
+                fields_at(&before, 1, frame, true)[0].pose,
+                fields_at(&app.state.project, 1, frame, true)[0].pose
+            );
+        }
+        q0s_format::v2::write(&app.state.project).unwrap();
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, before);
+    }
+
+    #[test]
+    fn force_bake_buttons_work_without_opening_other_windows() {
+        use q0s_format::physics::{PhysicsLiquid, PhysicsScene};
+        for label in ["Bake particles", "Bake physics"] {
+            let mut app = editor(ForceKind::Wind);
+            let mut emitter = q0s_format::particles::ParticleEmitter::new(1, 1, [200., 150.]);
+            emitter.burst = 3;
+            emitter.end_frame = 4;
+            let runtime = &mut app.state.project.runtime;
+            runtime.particles.emitters.push(emitter);
+            let mut scene = PhysicsScene::new(1);
+            scene.end_frame = 4;
+            runtime.physics.scenes.push(scene);
+            runtime
+                .physics
+                .liquids
+                .push(PhysicsLiquid::new(1, 1, [150., 100., 60., 40.]));
+            let ctx = Context::default();
+            let before = app.state.project.clone();
+            let mut draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| bake_controls(&mut app, ui, 1));
+                    },
+                )
+            };
+            let output = draw(vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            assert!(
+                app.session.force.bake_message.starts_with("Baked"),
+                "{}",
+                app.session.force.bake_message
+            );
+            assert!(app.state.project.q0rgs[0].layers.len() > before.q0rgs[0].layers.len());
+            app.handle(&ctx, Action::Undo);
+            assert_eq!(app.state.project, before);
+        }
     }
 
     #[test]

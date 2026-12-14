@@ -1452,6 +1452,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 };
                 let row_rect =
                     Rect::from_min_size(pos2(rect.min.x, row_y), vec2(rect.width(), row_h()));
+                let force = matches!(metadata.kind, q0s_format::v2::LayerKind::Force(_));
                 let is_current_layer = layer.layer_id == app.session.current_layer_id;
                 let is_selected_layer = layer_selection_contains(
                     app.session.timeline_layer_selection,
@@ -1488,11 +1489,22 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 let current = look::fade(ui.ctx(), row_look, is_current_layer, 0.18);
                 let hovered =
                     look::fade(ui.ctx(), row_look.with("hover"), hover_row == Some(li), 0.1);
-                let accent = theme.accent.to_color32();
-                let force = matches!(metadata.kind, q0s_format::v2::LayerKind::Force(_));
-                let zebra = if force { look::mix(zebra, crate::force::COLOR, 0.16) } else { zebra };
+                let accent = if force {crate::force::COLOR} else {theme.accent.to_color32()};
+                let selected =
+                    look::fade(ui.ctx(), row_look.with("selected"), is_selected_layer, 0.14);
+                let emphasis=current.max(selected*0.8);
                 let lit = look::mix(zebra, accent, 0.07 * hovered);
-                if current > 0.0 {
+                if force {
+                    label_painter.rect_filled(label_rect,0.,zebra);
+                    let band=label_rect.shrink2(vec2(1.5,1.));
+                    label_painter.add(crate::ui::gradient_shape(ui.ctx(),band,4.,[
+                        look::mix(lit,accent,0.19+0.29*emphasis),
+                        look::mix(lit,accent,0.06+0.11*emphasis),
+                    ]));
+                    if emphasis>0.01 {
+                        label_painter.rect_stroke(band,4.,Stroke::new(1.0_f32,accent.gamma_multiply(0.7*emphasis)));
+                    }
+                } else if current > 0.0 {
                     label_painter.add(crate::ui::gradient_shape(
                         ui.ctx(),
                         label_rect,
@@ -1505,9 +1517,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 } else {
                     label_painter.rect_filled(label_rect, 0.0, lit);
                 }
-                let selected =
-                    look::fade(ui.ctx(), row_look.with("selected"), is_selected_layer, 0.14);
-                if selected > 0.01 {
+                if !force && selected > 0.01 {
                     let band = label_rect.shrink2(vec2(1.5, 1.5));
                     label_painter.rect_filled(band, 3.0, accent.gamma_multiply(0.2 * selected));
                     label_painter.rect_stroke(
@@ -1533,8 +1543,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     vec2(13.0, 13.0),
                 );
                 if force {
-                    label_painter.rect_filled(Rect::from_min_size(label_rect.min, vec2(3.0, label_rect.height())), 0.0, crate::force::COLOR);
-                    crate::ui::paint_icon(&label_painter, icon_rect.expand(1.0), crate::ui::Icon::Force, theme.text.to_color32());
+                    let icon=icon_rect.translate(vec2(1.,0.));
+                    label_painter.circle_filled(icon.center(),8.0,accent.gamma_multiply(emphasis));
+                    let ink=look::mix(theme.text.to_color32(),Color32::from_rgb(10,42,45),emphasis);
+                    crate::ui::paint_icon(&label_painter,icon,crate::ui::Icon::Force,ink);
                 } else if metadata.raster && metadata.kind == q0s_format::v2::LayerKind::Normal {
                     crate::raster::ui::paint_layer_icon(
                         &label_painter,
@@ -1963,8 +1975,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     .position(|id| *id == app.session.current_layer_id)
                     .map(|index| (layer_top(index), layer_height(index)))
             };
+            let force_current=!on_camera && matches!(app.state.project.layer_metadata(q0rg_id,app.session.current_layer_id).kind,q0s_format::v2::LayerKind::Force(_));
+            let row_accent=if force_current {crate::force::COLOR} else {timeline_selection_color(&theme)};
             if let Some((mark_top, mark_height)) = marked {
-                let accent = theme.accent.to_color32();
+                let accent = row_accent;
                 let mark_id = egui::Id::new(("timeline_current_mark", q0rg_id));
                 let top = look::glide(ui.ctx(), mark_id.with("top"), mark_top, 0.16);
                 let height = look::glide(ui.ctx(), mark_id.with("height"), mark_height, 0.16);
@@ -1972,8 +1986,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     pos2(rect.min.x + 1.5, layer_rows_y + top + 3.0),
                     vec2(3.0, (height - 6.0).max(2.0)),
                 );
-                label_painter.rect_filled(mark.expand(1.5), 3.0, accent.gamma_multiply(0.22));
-                label_painter.rect_filled(mark, 1.5, accent);
+                if !force_current {
+                    label_painter.rect_filled(mark.expand(1.5), 3.0, accent.gamma_multiply(0.22));
+                    label_painter.rect_filled(mark, 1.5, accent);
+                }
                 if !on_camera && !folder_layer_ids.contains(&app.session.current_layer_id) {
                     let frame = look::glide(
                         ui.ctx(),
@@ -2280,7 +2296,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             );
             draw_timeline_selection(
                 &painter,
-                &theme,
+                row_accent,
                 app.session.timeline_selection,
                 &layer_ids,
                 frame_base_x,
@@ -2291,7 +2307,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 if *selected_q0rg == q0rg_id {
                     draw_timeline_cell_selection(
                         &painter,
-                        &theme,
+                        row_accent,
                         cells,
                         &layer_ids,
                         frame_base_x,
@@ -6251,7 +6267,7 @@ fn timeline_cell_at_with_label_width(
 
 fn draw_timeline_selection(
     painter: &egui::Painter,
-    theme: &Theme,
+    accent: Color32,
     selection: Option<TimelineSelection>,
     layer_ids: &[u16],
     base_x: f32,
@@ -6266,7 +6282,6 @@ fn draw_timeline_selection(
     else {
         return;
     };
-    let accent = timeline_selection_color(theme);
     let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 54);
     let stroke = Stroke::new(1.2_f32, accent);
 
@@ -6287,14 +6302,13 @@ fn draw_timeline_selection(
 
 fn draw_timeline_cell_selection(
     painter: &egui::Painter,
-    theme: &Theme,
+    accent: Color32,
     cells: &[(u16, u16)],
     layer_ids: &[u16],
     base_x: f32,
     first_row_y: f32,
     frame_count: u16,
 ) {
-    let accent = timeline_selection_color(theme);
     let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
     let stroke = Stroke::new(1.25_f32, accent);
     for &(layer_id, frame) in cells {

@@ -1989,7 +1989,7 @@ fn report(app: &mut EditorApp, message: String) {
     app.session.physics.message = message;
 }
 
-fn bake_into_project(app: &mut EditorApp, q0rg_id: u16) {
+pub(crate) fn bake_into_project(app: &mut EditorApp, q0rg_id: u16) {
     let options = app.session.physics.bake_options();
     let before = app.state.project.clone();
     let result = simulate(&app.state.project, q0rg_id).and_then(|simulation| {
