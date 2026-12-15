@@ -1,3 +1,4 @@
+pub(crate) mod animation_preview;
 pub mod home;
 pub mod library;
 pub mod menu;

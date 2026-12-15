@@ -46,6 +46,7 @@ pub(crate) struct Dialog<'open> {
     resizable: bool,
     scroll: [bool; 2],
     margin: Option<Margin>,
+    live_content: bool,
 }
 
 impl<'open> Dialog<'open> {
@@ -63,6 +64,7 @@ impl<'open> Dialog<'open> {
             resizable: true,
             scroll: [false, false],
             margin: None,
+            live_content: false,
         }
     }
 
@@ -81,6 +83,13 @@ impl<'open> Dialog<'open> {
     /// Whether the title strip offers to roll the window up to just itself.
     pub(crate) fn collapsible(mut self, collapsible: bool) -> Self {
         self.collapsible = collapsible;
+        self
+    }
+
+    /// GPU callbacks use absolute coordinates and cannot be scaled or
+    /// included in the window snapshot used for the close animation.
+    pub(crate) fn live_content(mut self) -> Self {
+        self.live_content = true;
         self
     }
 
@@ -181,6 +190,7 @@ impl<'open> Dialog<'open> {
             resizable,
             scroll,
             margin,
+            live_content,
         } = self;
         let collapsed_id = id.with("dialog_collapsed");
         let open_size_id = id.with("dialog_open_size");
@@ -202,7 +212,7 @@ impl<'open> Dialog<'open> {
         if matches!(open.as_deref(), Some(false)) {
             return None;
         }
-        let appear = appear_progress(ctx, id);
+        let appear = if live_content { 1.0 } else { appear_progress(ctx, id) };
         let style = ctx.style();
         let mut frame = egui::Frame::window(&style).inner_margin(Margin::ZERO);
         if appear < 1.0 {
@@ -304,7 +314,9 @@ impl<'open> Dialog<'open> {
         if let Some(shown) = &response {
             let layer = shown.response.layer_id;
             let rect = shown.response.rect;
-            remember(ctx, id, layer, rect);
+            if !live_content {
+                remember(ctx, id, layer, rect);
+            }
             if appear < 1.0 {
                 let scale = egui::lerp(OPEN_SCALE..=1.0, appear);
                 ctx.transform_layer_shapes(layer, scale_about(rect.center(), scale));

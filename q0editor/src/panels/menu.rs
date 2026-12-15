@@ -681,9 +681,7 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
                 .selectable_label(app.session.show_animation_preview, "Animation Preview")
                 .clicked()
             {
-                app.session.show_animation_preview = !app.session.show_animation_preview;
-                app.session.animation_preview_frame = app.session.current_frame;
-                app.session.animation_preview_tick = std::time::Instant::now();
+                super::animation_preview::toggle(app, ui.ctx());
                 ui.close_menu();
             }
             if shortcut_button(

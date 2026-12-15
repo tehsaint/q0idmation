@@ -477,7 +477,7 @@ pub struct EditorApp {
     /// What Discord shows about this editor.
     pub(crate) discord: crate::discord::Presence,
     pub textures: TextureCache,
-    pub(crate) animation_preview_textures: TextureCache,
+    pub(crate) animation_preview: panels::animation_preview::Preview,
     pub(crate) fast_preview: crate::fast_preview::FastPreview,
     /// Timed recovery snapshots of unsaved documents and crash recovery.
     pub(crate) autosave: crate::autosave::Autosave,
@@ -486,7 +486,6 @@ pub struct EditorApp {
     /// Project revision at which drawings were last matched to their
     /// keyframe's shape tween, per document tab.
     shape_tweens_checked: Option<(Option<u64>, u64)>,
-    pub(crate) animation_preview_revision: Option<(u64, u64)>,
     /// Persistent theme, drawing, and script-editor settings.
     /// `<config>/q0editor/settings.json`.
     pub settings: crate::settings::Settings,
@@ -1712,12 +1711,11 @@ impl Default for EditorApp {
             online: crate::online::Online::default(),
             discord: crate::discord::Presence::default(),
             textures: TextureCache::default(),
-            animation_preview_textures: TextureCache::default(),
+            animation_preview: Default::default(),
             fast_preview: crate::fast_preview::FastPreview::default(),
             autosave: crate::autosave::Autosave::default(),
             shape_tween_continuation: None,
             shape_tweens_checked: None,
-            animation_preview_revision: None,
             settings,
             q0enc,
             q0fla_open: false,
@@ -16351,6 +16349,15 @@ impl EditorApp {
         }
     }
 
+    fn preview_focused(&self) -> bool {
+        self.session.show_animation_preview
+            && !self.session.animation_preview_floating
+            && !self.show_home
+            && self.model_studio.is_none()
+            && !self.active_document_is_q0lang()
+            && !self.active_document_is_plugin_studio()
+    }
+
     fn tick_playback(&mut self) {
         if !self.session.playing {
             self.session.last_tick = Instant::now();
@@ -16655,7 +16662,11 @@ impl EditorApp {
         } else if self.show_home {
             panels::menu::handle_home_shortcuts(self, ctx);
         } else if self.model_studio.is_none() {
-            panels::menu::handle_global_shortcuts(self, ctx);
+            if self.preview_focused() {
+                panels::animation_preview::shortcuts(self, ctx);
+            } else {
+                panels::menu::handle_global_shortcuts(self, ctx);
+            }
         }
         if self.project_active {
             self.tick_playback();
@@ -16682,9 +16693,10 @@ impl EditorApp {
             self.state.mark_dirty();
         }
         let stage_only = self.stage_only && !self.show_home && self.project_active;
-        if crate::touch::ENABLED {
+        let preview_focused = self.preview_focused();
+        if crate::touch::ENABLED && !preview_focused {
             crate::touch::top_bar(self, ctx);
-        } else if !stage_only {
+        } else if !stage_only && !preview_focused {
             egui::TopBottomPanel::top("menu_bar")
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -16717,15 +16729,19 @@ impl EditorApp {
                 crate::plugins::studio::render_tab(self, ui);
             });
         } else {
-            if crate::touch::ENABLED {
-                crate::touch::workspace(self, ctx);
-            } else {
-                crate::workspace::render(self, ctx);
+            // The full-size player owns the central panel. Painting the dock
+            // behind it would traverse and submit the same scene twice.
+            if !self.preview_focused() {
+                if crate::touch::ENABLED {
+                    crate::touch::workspace(self, ctx);
+                } else {
+                    crate::workspace::render(self, ctx);
+                }
             }
 
             let auxiliary_started = Instant::now();
             panels::q0enc::render(self, ctx);
-            panels::stage::render_animation_preview(self, ctx);
+            panels::animation_preview::render(self, ctx);
             crate::q0lang::render(self, ctx);
             crate::q0lang::frame_editor::render(self, ctx);
             crate::easing::render_editor(self, ctx);

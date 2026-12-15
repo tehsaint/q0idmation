@@ -1558,6 +1558,15 @@ struct CachedCanvasBackground {
 }
 
 impl TextureCache {
+    /// A pending result can change a paused frame without a project edit.
+    pub(crate) fn preview_paint_pending(&self) -> bool {
+        #[cfg(feature = "appearance-mask-eraser")]
+        if !self.appearance_raster_jobs.is_empty() {
+            return true;
+        }
+        self.mask_job.is_some()
+    }
+
     fn shape_tween_frame(
         &mut self,
         lookup: &RenderLookup<'_>,
