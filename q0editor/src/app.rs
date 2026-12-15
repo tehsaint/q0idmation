@@ -498,6 +498,7 @@ pub struct EditorApp {
     /// Rolling low-overhead performance history copied with Ctrl+Shift+`.
     pub perf: crate::perf::PerfLog,
     pub(crate) release_feed: crate::release_feed::ReleaseFeedState,
+    pub(crate) flipbook: panels::home::Flipbook,
     /// Set on the first `update()` so we apply the loaded theme once a
     /// real `Context` is available (the egui ctx isn't valid in
     /// `Default::default`).
@@ -964,6 +965,21 @@ pub(crate) fn unique_symbol_name(
         suffix = suffix.saturating_add(1);
     }
 }
+
+impl NewProjectSpec {
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        let [r, g, b] = settings.new_project_background;
+        Self {
+            width: settings.new_project_width,
+            height: settings.new_project_height,
+            fps: settings.new_project_fps,
+            frame_count: settings.new_project_frame_count,
+            background: q0s_format::v2::Rgba { r, g, b, a: 255 },
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for NewProjectSpec {
     fn default() -> Self {
         Self {
@@ -1724,6 +1740,7 @@ impl Default for EditorApp {
             model_studio: None,
             perf: crate::perf::PerfLog::default(),
             release_feed: crate::release_feed::ReleaseFeedState::default(),
+            flipbook: Default::default(),
             theme_applied: false,
             q0lang_font_installed: false,
             applied_ui_font: None,
@@ -1823,6 +1840,10 @@ fn raw_graphics_delta_from_patch(
 impl EditorApp {
     /// Open a room in a separate document, preserving every local unsaved tab.
     pub(crate) fn open_online_project(&mut self, project: ProjectV2) -> Option<u64> {
+        self.open_unsaved_project(project)
+    }
+
+    pub(crate) fn open_unsaved_project(&mut self, project: ProjectV2) -> Option<u64> {
         let workspace = self.workspace_for_project(project, None);
         if !self.activate_new_workspace(workspace) {
             return None;
@@ -3759,15 +3780,7 @@ impl EditorApp {
         }
         match action {
             Action::NewProject => {
-                let [r, g, b] = self.settings.new_project_background;
-                self.new_project_dialog = Some(NewProjectSpec {
-                    width: self.settings.new_project_width,
-                    height: self.settings.new_project_height,
-                    fps: self.settings.new_project_fps,
-                    frame_count: self.settings.new_project_frame_count,
-                    background: q0s_format::v2::Rgba { r, g, b, a: 255 },
-                    ..NewProjectSpec::default()
-                });
+                self.new_project_dialog = Some(NewProjectSpec::from_settings(&self.settings));
             }
             Action::CreateProject(spec) => {
                 self.create_project(spec);
