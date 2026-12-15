@@ -435,20 +435,37 @@ fn motion_path(
         .pivot
         .or_else(|| q0s_format::motion_tween::default_pivot(&app.state.project, source.target))
         .unwrap_or(q0s_format::v2::Vec2::new(0.0, 0.0));
-    let timeline = q0s_format::raster::LayerTimeline::new(layer);
+    // Resolve the pair once. Asking for the entire layer at every dot also
+    // interpolated every sibling's transform and effects for each visible path.
+    let destination = tween_destination(layer, source_index).map(|i| &layer.placements[i]);
+    // Only the held source key contributes in-between dots. A blank key, a
+    // different key or the end of this layer can interrupt the span.
+    let stop = layer
+        .placements
+        .iter()
+        .map(|p| p.frame)
+        .chain(layer.explicit_keyframes.iter().copied())
+        .filter(|&frame| frame > source.frame)
+        .chain(layer.timeline_frame_count)
+        .min()
+        .unwrap_or(to_frame);
+    let easing = source.tween.easing();
+    let duration = f32::from(to_frame.saturating_sub(source.frame));
     (source.frame..=to_frame.min(source.frame.saturating_add(600)))
         .filter_map(|frame| {
-            let state = if frame == to_frame {
-                tween_destination(layer, source_index)
-                    .and_then(|index| layer.placements.get(index))
-                    .map(|placement| placement.transform)
+            let transform = if frame == to_frame {
+                destination?.transform
+            } else if frame < stop {
+                let progress = f32::from(frame - source.frame) / duration;
+                q0s_format::motion_tween::interpolate(
+                    source,
+                    destination.unwrap_or(source),
+                    easing.sample(progress),
+                )
             } else {
-                q0s_format::raster::active_placement_states_with(layer, frame, &timeline)
-                    .into_iter()
-                    .find(|state| state.index == source_index)
-                    .map(|state| state.transform)
-            }?;
-            Some((frame, Affine::from_transform(state).apply(anchor)))
+                return None;
+            };
+            Some((frame, Affine::from_transform(transform).apply(anchor)))
         })
         .collect()
 }
@@ -534,6 +551,91 @@ pub(crate) fn draw_motion_paths(app: &EditorApp, painter: &egui::Painter, view: 
 mod tests {
     use super::*;
     use std::f32::consts::{PI, TAU};
+
+    #[test]
+    fn motion_paths_match_layer_sampling_for_repeated_targets_and_interrupted_keys() {
+        use q0s_format::v2::{Placement, Target, Transform2D, Vec2};
+        let app = EditorApp::default();
+        let mut layer = crate::state::default_project().q0rgs[0].layers[0].clone();
+        let key = |frame: u16, x: f32| Placement {
+            frame,
+            instance_id: 0,
+            target: Target::Asset(10),
+            transform: Transform2D {
+                tx: x,
+                rotation: x * 0.1,
+                ..Transform2D::IDENTITY
+            },
+            pivot: Some(Vec2::new(x * 0.3, 2.0)),
+            tween: if frame == 2 {
+                Tween::Eased {
+                    to_frame: 10,
+                    easing: ease_strength_curve(-65.0),
+                }
+            } else {
+                Tween::None
+            },
+            fx: Default::default(),
+        };
+        layer.placements = vec![key(2, 1.), key(10, 30.), key(2, 4.), key(10, 72.)];
+        let check = |layer: &Layer| {
+            let timeline = q0s_format::raster::LayerTimeline::new(layer);
+            let anchor = layer.placements[2].pivot.unwrap();
+            let expected: Vec<_> = (2..=10)
+                .filter_map(|frame| {
+                    let transform = if frame == 10 {
+                        layer.placements.get(3)?.transform
+                    } else {
+                        q0s_format::raster::active_placement_states_with(layer, frame, &timeline)
+                            .into_iter()
+                            .find(|state| state.index == 2)?
+                            .transform
+                    };
+                    Some((frame, Affine::from_transform(transform).apply(anchor)))
+                })
+                .collect();
+            assert_eq!(motion_path(&app, layer, 2), expected);
+        };
+        check(&layer);
+        layer.explicit_keyframes.push(6);
+        check(&layer);
+        layer.explicit_keyframes.clear();
+        layer.timeline_frame_count = Some(5);
+        check(&layer);
+        layer.timeline_frame_count = None;
+        layer.placements.pop();
+        check(&layer);
+    }
+
+    #[test]
+    fn motion_path_tracks_a_symbol_swap_and_keeps_the_sample_limit() {
+        use q0s_format::v2::{Placement, Target, Transform2D, Vec2};
+        let app = EditorApp::default();
+        let mut layer = crate::state::default_project().q0rgs[0].layers[0].clone();
+        let start = Placement {
+            frame: 0,
+            instance_id: 1,
+            target: Target::Q0rg(2),
+            transform: Transform2D::IDENTITY,
+            pivot: Some(Vec2::new(0., 0.)),
+            tween: Tween::Linear { to_frame: 1000 },
+            fx: Default::default(),
+        };
+        let end = Placement {
+            frame: 1000,
+            target: Target::Q0rg(3),
+            transform: Transform2D {
+                tx: 1000.,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            ..start.clone()
+        };
+        layer.placements = vec![start, end];
+        let path = motion_path(&app, &layer, 0);
+        assert_eq!(path.len(), 601);
+        assert_eq!(path[500], (500, Vec2::new(500., 0.)));
+    }
 
     #[test]
     fn the_ease_slider_round_trips_and_eases() {

@@ -682,32 +682,35 @@ mod tests {
     fn animation_preview_benchmark() {
         let (mut app, ctx) = setup();
         moving_squares(&mut app, 600);
-        for mode in ["editor", "floating", "player"] {
-            app.session.playing = mode == "editor";
+        // The first dock activation reconciles the session and stops playback.
+        // Warm it up before selecting a mode, then verify what we measured.
+        app.session.show_animation_preview = false;
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| crate::workspace::render(&mut app, ctx));
+        for mode in ["editing", "playback", "floating", "player"] {
+            app.session.playing = mode == "playback";
             app.session.animation_preview_floating = mode == "floating";
-            app.session.show_animation_preview = mode != "editor";
-            app.session.animation_preview_playing = mode != "editor";
+            app.session.show_animation_preview = matches!(mode, "floating" | "player");
+            app.session.animation_preview_playing = matches!(mode, "floating" | "player");
             let mut samples = Vec::new();
             for i in 0..72 {
-                if mode == "editor" {
+                if matches!(mode, "editing" | "playback") {
                     app.session.current_frame = i % 60;
                 }
                 app.session.animation_preview_frame = i % 60;
                 let start = Instant::now();
-                let out = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        if mode != "player" {
-                            crate::workspace::render(&mut app, ctx);
-                        }
-                        app.session.animation_preview_tick = Instant::now();
-                        render(&mut app, ctx);
-                    },
-                );
+                let out = ctx.run(input(), |ctx| {
+                    if mode != "player" {
+                        crate::workspace::render(&mut app, ctx);
+                    }
+                    app.session.animation_preview_tick = Instant::now();
+                    render(&mut app, ctx);
+                });
                 let _draw = ctx.tessellate(out.shapes, out.pixels_per_point);
+                assert_eq!(app.session.playing, mode == "playback");
                 if i >= 12 {
                     samples.push(start.elapsed());
                 }
