@@ -11,7 +11,7 @@ const TOOL_BUTTON_SIZE: f32 = 32.0;
 const TOOL_ICON_SIZE: f32 = 19.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ToolIcon {
+pub(super) enum ToolIcon {
     SelectPointer,
     Lasso,
     Hand,
@@ -1029,7 +1029,7 @@ fn fill(painter: &Painter, points: Vec<Pos2>, color: Color32, stroke: Stroke) {
 
 /// The tool icons: the tool's own shape outlined in the text colour, with
 /// the part that does the work (a nib, bristles, paint) in the accent.
-fn draw_tool_icon(
+pub(super) fn draw_tool_icon(
     painter: &Painter,
     rect: Rect,
     icon: ToolIcon,

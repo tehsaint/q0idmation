@@ -22,6 +22,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 }
 
 fn page(app: &mut EditorApp, ui: &mut Ui) {
+    if app.flipbook.expanded {
+        flipbook(app, ui);
+        return;
+    }
     let size = ui.available_size();
     let margin = (size.x * 0.042).clamp(14., 112.);
     let width = size.x - 2. * margin;
@@ -394,7 +398,8 @@ fn ago(when: SystemTime) -> String {
 }
 
 fn flipbook(app: &mut EditorApp, ui: &mut Ui) {
-    if let Some(project) = app.flipbook.show(ui) {
+    let shortcuts = app.flipbook_shortcuts_enabled();
+    if let Some(project) = app.flipbook.show(ui, shortcuts) {
         app.open_unsaved_project(project);
     }
 }
@@ -1120,6 +1125,40 @@ mod tests {
         };
         assert!(stroke.paths[0].anchors.len() >= 9);
         assert!(stroke.stroke.is_some());
+    }
+
+    #[test]
+    fn demo_and_expanded_view_keep_the_same_book_and_return_to_home() {
+        let (ctx, mut app) = home();
+        let size = vec2(1366., 658.);
+        use egui::{Event, Key, Modifiers};
+        let page = draw(&ctx, &mut app, size, vec![]);
+        let demo = find(&page, "Try a loop");
+        click(&ctx, &mut app, size, demo);
+
+        let page = draw(&ctx, &mut app, size, vec![]);
+        let expand = find(&page, "Open in editor") + vec2(69., 0.);
+        click(&ctx, &mut app, size, expand);
+        assert!(app.flipbook.expanded);
+        let page = draw(&ctx, &mut app, size, vec![]);
+        find(&page, "Save GIF");
+        find(&page, "Open in editor");
+        draw(
+            &ctx,
+            &mut app,
+            size,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.flipbook.expanded);
+        let page = draw(&ctx, &mut app, size, vec![]);
+        click(&ctx, &mut app, size, find(&page, "Open in editor"));
+        assert_eq!(app.state.project.q0rgs[0].frame_count, 20);
     }
     #[test]
     fn recovered_work_lists_every_snapshot_of_a_crashed_session() {

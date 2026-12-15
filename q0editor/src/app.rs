@@ -2071,6 +2071,16 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn flipbook_shortcuts_enabled(&self) -> bool {
+        self.new_project_dialog.is_none()
+            && !self.session.show_shortcuts
+            && self.session.shortcut_capture.is_none()
+            && !self.session.show_settings
+            && !self.session.show_credits
+            && !self.show_project_tree
+            && !self.close_requested
+    }
+
     pub fn home_visible(&self) -> bool {
         self.show_home
     }
@@ -16838,6 +16848,7 @@ impl EditorApp {
 
         let action_drain_started = Instant::now();
         self.drain_actions(ctx);
+        self.flipbook.poll_export(ctx);
         for status in self.q0enc.poll_events() {
             self.session.status = status;
         }
