@@ -50,6 +50,18 @@ pub(crate) fn tool_button(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(crate) fn render_bar(app: &mut EditorApp, ctx: &egui::Context) {
+    let chrome = crate::ui::chrome(ctx);
+    let [top, bottom] = chrome.pick(chrome.bar, ctx.style().visuals.panel_fill);
+    let base = crate::ui::blend(top, bottom, 0.5);
+    let fill = crate::ui::blend(base, chrome.text, if chrome.dark { 0.095 } else { 0.07 });
+    egui::TopBottomPanel::top("menu_bar")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(fill))
+        .show(ctx, |ui| render(app, ui));
+}
+
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     egui::menu::bar(ui, |ui| {
         menus(app, ui);

@@ -201,7 +201,7 @@ fn customize_from_empty_then_restore_the_saved_order_and_clear() {
 }
 
 #[test]
-fn title_menu_and_tabs_share_one_continuous_gradient() {
+fn menu_is_a_solid_band_without_lines_over_the_shared_header() {
     let (ctx, mut app) = setup();
     app.settings.theme = Theme::from_builtin(&Theme::PRESETS[1]);
     app.settings.theme.apply(&ctx);
@@ -209,15 +209,13 @@ fn title_menu_and_tabs_share_one_continuous_gradient() {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
         ..Default::default()
     };
-    let mut bottom = 0.;
+    let (mut menu_top, mut menu_bottom, mut bottom) = (0., 0., 0.);
     let output = ctx.run(input, |ctx| {
         ui::editor_header(ctx, || {
             render(&mut app, ctx);
-            egui::TopBottomPanel::top("menu_bar")
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::side_top_panel(&ctx.style()).fill(Color32::TRANSPARENT))
-                .show(ctx, |ui| crate::panels::menu::render(&mut app, ui));
+            menu_top = ctx.available_rect().top();
+            crate::panels::menu::render_bar(&mut app, ctx);
+            menu_bottom = ctx.available_rect().top();
             crate::panels::tabs::render(&mut app, ctx);
         });
         bottom = ctx.available_rect().top();
@@ -233,5 +231,15 @@ fn title_menu_and_tabs_share_one_continuous_gradient() {
     assert_eq!(bars.len(), 1);
     assert_eq!(bars[0].top(), 0.);
     assert_eq!(bars[0].bottom(), bottom);
-    assert!(bottom > 80.);
+    assert!(menu_top > 0. && menu_bottom > menu_top && bottom > menu_bottom);
+    let bar = ui::chrome(&ctx).bar;
+    assert!(output.shapes.iter().any(|s| matches!(
+        &s.shape, Shape::Rect(r) if r.rect.width() >= 1279.
+            && r.rect.top() == menu_top && r.rect.bottom() == menu_bottom
+            && r.fill.a() == 255 && !bar.contains(&r.fill) && r.stroke.is_empty()
+    )));
+    assert!(!output.shapes.iter().any(|s| matches!(
+        &s.shape, Shape::LineSegment {points: [a,b], stroke}
+            if b.x - a.x >= 1279. && a.y == b.y && !stroke.is_empty()
+    )));
 }

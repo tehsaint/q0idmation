@@ -16707,11 +16707,7 @@ impl EditorApp {
                     crate::title_bar::render(self, ctx);
                 }
                 if !stage_only && !preview_focused {
-                    egui::TopBottomPanel::top("menu_bar")
-                        .resizable(false)
-                        .show_separator_line(false)
-                        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT))
-                        .show(ctx, |ui| panels::menu::render(self, ui));
+                    panels::menu::render_bar(self, ctx);
                     panels::tabs::render(self, ctx);
                 }
             });
