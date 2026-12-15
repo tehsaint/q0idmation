@@ -74,6 +74,8 @@ mod text_fonts;
 pub mod text_tool;
 pub mod theme;
 pub mod timeline_edit;
+#[cfg(windows)]
+mod title_bar;
 mod touch;
 mod ui;
 mod video_preview;

@@ -41,6 +41,8 @@ mod tests {
             Some(q0_window_icon()),
             q0editor::launch::PREFERRED_MULTISAMPLING,
         );
+        #[cfg(windows)]
+        assert_eq!(options.viewport.decorations, Some(false));
         let icon = options.viewport.icon.expect("q0editor viewport icon");
         assert_eq!((icon.width, icon.height), (48, 48));
         assert_eq!(icon.rgba.len(), 48 * 48 * 4);

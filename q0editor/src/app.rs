@@ -509,6 +509,8 @@ pub struct EditorApp {
     /// awaiting the async system font catalogue to resolve a non-builtin font).
     applied_ui_font: Option<Option<String>>,
     last_window_title: Option<String>,
+    #[cfg(windows)]
+    pub(crate) custom_title_bar: bool,
     pending: Vec<Action>,
     unsaved_action: Option<Action>,
     pending_asset_delete: Option<(u16, usize)>,
@@ -919,7 +921,7 @@ fn project_tab_title(project_name: &str, path: Option<&std::path::Path>) -> Stri
     unsaved_project_file_name(project_name)
 }
 
-fn project_library_title(project_name: &str, path: Option<&std::path::Path>) -> String {
+pub(crate) fn project_library_title(project_name: &str, path: Option<&std::path::Path>) -> String {
     if let Some(file_name) = path
         .and_then(std::path::Path::file_name)
         .and_then(|name| name.to_str())
@@ -1726,6 +1728,8 @@ impl Default for EditorApp {
             q0lang_font_installed: false,
             applied_ui_font: None,
             last_window_title: None,
+            #[cfg(windows)]
+            custom_title_bar: false,
             pending: Vec::new(),
             unsaved_action: None,
             pending_asset_delete: None,
@@ -16696,14 +16700,21 @@ impl EditorApp {
         let preview_focused = self.preview_focused();
         if crate::touch::ENABLED && !preview_focused {
             crate::touch::top_bar(self, ctx);
-        } else if !stage_only && !preview_focused {
-            egui::TopBottomPanel::top("menu_bar")
-                .resizable(false)
-                .show(ctx, |ui| {
-                    crate::ui::paint_bar(ui);
-                    panels::menu::render(self, ui);
-                });
-            panels::tabs::render(self, ctx);
+        } else {
+            crate::ui::editor_header(ctx, || {
+                #[cfg(windows)]
+                if self.custom_title_bar {
+                    crate::title_bar::render(self, ctx);
+                }
+                if !stage_only && !preview_focused {
+                    egui::TopBottomPanel::top("menu_bar")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT))
+                        .show(ctx, |ui| panels::menu::render(self, ui));
+                    panels::tabs::render(self, ctx);
+                }
+            });
         }
         crate::color_picker::set_scope(
             ctx,
@@ -18002,6 +18013,45 @@ mod tests {
             app.unsaved_action,
             Some(Action::CloseDocumentTab(id)) if id == tab_id
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_bar_close_checks_for_unsaved_work() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut app = EditorApp::default();
+        app.settings.theme.apply(&ctx);
+        app.handle(&ctx, Action::CreateProject(Default::default()));
+        app.state.mark_dirty();
+        let pos = egui::pos2(938., 15.);
+        for press in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960., 600.),
+                )),
+                ..Default::default()
+            };
+            if let Some(pressed) = press {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let out = ctx.run(input, |ctx| {
+                crate::title_bar::render(&mut app, ctx);
+                app.drain_actions(ctx);
+            });
+            assert!(!out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close));
+        }
+        assert!(!app.close_requested);
+        assert!(matches!(app.unsaved_action, Some(Action::Exit)));
     }
 
     #[test]

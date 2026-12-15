@@ -51,6 +51,10 @@ pub fn native_options(
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size(crate::ui::MIN_SCREEN_SIZE)
         .with_title("q0editor");
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     if let Some(icon) = window_icon {
         viewport = viewport.with_icon(icon);
     }
@@ -90,6 +94,13 @@ pub fn run(launch: Launch) -> eframe::Result<()> {
             disable_windows_pen_gestures(cc);
             crate::theme::install(&cc.egui_ctx);
             let mut app = EditorApp::default();
+            #[cfg(windows)]
+            {
+                app.custom_title_bar = crate::title_bar::install(cc);
+                if !app.custom_title_bar {
+                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                }
+            }
             app.perf.set_presentation_sync(vertical_sync);
             if let Some(inbox) = external_open_inbox {
                 app.set_external_open_inbox(inbox);

@@ -13,9 +13,10 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     };
     egui::TopBottomPanel::top("document_tabs")
         .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::side_top_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT))
         .exact_height(36.0 + 2.0 * padding)
         .show(ctx, |ui| {
-            crate::ui::paint_bar(ui);
             ui.add_space(padding);
             strip(app, ui);
         });

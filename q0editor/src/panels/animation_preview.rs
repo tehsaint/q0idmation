@@ -86,7 +86,7 @@ impl Timeline {
     }
 }
 
-pub(super) fn toggle(app: &mut EditorApp, ctx: &egui::Context) {
+pub(crate) fn toggle(app: &mut EditorApp, ctx: &egui::Context) {
     let s = &mut app.session;
     s.show_animation_preview = !s.show_animation_preview;
     s.animation_preview_frame = s.current_frame;

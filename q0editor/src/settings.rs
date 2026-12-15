@@ -2184,10 +2184,28 @@ pub enum MenuButtons {
     Adaptive,
 }
 
+/// Ordered quick actions, independent of the theme and workspace layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TitleAction {
+    Playback,
+    Save,
+    Open,
+    Import,
+    Undo,
+    Redo,
+    Preview,
+    FastPreview,
+    StageOnly,
+    Outline,
+    Script,
+    Pin,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub menu_buttons: MenuButtons,
+    pub title_actions: Vec<TitleAction>,
     #[serde(default)]
     pub language: Language,
     pub theme: Theme,
@@ -2452,6 +2470,7 @@ impl Default for Settings {
             new_project_frame_count: default_new_project_frame_count(),
             new_project_background: default_new_project_background(),
             menu_buttons: MenuButtons::default(),
+            title_actions: Vec::new(),
             physics_enabled: false,
             particles_enabled: false,
             light_enabled: false,
@@ -2524,6 +2543,8 @@ impl Settings {
         sanitize_advanced_brush_presets(&mut settings.advanced_brush_presets);
         crate::easing::sanitize_library(&mut settings.easing_presets);
         crate::workspace::sanitize_presets(&mut settings.workspace_layout_presets);
+        let mut seen = std::collections::HashSet::new();
+        settings.title_actions.retain(|&item| seen.insert(item));
         settings.hotkeys.sanitize();
         settings.nudge.sanitize();
         settings.prune_recent();

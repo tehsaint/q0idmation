@@ -320,19 +320,24 @@ pub(crate) fn paint_gradient(painter: &Painter, rect: Rect, rounding: f32, stops
     painter.add(gradient_shape(painter.ctx(), rect, rounding, stops));
 }
 
-/// Fills a bar (the menu bar, the document tabs) with the theme's bar
-/// gradient. Call it first thing inside a top or bottom panel with egui's
-/// default frame: the panel is its content plus that frame's margin (the
-/// clip rect is not the panel, it reaches over the panels above).
-pub(crate) fn paint_bar(ui: &Ui) {
-    let chrome = chrome(ui.ctx());
-    let margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
-    let content = ui.max_rect();
-    let panel = Rect::from_min_max(
-        content.min - vec2(margin.left, margin.top),
-        content.max + vec2(margin.right, margin.bottom),
-    );
-    chrome.paint_surface(ui.painter(), panel, true);
+/// Reserve one surface behind the title, menu and tabs. The menu height
+/// depends on the font, so use the bounds egui actually allocated this frame.
+pub(crate) fn editor_header(ctx: &egui::Context, contents: impl FnOnce()) {
+    let before = ctx.available_rect();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let background = painter.add(Shape::Noop);
+    contents();
+    let panel = Rect::from_min_max(before.min, pos2(before.right(), ctx.available_rect().top()));
+    if !panel.is_positive() {
+        return;
+    }
+    let chrome = chrome(ctx);
+    let fill = if chrome.enabled {
+        gradient_shape(ctx, panel, 0.0, chrome.bar)
+    } else {
+        Shape::rect_filled(panel, 0.0, ctx.style().visuals.panel_fill)
+    };
+    painter.set(background, fill);
     match chrome.ui_style {
         crate::settings::UiStyle::Modern => {}
         crate::settings::UiStyle::ClassicFlash | crate::settings::UiStyle::RetroBevel => {
@@ -341,14 +346,14 @@ pub(crate) fn paint_bar(ui: &Ui) {
             } else {
                 Color32::from_white_alpha(180)
             };
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.top() + 0.5),
                     pos2(panel.right(), panel.top() + 0.5),
                 ],
                 Stroke::new(1.0_f32, hi),
             );
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 0.5),
                     pos2(panel.right(), panel.bottom() - 0.5),
@@ -357,7 +362,7 @@ pub(crate) fn paint_bar(ui: &Ui) {
             );
         }
         crate::settings::UiStyle::ProStudio => {
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 0.5),
                     pos2(panel.right(), panel.bottom() - 0.5),
@@ -366,7 +371,7 @@ pub(crate) fn paint_bar(ui: &Ui) {
             );
         }
         crate::settings::UiStyle::MinimalFlat => {
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 0.5),
                     pos2(panel.right(), panel.bottom() - 0.5),
@@ -380,14 +385,14 @@ pub(crate) fn paint_bar(ui: &Ui) {
             } else {
                 Color32::from_white_alpha(165)
             };
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.top() + 0.5),
                     pos2(panel.right(), panel.top() + 0.5),
                 ],
                 Stroke::new(1.0_f32, rim),
             );
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 0.5),
                     pos2(panel.right(), panel.bottom() - 0.5),
@@ -396,14 +401,14 @@ pub(crate) fn paint_bar(ui: &Ui) {
             );
         }
         crate::settings::UiStyle::Industrial => {
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 1.5),
                     pos2(panel.right(), panel.bottom() - 1.5),
                 ],
                 Stroke::new(1.0_f32, chrome.stroke_dark),
             );
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     pos2(panel.left(), panel.bottom() - 0.5),
                     pos2(panel.right(), panel.bottom() - 0.5),
@@ -428,7 +433,7 @@ pub(crate) fn panel_backdrop(ui: &Ui) {
     ch.paint_surface(ui.painter(), ui.clip_rect(), false);
 }
 
-fn resolved_control_rounding(chrome: Chrome, default_r: f32, rect: Rect) -> f32 {
+pub(crate) fn resolved_control_rounding(chrome: Chrome, default_r: f32, rect: Rect) -> f32 {
     match chrome.control_shape {
         crate::settings::ControlShape::Auto => default_r,
         crate::settings::ControlShape::Sharp => 0.0,
