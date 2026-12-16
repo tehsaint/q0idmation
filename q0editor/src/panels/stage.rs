@@ -1666,6 +1666,7 @@ pub(crate) fn zoom_controls(app: &mut EditorApp, ui: &mut Ui) {
         app.session.current_frame + 1
     ));
     crate::panels::toolbar::render_snap_button(app, ui);
+    crate::panels::toolbar::render_object_drawing_button(app, ui);
 }
 
 fn q0rg_name(app: &EditorApp, id: u16, fallback: &str) -> String {

@@ -2723,6 +2723,16 @@ pub fn commit_brush_region_with_material(
     // Publish one authoritative new contour, then use that same contour for
     // cutting and merging. Independently fitting either side creates cracks.
     let fresh_paths = coverage_to_paths(&region);
+    if crate::object_drawing::enabled(app) {
+        crate::object_drawing::commit(
+            app,
+            fresh_paths,
+            Some(settings.color),
+            None,
+            requested_material,
+        );
+        return;
+    }
     let (q0rg_id, layer_id, frame) = (
         app.session.current_q0rg_id,
         app.session.current_layer_id,

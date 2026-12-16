@@ -20,6 +20,18 @@ pub(crate) fn group_name(q0rg_id: u16) -> String {
     format!("{GROUP_NAME_PREFIX}:{q0rg_id}")
 }
 
+/// A single drawing gesture lives in its own private group. The prefix
+/// keeps it out of the symbol library, including in older editors.
+pub(crate) fn drawing_object_name(q0rg_id: u16) -> String {
+    format!("{GROUP_NAME_PREFIX}:drawing:{q0rg_id}")
+}
+
+pub(crate) fn is_drawing_object(q0rg: &Q0rg) -> bool {
+    q0rg.name
+        .strip_prefix(GROUP_NAME_PREFIX)
+        .is_some_and(|rest| rest.starts_with(":drawing:"))
+}
+
 /// Whether `name` identifies a stage group (never listed in the Library).
 pub(crate) fn is_group_name(name: &str) -> bool {
     name == GROUP_NAME_PREFIX
@@ -44,7 +56,9 @@ pub(crate) fn is_group_id(project: &ProjectV2, q0rg_id: u16) -> bool {
 
 /// Human-facing label for a q0rg (breadcrumbs, headers, inspectors).
 pub(crate) fn display_q0rg_name(q0rg: &Q0rg) -> &str {
-    if is_group_q0rg(q0rg) {
+    if is_drawing_object(q0rg) {
+        "Drawing object"
+    } else if is_group_q0rg(q0rg) {
         "Group"
     } else {
         &q0rg.name
@@ -114,7 +128,11 @@ fn clone_group_q0rg_inner(
 
     let mut cloned = source;
     cloned.q0rg_id = new_q0rg_id;
-    cloned.name = group_name(new_q0rg_id);
+    cloned.name = if is_drawing_object(&cloned) {
+        drawing_object_name(new_q0rg_id)
+    } else {
+        group_name(new_q0rg_id)
+    };
 
     let mut cloned_assets: HashMap<u16, u16> = HashMap::new();
     let mut cloned_groups: HashMap<u16, u16> = HashMap::new();

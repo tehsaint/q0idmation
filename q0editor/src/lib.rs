@@ -39,6 +39,7 @@ pub mod lights;
 pub mod force;
 pub mod model_studio;
 mod new_project;
+pub(crate) mod object_drawing;
 pub mod online;
 pub mod paint;
 pub mod panels;

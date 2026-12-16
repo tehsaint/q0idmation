@@ -2820,6 +2820,9 @@ pub(crate) struct LayerPatch {
     pub rigs: Vec<q0s_format::v2::RigAsset>,
     /// Optional saved non-rig assets (for brush/eraser/raw vector edits).
     pub assets: Vec<SavedAsset>,
+    /// Private drawing groups added by a stroke. Undo removes them and
+    /// keeps their contents here for redo, alongside the vector assets.
+    pub drawing_objects: Vec<(u16, Option<Q0rg>)>,
 }
 
 impl LayerPatch {
@@ -2862,6 +2865,7 @@ impl LayerPatch {
             layers,
             rigs,
             assets: Vec::new(),
+            drawing_objects: Vec::new(),
         })
     }
 
@@ -2939,6 +2943,16 @@ impl LayerPatch {
         for rig in &self.rigs {
             bytes +=
                 256 + rig.nodes.len() * 128 + rig.controls.len() * 128 + rig.deformers.len() * 128;
+        }
+        for (_, object) in &self.drawing_objects {
+            bytes += size_of::<(u16, Option<Q0rg>)>();
+            if let Some(object) = object {
+                bytes += object.name.len();
+                for layer in &object.layers {
+                    bytes += size_of::<Layer>() + layer.name.len()
+                        + layer.placements.len() * size_of::<Placement>();
+                }
+            }
         }
         for saved in &self.assets {
             bytes += 96
@@ -3026,16 +3040,30 @@ impl LayerPatch {
                 folder: prev_folder,
             });
         }
+        let mut drawing_objects = Vec::with_capacity(patch.drawing_objects.len());
+        for (id, saved) in patch.drawing_objects {
+            let previous = project
+                .q0rgs
+                .iter()
+                .rposition(|q| q.q0rg_id == id)
+                .map(|index| project.q0rgs.remove(index));
+            if let Some(object) = saved {
+                project.q0rgs.push(object);
+            }
+            drawing_objects.push((id, previous));
+        }
         Self {
             layers: inverse_layers,
             rigs: inverse_rigs,
             assets: inverse_assets,
+            drawing_objects,
         }
     }
 
     pub(crate) fn changed_timeline_ids(&self) -> std::collections::HashSet<u16> {
         let mut ids: std::collections::HashSet<u16> =
             self.layers.iter().map(|(q, _, _, _)| *q).collect();
+        ids.extend(self.drawing_objects.iter().map(|(id, _)| *id));
         for rig in &self.rigs {
             ids.insert(rig.owner_q0rg_id);
         }

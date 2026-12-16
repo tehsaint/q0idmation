@@ -1437,6 +1437,29 @@ fn render_tool_properties(app: &mut EditorApp, ui: &mut Ui) {
         });
     });
 
+    if matches!(
+        app.session.current_tool,
+        Tool::Brush
+            | Tool::Pencil
+            | Tool::Pen
+            | Tool::Line
+            | Tool::Rectangle
+            | Tool::Oval
+            | Tool::Polygon
+    ) {
+        if crate::object_drawing::editing(app) {
+            tool_hint(app, ui, crate::object_drawing::EDIT_HINT);
+        } else {
+            aid_checkbox(
+                app,
+                ui,
+                |aids| &mut aids.object_drawing,
+                "Object Drawing Mode",
+                crate::object_drawing::HINT,
+            );
+        }
+    }
+
     match tool_property_kind(app.session.current_tool) {
         ToolPropertyKind::Select => {
             tool_hint(
@@ -1612,6 +1635,9 @@ fn middle_option(app: &mut EditorApp, ui: &mut Ui) {
 }
 
 fn crossing_option(app: &mut EditorApp, ui: &mut Ui) {
+    if crate::object_drawing::enabled(app) {
+        return;
+    }
     aid_checkbox(
         app,
         ui,
@@ -2909,7 +2935,7 @@ fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     let symbol_name =
         crate::graphics::display_q0rg_name(&app.state.project.q0rgs[q0rg_idx]).to_string();
     if is_group {
-        crate::ui::section_header(ui, "Group");
+        crate::ui::section_header(ui, &symbol_name);
     } else {
         crate::ui::section_header(ui, &format!("Symbol: {symbol_name}"));
     }
@@ -3413,14 +3439,35 @@ fn placement_properties(
     crate::easing::render_tween_properties(app, ui, q0rg_id, layer_id, placement_idx, tween);
 
     if let Target::Q0rg(child_id) = target {
-        if crate::graphics::is_group_id(&app.state.project, child_id) {
+        if let Some(group) = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|child| child.q0rg_id == child_id && crate::graphics::is_group_q0rg(child))
+        {
+            let is_drawing = crate::graphics::is_drawing_object(group);
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                crate::ui::section_title(ui, "Group");
+            ui.horizontal_wrapped(|ui| {
                 let unlocked = !app.state.project.layer_is_locked(q0rg_id, layer_id);
+                if is_drawing {
+                    if ui
+                        .add_enabled(unlocked, egui::Button::new("Edit drawing"))
+                        .on_hover_text("Edit the paths in place, just like double-clicking with Select")
+                        .clicked()
+                    {
+                        app.queue(Action::EnterQ0rgInPlace {
+                            q0rg_id: child_id,
+                            layer_id,
+                            placement_idx,
+                        });
+                    }
+                } else {
+                    crate::ui::section_title(ui, "Group");
+                }
                 if ui
                     .add_enabled(unlocked, egui::Button::new("Convert to Symbol…"))
-                    .on_hover_text("Turn this group into a reusable Library symbol")
+                    .on_hover_text("Turn the selection into a reusable Library symbol")
                     .clicked()
                 {
                     app.queue(Action::PromptSymbol(
@@ -4892,6 +4939,29 @@ mod tests {
             collect_painted_text(&clipped.shape, &mut painted_text);
         }
         painted_text
+    }
+
+    #[test]
+    fn object_drawing_switch_is_visible_for_drawing_tools_and_hides_crossing_cuts() {
+        let mut app = EditorApp::default();
+        for tool in [
+            Tool::Brush,
+            Tool::Pen,
+            Tool::Pencil,
+            Tool::Rectangle,
+            Tool::Oval,
+            Tool::Polygon,
+            Tool::Line,
+        ] {
+            app.session.current_tool = tool;
+            let text = painted_properties_text(&mut app);
+            assert!(text.contains("Object Drawing Mode"), "{tool:?} {text}");
+        }
+        assert!(painted_properties_text(&mut app).contains("Cut lines where they cross"));
+        app.settings.aids.object_drawing = true;
+        assert!(!painted_properties_text(&mut app).contains("Cut lines where they cross"));
+        app.session.current_tool = Tool::Eraser;
+        assert!(!painted_properties_text(&mut app).contains("Object Drawing Mode"));
     }
 
     #[test]

@@ -1757,6 +1757,8 @@ pub struct DrawingAids {
     /// Points snap to nearby anchors, line ends, crossings, object centres
     /// and the stage.
     pub snap: bool,
+    /// Each stroke or shape is an independently editable drawing object.
+    pub object_drawing: bool,
     /// The Select tool shows its transform box; off, it only moves things.
     pub transform_box: bool,
     /// Rectangles, ovals and lines grow both ways from where the drag
@@ -1778,6 +1780,7 @@ impl Default for DrawingAids {
     fn default() -> Self {
         Self {
             snap: false,
+            object_drawing: false,
             transform_box: true,
             from_middle: false,
             bucket_gap: GapSize::Small,

@@ -703,6 +703,36 @@ fn render_paint_buttons(app: &mut EditorApp, ui: &mut Ui) {
     }
 }
 
+pub(crate) fn render_object_drawing_button(app: &mut EditorApp, ui: &mut Ui) {
+    let editing = crate::object_drawing::editing(app);
+    let on = !editing && app.settings.aids.object_drawing;
+    let label = app.settings.hotkeys.hint(
+        crate::hotkeys::ShortcutCommand::ToggleObjectDrawing,
+        if on {
+            "Object Drawing Mode on"
+        } else {
+            "Object Drawing Mode off"
+        },
+    );
+    let size = if crate::touch::ENABLED { 30.0 } else { 22.0 };
+    let response = ui.add_enabled_ui(!editing, |ui| {
+        crate::ui::sized_icon_toggle(
+            ui,
+            crate::ui::Icon::ObjectDrawing,
+            &format!("{label}\n{}", crate::object_drawing::HINT),
+            on,
+            size,
+        )
+    });
+    if response
+        .inner
+        .on_disabled_hover_text(crate::object_drawing::EDIT_HINT)
+        .clicked()
+    {
+        app.queue(Action::ToggleObjectDrawing);
+    }
+}
+
 /// The magnet in the stage's header: snapping on or off.
 pub(crate) fn render_snap_button(app: &mut EditorApp, ui: &mut Ui) {
     let size = if crate::touch::ENABLED { 30.0 } else { 22.0 };

@@ -1541,7 +1541,7 @@ fn moved_appearance(
     moved
 }
 
-fn translate_vector(vector: &mut VectorAsset, offset: Vec2) {
+pub(crate) fn translate_vector(vector: &mut VectorAsset, offset: Vec2) {
     for path in &mut vector.paths {
         for anchor in &mut path.anchors {
             anchor.point.x += offset.x;

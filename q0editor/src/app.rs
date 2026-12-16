@@ -1046,6 +1046,7 @@ pub enum Action {
     ToggleOutlineMode,
     /// Snapping on or off.
     ToggleSnap,
+    ToggleObjectDrawing,
     FirstFrame,
     PreviousFrame,
     NextFrame,
@@ -1307,6 +1308,7 @@ impl Action {
             "toggle-fullscreen" => Self::ToggleFullscreen,
             "toggle-outline-mode" => Self::ToggleOutlineMode,
             "toggle-snap" => Self::ToggleSnap,
+            "toggle-object-drawing" => Self::ToggleObjectDrawing,
             "first-frame" => Self::FirstFrame,
             "previous-frame" => Self::PreviousFrame,
             "next-frame" => Self::NextFrame,
@@ -1405,6 +1407,7 @@ impl Action {
             Self::ToggleFullscreen => "toggle-fullscreen",
             Self::ToggleOutlineMode => "toggle-outline-mode",
             Self::ToggleSnap => "toggle-snap",
+            Self::ToggleObjectDrawing => "toggle-object-drawing",
             Self::StrokesToOwnLayer => "strokes-to-own-layer",
             Self::FirstFrame => "first-frame",
             Self::PreviousFrame => "previous-frame",
@@ -4294,6 +4297,19 @@ impl EditorApp {
                     }
                     Err(error) => self.session.status = error,
                 }
+            }
+            Action::ToggleObjectDrawing => {
+                if crate::object_drawing::editing(self) {
+                    self.session.status = crate::object_drawing::EDIT_HINT.into();
+                    return;
+                }
+                self.settings.aids.object_drawing = !self.settings.aids.object_drawing;
+                self.settings.save();
+                self.session.status = if self.settings.aids.object_drawing {
+                    "Object drawing on · Double-click a drawing object to edit it".to_string()
+                } else {
+                    "Object drawing off · New strokes merge with raw artwork".to_string()
+                };
             }
             Action::ToggleSnap => {
                 self.settings.aids.snap = !self.settings.aids.snap;
@@ -11947,7 +11963,11 @@ impl EditorApp {
         self.session.timeline_cell_selection = None;
         self.session.selection = Selection::None;
         self.session.tool_state = crate::state::ToolState::Idle;
-        self.session.status = "symbol opened".to_string();
+        self.session.status = if crate::object_drawing::editing(self) {
+            crate::object_drawing::EDIT_HINT.into()
+        } else {
+            "symbol opened".to_string()
+        };
     }
 
     fn breadcrumb_jump_to(&mut self, depth: usize) {

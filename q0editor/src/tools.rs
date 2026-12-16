@@ -3764,6 +3764,9 @@ fn finish_pen(app: &mut EditorApp, anchors: Vec<Anchor>, closed: bool) {
         return;
     }
     commit_path(app, anchors, closed, DrawingMode::Merge);
+    if crate::object_drawing::enabled(app) {
+        return;
+    }
     app.session.status = if closed {
         "Pen: closed path drawn"
     } else {
@@ -17459,11 +17462,10 @@ fn anchor(p: Vec2) -> Anchor {
 
 // ---------------- Commit & helpers ----------------
 
-/// Drawing commit mode.
+/// How a tool adds paths to raw artwork when Object Drawing Mode is off.
 ///
-/// `Object` is the discrete-object behaviour: every stroke spawns its own
-/// VectorAsset and Placement. The user can select, move, transform each
-/// stroke independently (Pencil tool, also legacy default).
+/// `Object` is the legacy Pencil behaviour. Each stroke starts in its own
+/// asset but remains raw and can still be cut or merged by subsequent edits.
 ///
 /// `Merge` is touch-based merge drawing. The new stroke's bbox is checked
 /// against existing same-style drawings on this (q0rg, layer, frame). If
@@ -17507,6 +17509,10 @@ fn commit_vector_path(app: &mut EditorApp, new_path: VPath, mode: DrawingMode) {
         } else {
             "Nothing drawn: a line needs a stroke colour, and the stroke is none".to_string()
         };
+        return;
+    }
+    if crate::object_drawing::enabled(app) {
+        crate::object_drawing::commit(app, vec![new_path], fill, stroke, None);
         return;
     }
     app.history
@@ -17588,7 +17594,7 @@ fn commit_vector_path(app: &mut EditorApp, new_path: VPath, mode: DrawingMode) {
         }
     }
 
-    // Object mode, or merge mode with no touching drawing, creates a fresh asset.
+    // A separate raw stroke or a path with no touching drawing needs a fresh asset.
     let asset_id = next_asset_id(&app.state.project);
     app.state.project.assets.push(Asset::Vector(VectorAsset {
         asset_id,
@@ -17628,7 +17634,13 @@ fn commit_vector_path(app: &mut EditorApp, new_path: VPath, mode: DrawingMode) {
     }
     app.textures.invalidate_asset(asset_id);
     cut_new_line_at_crossings(app, q0rg_id, layer_id, frame, asset_id, 0);
-    let prefs = drawing_prefs();
+    finish_drawing(app, placed);
+}
+
+pub(crate) fn finish_drawing(app: &mut EditorApp, placed: Option<usize>) {
+    let q0rg_id = app.session.current_q0rg_id;
+    let layer_id = app.session.current_layer_id;
+    let prefs = app.settings.drawing;
     if prefs.select_drawn {
         if let Some(placement_idx) = placed {
             app.session.selection = Selection::Placement {
@@ -36150,6 +36162,121 @@ mod tests {
         app
     }
 
+    fn object_drawing_app() -> EditorApp {
+        let mut app = select_tool_app(project_with_line());
+        app.state.project.meta.stage_width = 640;
+        app.state.project.meta.stage_height = 480;
+        app.state.project.assets.clear();
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.settings.aids.object_drawing = true;
+        app.session.fill_color = Some(app.session.stroke_color);
+        app.session.stroke_none = false;
+        app
+    }
+
+    #[test]
+    fn object_drawing_stage_gestures_keep_each_tool_in_one_editable_object() {
+        use crate::advanced_brush::BrushMode;
+        for (tool, mode) in [
+            (Tool::Line, BrushMode::Classic),
+            (Tool::Rectangle, BrushMode::Classic),
+            (Tool::Oval, BrushMode::Classic),
+            (Tool::Polygon, BrushMode::Classic),
+            (Tool::Pencil, BrushMode::Classic),
+            (Tool::Brush, BrushMode::Classic),
+            (Tool::Brush, BrushMode::Advanced),
+            (Tool::Pen, BrushMode::Classic),
+        ] {
+            let mut app = object_drawing_app();
+            app.settings.drawing.select_drawn = true;
+            app.session.current_tool = tool;
+            app.session.brush_mode = mode;
+            let mut stage = StageHarness::new(&mut app);
+            if tool == Tool::Pen {
+                for (x, y) in [(110., 120.), (210., 120.), (210., 190.), (110., 120.)] {
+                    stage.press(&mut app, x, y);
+                    stage.release(&mut app, x, y);
+                }
+            } else {
+                stage.press(&mut app, 110., 120.);
+                stage.drag_to(&mut app, 160., 155.);
+                stage.drag_to(&mut app, 210., 190.);
+                stage.release(&mut app, 210., 190.);
+            }
+            let project = &app.state.project;
+            let placed = &project.q0rgs[0].layers[0].placements;
+            assert_eq!(placed.len(), 1, "{tool:?} {mode:?} {}", app.session.status);
+            assert_eq!(placed[0].target, Target::Q0rg(2));
+            assert!(crate::graphics::is_drawing_object(&project.q0rgs[1]));
+            assert!(matches!(
+                app.session.selection,
+                Selection::Placement {
+                    placement_idx: 0,
+                    ..
+                }
+            ));
+            let Asset::Vector(vector) = &project.assets[0] else {
+                panic!()
+            };
+            assert!(!vector.paths.is_empty());
+            if matches!(
+                tool,
+                Tool::Rectangle | Tool::Oval | Tool::Polygon | Tool::Pen
+            ) {
+                assert!(vector.fill.is_some() && vector.stroke.is_some(), "{tool:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn object_drawing_select_drag_eraser_and_double_click_work_on_stage() {
+        let mut app = object_drawing_app();
+        app.session.current_tool = Tool::Rectangle;
+        let mut stage = StageHarness::new(&mut app);
+        for x in [110., 180.] {
+            stage.press(&mut app, x, 120.);
+            stage.drag_to(&mut app, x + 100., 220.);
+            stage.release(&mut app, x + 100., 220.);
+        }
+        app.settings.aids.object_drawing = false;
+        let before = app.state.project.clone();
+        app.session.current_tool = Tool::Eraser;
+        stage.press(&mut app, 140., 160.);
+        stage.drag_to(&mut app, 230., 160.);
+        stage.release(&mut app, 230., 160.);
+        assert_eq!(app.state.project, before);
+        app.session.current_tool = Tool::Select;
+        stage.press(&mut app, 195., 160.);
+        stage.drag_to(&mut app, 255., 160.);
+        stage.release(&mut app, 255., 160.);
+        let placed = &app.state.project.q0rgs[0].layers[0].placements;
+        assert_eq!(placed.len(), 2);
+        let old = &before.q0rgs[0].layers[0].placements;
+        assert_eq!(placed[0], old[0]);
+        assert!((placed[1].transform.tx - old[1].transform.tx - 60.).abs() < 0.1);
+        assert_eq!(app.state.project.assets, before.assets);
+        app.settings.aids.object_drawing = true;
+        for _ in 0..2 {
+            stage.press(&mut app, 280., 160.);
+            stage.release(&mut app, 280., 160.);
+        }
+        assert_eq!(app.session.current_q0rg_id, 3);
+        assert!(!crate::object_drawing::enabled(&app));
+        app.session.current_tool = Tool::Brush;
+        app.session.brush_mode = crate::advanced_brush::BrushMode::Classic;
+        stage.press(&mut app, 280., 160.);
+        stage.drag_to(&mut app, 365., 160.);
+        stage.release(&mut app, 365., 160.);
+        assert_eq!(app.state.project.q0rgs.len(), 3);
+        assert_ne!(app.state.project.assets, before.assets);
+        app.handle(&stage.ctx, crate::app::Action::ExitQ0rg);
+        assert!(crate::object_drawing::enabled(&app));
+        stage.press(&mut app, 140., 160.);
+        stage.drag_to(&mut app, 240., 160.);
+        stage.release(&mut app, 240., 160.);
+        assert_eq!(app.state.project.q0rgs.len(), 4);
+    }
+
     #[test]
     fn single_click_picks_one_piece_and_double_click_picks_its_outline() {
         let mut project = project_with_line();
@@ -39050,6 +39177,85 @@ mod drawing_rework_tests {
             matches!(p.target, Target::Asset(id) if drawn.iter().any(|v| v.asset_id == id && v.stroke.is_some()))
         });
         assert!(fill_at < line_at);
+    }
+
+    #[test]
+    fn object_drawing_does_not_cut_raw_lines_or_merge_paint_in_either_direction() {
+        let mut app = blank_app();
+        app.settings.aids.split_crossings = true;
+        draw_line(&mut app, (80., 150.), (220., 150.));
+        brush(&mut app, (100., 250., 150., 300.), red());
+        let raw = app.state.project.assets.clone();
+        app.settings.aids.object_drawing = true;
+        draw_line(&mut app, (160., 100.), (160., 200.));
+        brush(&mut app, (120., 250., 180., 300.), red());
+        assert_eq!(app.state.project.assets[..raw.len()], raw);
+        let objects = app.state.project.assets[raw.len()..].to_vec();
+        assert_eq!(objects.len(), 2);
+        app.settings.aids.object_drawing = false;
+        draw_line(&mut app, (100., 175.), (200., 175.));
+        brush(&mut app, (140., 250., 200., 300.), red());
+        for object in objects {
+            assert!(app.state.project.assets.contains(&object));
+        }
+        assert_eq!(
+            crate::graphics::unused_groups(&app.state.project),
+            Vec::<u16>::new()
+        );
+    }
+
+    #[test]
+    fn object_drawing_on_a_hold_round_trips_undo_duplicate_and_break_apart() {
+        use crate::app::Action;
+        let mut app = blank_app();
+        draw_line(&mut app, (0., 0.), (50., 50.));
+        app.settings.aids.object_drawing = true;
+        app.settings.drawing.select_drawn = true;
+        app.settings.drawing.then_select = true;
+        app.session.current_tool = Tool::Rectangle;
+        app.session.current_frame = 3;
+        app.session.fill_gradient = Some(crate::paint::PaintGradient::preset(
+            0,
+            q0s_format::v2::GradientKind::Linear,
+            0.,
+        ));
+        let before = app.state.project.clone();
+        let paint = gradient_paint_begin(&mut app).unwrap();
+        draw_rect(&mut app);
+        gradient_paint_end(&mut app, paint);
+        let drawn = app.state.project.clone();
+        assert_eq!(app.session.current_tool, Tool::Select);
+        let selected = app.session.selection.clone();
+        let layer = &drawn.q0rgs[0].layers[0];
+        assert_eq!(layer.keyframe_frames(), vec![0, 3]);
+        assert_eq!(layer.placements[0], before.q0rgs[0].layers[0].placements[0]);
+        assert_eq!(layer.placements[1].frame, 3);
+        assert_eq!(layer.placements[2].frame, 3);
+        let original = drawn.q0rgs.last().unwrap();
+        assert!(crate::graphics::is_drawing_object(original));
+        let id = drawn.assets.last().unwrap().id();
+        assert!(drawn.asset_appearances[&id].fill_gradient.is_some());
+        let ctx = Context::default();
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, before);
+        app.handle(&ctx, Action::Redo);
+        assert_eq!(app.state.project, drawn);
+
+        let lean = crate::graphics::lean_for_save(&drawn);
+        let bytes = q0s_format::v2::write_packed(lean.as_ref().unwrap_or(&drawn)).unwrap();
+        app.state.project = q0s_format::v2::parse(&bytes).unwrap();
+        app.session.selection = selected;
+        app.handle(&ctx, Action::DuplicateSelection);
+        let copy = app.state.project.q0rgs.last().unwrap();
+        assert!(crate::graphics::is_drawing_object(copy));
+        assert_ne!(copy.q0rg_id, original.q0rg_id);
+        assert_ne!(copy.layers[0].placements[0].target, Target::Asset(id));
+        app.handle(&ctx, Action::BreakApartSelection);
+        let parent = &app.state.project.q0rgs[0].layers[0];
+        assert_eq!(parent.placements[2].target, Target::Q0rg(original.q0rg_id));
+        let broken = parent.placements.last().unwrap();
+        assert!(matches!(broken.target, Target::Asset(_)));
+        assert_eq!(broken.transform, Transform2D::IDENTITY);
     }
 
     #[test]

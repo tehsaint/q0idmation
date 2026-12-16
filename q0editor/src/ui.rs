@@ -115,6 +115,7 @@ pub(crate) enum Icon {
     Indent,
     Outdent,
     Fit,
+    ObjectDrawing,
     Back,
     Menu,
     Record,
@@ -1814,6 +1815,15 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
             line((0.86, 0.18), (0.86, 0.82));
             line((0.16, 0.5), (0.70, 0.5));
             path(&[(0.36, 0.30), (0.16, 0.5), (0.36, 0.70)]);
+        }
+        Icon::ObjectDrawing => {
+            painter.rect_stroke(r(0.13, 0.13, 0.87, 0.87), 0.0, thin);
+            for x in [0.13, 0.87] {
+                for y in [0.13, 0.87] {
+                    painter.rect_filled(r(x - 0.09, y - 0.09, x + 0.09, y + 0.09), 0.4, color);
+                }
+            }
+            dot(0.5, 0.5, 0.23);
         }
         Icon::Fit => {
             painter.rect_filled(r(0.32, 0.32, 0.68, 0.68), unit * 0.06, tint);

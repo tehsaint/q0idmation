@@ -65,7 +65,8 @@ impl Category {
             | C::ToolEyedropper
             | C::ToolText
             | C::ToolRig
-            | C::ToggleSnap => Self::Tools,
+            | C::ToggleSnap
+            | C::ToggleObjectDrawing => Self::Tools,
             C::Undo
             | C::Redo
             | C::Cut

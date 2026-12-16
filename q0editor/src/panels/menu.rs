@@ -640,6 +640,23 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
                 app.queue(Action::ToggleSnap);
                 ui.close_menu();
             }
+            let editing = crate::object_drawing::editing(app);
+            let label = app.settings.hotkeys.hint(
+                ShortcutCommand::ToggleObjectDrawing,
+                "Object Drawing Mode",
+            );
+            if ui
+                .add_enabled(
+                    !editing,
+                    egui::SelectableLabel::new(!editing && app.settings.aids.object_drawing, label),
+                )
+                .on_hover_text(crate::object_drawing::HINT)
+                .on_disabled_hover_text(crate::object_drawing::EDIT_HINT)
+                .clicked()
+            {
+                app.queue(Action::ToggleObjectDrawing);
+                ui.close_menu();
+            }
             for (label, shortcut, current_only) in [
                 (
                     "Fast Preview — All Scenes",
@@ -999,6 +1016,7 @@ fn action_for_shortcut(command: ShortcutCommand) -> Option<Action> {
         C::ToolText => Action::SelectTool(crate::state::Tool::Text),
         C::ToolRig => Action::SelectTool(crate::state::Tool::Rig),
         C::ToggleSnap => Action::ToggleSnap,
+        C::ToggleObjectDrawing => Action::ToggleObjectDrawing,
         C::StageOnly => Action::ToggleStageOnly,
         C::Fullscreen => Action::ToggleFullscreen,
         C::PerformanceSnapshot | C::ClearSelection | C::OpenChat | C::SelectAll => return None,
@@ -1174,6 +1192,7 @@ pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
             test(ShortcutCommand::NextFrame);
             test(ShortcutCommand::ClearSelection);
             test(ShortcutCommand::ToggleSnap);
+            test(ShortcutCommand::ToggleObjectDrawing);
             test(ShortcutCommand::OpenChat);
             test(ShortcutCommand::StageOnly);
             test(ShortcutCommand::Fullscreen);
@@ -1228,31 +1247,61 @@ pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
 mod shortcut_tests {
     use super::*;
 
+    fn press_key(ctx: &egui::Context, app: &mut EditorApp, key: Key, modifiers: Modifiers) {
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            },
+            |ctx| handle_global_shortcuts(app, ctx),
+        );
+        app.flush_pending_actions();
+    }
+
+    #[test]
+    fn object_drawing_shortcut_is_rebindable_and_respects_text_focus() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::default();
+        assert!(!app.settings.aids.object_drawing);
+        press_key(&ctx, &mut app, Key::J, Modifiers::NONE);
+        assert!(app.settings.aids.object_drawing);
+        app.settings.hotkeys.assign(
+            ShortcutCommand::ToggleObjectDrawing,
+            ShortcutChord::key(ShortcutKey::F2),
+        );
+        press_key(&ctx, &mut app, Key::J, Modifiers::NONE);
+        assert!(app.settings.aids.object_drawing);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut String::new()).request_focus();
+            });
+        });
+        press_key(&ctx, &mut app, Key::F2, Modifiers::NONE);
+        assert!(app.settings.aids.object_drawing);
+        press_key(
+            &egui::Context::default(),
+            &mut app,
+            Key::F2,
+            Modifiers::NONE,
+        );
+        assert!(!app.settings.aids.object_drawing);
+    }
+
     #[test]
     fn frame_keys_step_the_playhead_and_follow_overrides() {
         let ctx = egui::Context::default();
         let mut app = EditorApp::default();
         app.session.current_frame = 2;
-        let press = |app: &mut EditorApp, key, modifiers| {
-            let _ = ctx.run(
-                egui::RawInput {
-                    modifiers,
-                    events: [true, false]
-                        .map(|pressed| egui::Event::Key {
-                            key,
-                            physical_key: Some(key),
-                            pressed,
-                            repeat: false,
-                            modifiers,
-                        })
-                        .to_vec(),
-                    ..Default::default()
-                },
-                |ctx| handle_global_shortcuts(app, ctx),
-            );
-            app.flush_pending_actions();
-        };
-
+        let press = |app: &mut EditorApp, key, modifiers| press_key(&ctx, app, key, modifiers);
         for (key, mods, expected) in [
             (Key::Comma, Modifiers::SHIFT, 1),
             (Key::Comma, Modifiers::NONE, 0),
