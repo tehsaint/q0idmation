@@ -3384,11 +3384,17 @@ fn placement_properties(
                             &app.state.project,
                             revision,
                             |bounds, _| {
-                                bounds.target_local_bbox(&app.state.project, target).map(
-                                    |(x0, y0, x1, y1)| {
+                                bounds
+                                    .placement_shown_local_bbox(
+                                        &app.state.project,
+                                        q0rg_id,
+                                        layer_id,
+                                        placement_idx,
+                                        current_frame,
+                                    )
+                                    .map(|(x0, y0, x1, y1)| {
                                         q0s_format::v2::Vec2::new((x0 + x1) * 0.5, (y0 + y1) * 0.5)
-                                    },
-                                )
+                                    })
                             },
                         )
                     })

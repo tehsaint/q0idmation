@@ -18560,9 +18560,24 @@ fn q0rg_visible_body_contains_point(
             .map(std::rc::Rc::new),
     };
     for layer in q0rg.layers.iter().rev() {
-        // A nested symbol's mask is not its selectable artwork. Do not clip
-        // the remaining content either: masking only affects painted pixels.
         if !crate::render::symbol_content_layer_is_visible(project, q0rg_id, layer.layer_id) {
+            continue;
+        }
+        if crate::render::layer_has_mask_assignment(project, q0rg_id, layer.layer_id) {
+            let Some(inverse) = parent.inverse() else {
+                continue;
+            };
+            if crate::render::masked_layer_hits_point(
+                project,
+                q0rg,
+                layer,
+                local_frame,
+                inverse.apply(point),
+                textures.as_deref_mut(),
+                revision,
+            ) {
+                return true;
+            }
             continue;
         }
         let active_states = match (textures.as_deref_mut(), revision) {

@@ -103,6 +103,66 @@ pub(crate) fn frame_region_hits(
     results
 }
 
+/// Measure a layer in symbol space using the same clipped triangles as marquee
+/// selection. Only the resulting rectangle needs to survive in the frame cache.
+pub(super) fn masked_layer_bounds(
+    project: &ProjectV2,
+    symbol: &Q0rg,
+    layer: &Layer,
+    frame: u16,
+    textures: &mut Option<Box<TextureCache>>,
+) -> Option<Bounds> {
+    let textures = textures.get_or_insert_with(Box::default);
+    let mut picker = Picker::new(project, symbol.q0rg_id, textures, None);
+    let bounds = std::cell::Cell::new(Rect::NOTHING);
+    let area = Area::from_rect(Rect::EVERYTHING).with_mask(None, Some(Capture::Bounds(&bounds)));
+    picker.visit_painted_layer(
+        symbol,
+        layer,
+        frame,
+        area,
+        (area, Affine::IDENTITY),
+        1,
+        false,
+        |_, _| false,
+    );
+    let r = bounds.get();
+    r.is_positive()
+        .then_some((r.min.x, r.min.y, r.max.x, r.max.y))
+}
+
+pub(crate) fn masked_layer_hits_point(
+    project: &ProjectV2,
+    symbol: &Q0rg,
+    layer: &Layer,
+    frame: u16,
+    point: Vec2,
+    textures: Option<&mut TextureCache>,
+    revision: Option<(u64, u64)>,
+) -> bool {
+    let mut fallback;
+    let textures = match textures {
+        Some(textures) => textures,
+        None => {
+            fallback = Box::<TextureCache>::default();
+            &mut *fallback
+        }
+    };
+    let mut picker = Picker::new(project, symbol.q0rg_id, textures, revision);
+    let p = pos2(point.x, point.y);
+    let area = Area::from_rect(Rect::from_min_max(p, p));
+    picker.visit_painted_layer(
+        symbol,
+        layer,
+        frame,
+        area,
+        (area, Affine::IDENTITY),
+        1,
+        false,
+        |_, _| true,
+    )
+}
+
 struct Picker<'a, 'cache> {
     project: &'a ProjectV2,
     lookup: RenderLookup<'a>,
@@ -205,6 +265,23 @@ impl<'a, 'cache> Picker<'a, 'cache> {
             {
                 return false;
             }
+            // For a point, every mask and the art must cover that very point.
+            // A zero-area query cannot be turned into a clipping polygon.
+            if area.is_point() {
+                if !self.visit_layer(
+                    q0rg_id,
+                    mask,
+                    frame,
+                    area,
+                    (stroke_area, affine),
+                    depth,
+                    false,
+                    |_, _| true,
+                ) {
+                    return false;
+                }
+                continue;
+            }
             let output = RefCell::new(Vec::new());
             let clip = clipped.as_deref().or(area.clip);
             // The captured geometry is expressed in the same coordinates as
@@ -213,8 +290,11 @@ impl<'a, 'cache> Picker<'a, 'cache> {
                 q0rg_id,
                 mask,
                 frame,
-                area.with_mask(clip, Some(&output)),
-                (stroke_area.with_mask(clip, Some(&output)), affine),
+                area.with_mask(clip, Some(Capture::Pieces(&output))),
+                (
+                    stroke_area.with_mask(clip, Some(Capture::Pieces(&output))),
+                    affine,
+                ),
                 depth,
                 false,
                 |_, _| false,
@@ -629,12 +709,27 @@ fn stroke_paths_hit(
 }
 
 #[derive(Clone, Copy)]
+enum Capture<'a> {
+    Pieces(&'a RefCell<Vec<ClipPolygon>>),
+    Bounds(&'a std::cell::Cell<Rect>),
+}
+
+impl Capture<'_> {
+    fn record(self, piece: ClipPolygon) {
+        match self {
+            Self::Pieces(output) => output.borrow_mut().push(piece),
+            Self::Bounds(bounds) => bounds.set(bounds.get().union(piece.bounds)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Area<'a> {
     corners: [Pos2; 4],
     bounds: Rect,
     to_reference: Affine,
     clip: Option<&'a [ClipPolygon]>,
-    capture: Option<&'a RefCell<Vec<ClipPolygon>>>,
+    capture: Option<Capture<'a>>,
 }
 
 impl<'a> Area<'a> {
@@ -674,9 +769,18 @@ impl<'a> Area<'a> {
         })
     }
 
+    fn is_point(self) -> bool {
+        self.bounds.min == self.bounds.max
+    }
+
     fn to_local(self, affine: Affine) -> Option<Self> {
         let inverse = affine.inverse()?;
-        let mut area = self.map(|point| Some(inverse.apply(point)))?;
+        // An unrestricted bounds query stays unrestricted under a transform.
+        let mut area = if self.bounds == Rect::EVERYTHING {
+            self
+        } else {
+            self.map(|point| Some(inverse.apply(point)))?
+        };
         area.to_reference = Affine::compose(self.to_reference, affine);
         Some(area)
     }
@@ -684,11 +788,24 @@ impl<'a> Area<'a> {
     fn with_mask<'b>(
         self,
         clip: Option<&'b [ClipPolygon]>,
-        capture: Option<&'b RefCell<Vec<ClipPolygon>>>,
+        capture: Option<Capture<'b>>,
     ) -> Area<'b> {
+        // A small mask over a large bitmap only needs the pixels under the
+        // mask. Its pieces are already in the query's reference space.
+        let mut region = self;
+        if self.bounds == Rect::EVERYTHING {
+            if let Some(pieces) = clip {
+                let bounds = pieces
+                    .iter()
+                    .fold(Rect::NOTHING, |r, piece| r.union(piece.bounds));
+                if let Some(local) = Area::from_rect(bounds).to_local(self.to_reference) {
+                    region = local;
+                }
+            }
+        }
         Area {
-            corners: self.corners,
-            bounds: self.bounds,
+            corners: region.corners,
+            bounds: region.bounds,
             to_reference: self.to_reference,
             clip,
             capture,
@@ -700,7 +817,9 @@ impl<'a> Area<'a> {
     }
 
     fn overlaps(self, polygon: &[Pos2]) -> bool {
-        if separated(&self.corners, polygon) || separated(polygon, &self.corners) {
+        let unrestricted = self.bounds == Rect::EVERYTHING;
+        if !unrestricted && (separated(&self.corners, polygon) || separated(polygon, &self.corners))
+        {
             return false;
         }
         let to_reference = |point: Pos2| {
@@ -720,10 +839,11 @@ impl<'a> Area<'a> {
                 .iter()
                 .filter(|piece| piece.bounds.intersects(bounds));
             if let Some(output) = self.capture {
-                let mut output = output.borrow_mut();
-                output.extend(
-                    matching.filter_map(|piece| ClipPolygon::intersect(points, &piece.points)),
-                );
+                for piece in
+                    matching.filter_map(|piece| ClipPolygon::intersect(points, &piece.points))
+                {
+                    output.record(piece);
+                }
                 return false;
             }
             return matching.into_iter().any(|piece| {
@@ -731,12 +851,20 @@ impl<'a> Area<'a> {
             });
         }
         if let Some(output) = self.capture {
-            if let Some(mut piece) = ClipPolygon::intersect(polygon, &self.corners) {
+            if unrestricted {
+                let points: Vec<_> = polygon.iter().copied().map(to_reference).collect();
+                if polygon_area_twice(&points).abs() > 0. {
+                    output.record(ClipPolygon {
+                        bounds: Rect::from_points(&points),
+                        points,
+                    });
+                }
+            } else if let Some(mut piece) = ClipPolygon::intersect(polygon, &self.corners) {
                 for point in &mut piece.points {
                     *point = to_reference(*point);
                 }
                 piece.bounds = Rect::from_points(&piece.points);
-                output.borrow_mut().push(piece);
+                output.record(piece);
             }
             return false;
         }
@@ -766,20 +894,35 @@ impl<'a> Area<'a> {
         y1: i32,
         mut opaque: impl FnMut(i32, i32) -> bool,
     ) -> bool {
+        if self.is_point() {
+            let x = self.bounds.min.x.floor() as i32;
+            let y = self.bounds.min.y.floor() as i32;
+            return (x0..x1).contains(&x) && (y0..y1).contains(&y) && opaque(x, y);
+        }
         let xmin = x0.max(self.bounds.min.x.floor() as i32);
         let xmax = x1.min(self.bounds.max.x.ceil() as i32);
         let ymin = y0.max(self.bounds.min.y.floor() as i32);
         let ymax = y1.min(self.bounds.max.y.ceil() as i32);
+        // Coalesce adjacent opaque pixels when collecting geometry. A solid
+        // bitmap should not allocate a separate clipping polygon per pixel.
         (ymin..ymax).any(|y| {
-            (xmin..xmax).any(|x| {
-                opaque(x, y)
-                    && self.overlaps_rect(as_rect((
-                        x as f32,
-                        y as f32,
-                        (x + 1) as f32,
-                        (y + 1) as f32,
-                    )))
-            })
+            let mut x = xmin;
+            while x < xmax {
+                let left = x;
+                x += 1;
+                if !opaque(left, y) {
+                    continue;
+                }
+                if self.capture.is_some() {
+                    while x < xmax && opaque(x, y) {
+                        x += 1;
+                    }
+                }
+                if self.overlaps_rect(as_rect((left as f32, y as f32, x as f32, (y + 1) as f32))) {
+                    return true;
+                }
+            }
+            false
         })
     }
 }
@@ -979,8 +1122,7 @@ mod tests {
         assert!(!hit((1.1, 1.1, 1.9, 1.9)));
     }
 
-    #[test]
-    fn marquee_checks_the_shared_area_of_mask_and_artwork() {
+    fn masked_symbol() -> ProjectV2 {
         let mut project = crate::state::default_project();
         let artwork = vector(
             10,
@@ -1024,6 +1166,241 @@ mod tests {
         instance.transform.tx = 100.;
         project.q0rgs[0].layers[0].placements.push(instance);
         project.q0rgs.push(symbol);
+        project
+    }
+
+    #[test]
+    fn rotated_symbol_handles_fit_the_painted_intersection_on_the_shown_frame() {
+        let mut project = masked_symbol();
+        let layer = &mut project.q0rgs[0].layers[0];
+        layer.placements[0].transform.rotation = 0.19;
+        let layer = &project.q0rgs[0].layers[0];
+        let instance = &layer.placements[0];
+        let mut cache = PlacementBoundsCache::new(&project);
+        // The intersection is a small triangle. Intersecting just the two
+        // bounding rectangles would still leave most of the hidden artwork.
+        for (frame, local) in [(0, (60., 20., 80., 40.)), (1, (60., 20., 95., 85.))] {
+            assert_eq!(
+                placement_shown_local_bbox(&project, 1, layer, 0, frame),
+                Some(local)
+            );
+            assert_eq!(
+                cache.placement_shown_local_bbox(&project, 1, 1, 0, frame),
+                Some(local)
+            );
+            let world = transformed_rect_bounds(local, Affine::from_transform(instance.transform));
+            assert_eq!(placement_frame_bbox(&project, instance, frame), world);
+            assert_eq!(cache.placement_frame_bbox(&project, instance, frame), world);
+        }
+    }
+
+    #[test]
+    fn rotated_symbol_clicks_pass_through_the_hidden_corner() {
+        let mut project = masked_symbol();
+        let instance = &mut project.q0rgs[0].layers[0].placements[0];
+        instance.transform.rotation = 0.19;
+        let transform = Affine::from_transform(instance.transform);
+        let hit = |frame, x, y| {
+            crate::tools::hit_test_placement_pub(
+                &project,
+                1,
+                frame,
+                transform.apply(Vec2::new(x, y)),
+            )
+        };
+        assert_eq!(hit(0, 64., 24.), Some((1, 0)));
+        assert_eq!(hit(0, 76., 36.), None, "hidden inside the cropped frame");
+        assert_eq!(hit(0, 80., 75.), None, "outside the cropped frame");
+        assert_eq!(
+            hit(1, 80., 75.),
+            Some((1, 0)),
+            "blank mask releases the drawing"
+        );
+    }
+
+    #[test]
+    fn a_bitmap_mask_can_leave_a_hole_over_another_object() {
+        use crate::state::Selection;
+        let mut project = masked_symbol();
+        let mut rgba = vec![0; 5 * 2 * 4];
+        for (x, y) in [(1, 0), (3, 0), (1, 1), (2, 1)] {
+            rgba[(5 * y + x) * 4 + 3] = 255;
+        }
+        project
+            .assets
+            .push(Asset::Bitmap(q0s_format::v2::BitmapAsset {
+                asset_id: 12,
+                width: 5,
+                height: 2,
+                rgba: Arc::new(rgba),
+            }));
+        let mask = &mut project.q0rgs[1].layers[1].placements[0];
+        mask.target = Target::Asset(12);
+        mask.transform = Transform2D {
+            tx: 60.,
+            ty: 20.,
+            sx: 6.,
+            sy: 8.,
+            ..Transform2D::IDENTITY
+        };
+        let mut behind = placement(Target::Asset(10), 0);
+        behind.transform.tx = 100.;
+        project.q0rgs[0].layers[0].placements.insert(0, behind);
+        let mut app = crate::app::EditorApp::default();
+        app.state.project = project;
+        let reference = PlacementRef {
+            q0rg_id: 1,
+            layer_id: 1,
+            placement_idx: 1,
+        };
+        let frame = crate::tools::frames_single_placement_frame(&mut app, reference, 0).unwrap();
+        assert_eq!(frame.local_bbox, Some((66., 20., 84., 36.)));
+        assert_eq!(frame.default_pivot, Some(Vec2::new(175., 28.)));
+        for (x, y, index) in [
+            (167., 21., 1),
+            (175., 21., 0),
+            (175., 30., 1),
+            (190., 55., 0),
+        ] {
+            let hit = crate::tools::selection_at_point_cached(
+                &app.state.project,
+                &mut app.textures,
+                1,
+                0,
+                Vec2::new(x, y),
+            );
+            assert_eq!(
+                hit,
+                Some(Selection::Placement {
+                    q0rg_id: 1,
+                    layer_id: 1,
+                    placement_idx: index
+                }),
+                "at {x}, {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transparent_mask_hides_only_its_own_content() {
+        let mut project = masked_symbol();
+        project.q0rgs[1].layers[1].placements[0].fx.opacity = 0.;
+        assert_eq!(q0rg_shown_bbox(&project, 2, 0, 8), None);
+        assert_eq!(
+            crate::tools::hit_test_placement_pub(&project, 1, 0, Vec2::new(165., 25.)),
+            None
+        );
+        let symbol = &mut project.q0rgs[1];
+        let mut sibling = symbol.layers[0].clone();
+        sibling.layer_id = 3;
+        sibling.placements[0].transform.tx = 110.;
+        symbol.layers.push(sibling);
+        assert_eq!(
+            q0rg_shown_bbox(&project, 2, 0, 8),
+            Some((170., 20., 205., 85.))
+        );
+        assert_eq!(
+            crate::tools::hit_test_placement_pub(&project, 1, 0, Vec2::new(275., 25.)),
+            Some((1, 0))
+        );
+        project
+            .layer_metadata
+            .get_mut(&LayerKey::new(2, 2))
+            .unwrap()
+            .hidden = true;
+        assert_eq!(
+            q0rg_shown_bbox(&project, 2, 0, 8),
+            Some((60., 20., 205., 85.))
+        );
+    }
+
+    #[test]
+    fn nested_clipping_combines_with_the_outer_folder_mask() {
+        let mut project = masked_symbol();
+        let mut wrapper = project.q0rgs[0].clone();
+        wrapper.q0rg_id = 3;
+        wrapper.layers[0].placements[0].transform.tx = 10.;
+        let mut mask = placement(Target::Asset(10), 0);
+        mask.transform.tx = 20.;
+        wrapper.layers.push(Layer {
+            layer_id: 2,
+            placements: vec![mask],
+            ..wrapper.layers[0].clone()
+        });
+        wrapper.layers.push(Layer {
+            layer_id: 3,
+            placements: vec![],
+            ..wrapper.layers[0].clone()
+        });
+        project.layer_metadata.insert(
+            LayerKey::new(3, 1),
+            LayerMetadata {
+                parent_folder_id: Some(3),
+                ..Default::default()
+            },
+        );
+        project.layer_metadata.insert(
+            LayerKey::new(3, 2),
+            LayerMetadata {
+                kind: q0s_format::v2::LayerKind::Mask,
+                ..Default::default()
+            },
+        );
+        project.layer_metadata.insert(
+            LayerKey::new(3, 3),
+            LayerMetadata {
+                kind: q0s_format::v2::LayerKind::Folder,
+                mask_layer_id: Some(2),
+                ..Default::default()
+            },
+        );
+        project.q0rgs.push(wrapper);
+        project.q0rgs[0].layers[0].placements[0].target = Target::Q0rg(3);
+        let mut bounds = PlacementBoundsCache::new(&project);
+        assert_eq!(
+            bounds.q0rg_shown_bbox(&project, 3, 0),
+            Some((80., 20., 90., 30.))
+        );
+        assert_eq!(
+            bounds.q0rg_shown_bbox(&project, 3, 1),
+            Some((80., 20., 105., 85.))
+        );
+        let hit = |x, y| crate::tools::hit_test_placement_pub(&project, 1, 0, Vec2::new(x, y));
+        assert_eq!(hit(182., 22.), Some((1, 0)));
+        assert_eq!(hit(175., 22.), None);
+        assert_eq!(hit(188., 28.), None);
+    }
+
+    #[test]
+    fn a_tweened_mask_moves_the_box_but_its_source_is_still_editable_inside() {
+        let mut project = masked_symbol();
+        let mask = &mut project.q0rgs[1].layers[1];
+        mask.explicit_keyframes = vec![0, 2];
+        mask.placements[0].tween = Tween::Linear { to_frame: 2 };
+        let mut end = placement(Target::Asset(11), 2);
+        end.transform.tx = 20.;
+        mask.placements.push(end);
+        let mut cache = PlacementBoundsCache::new(&project);
+        for (frame, right, bottom) in [(0, 80., 40.), (1, 90., 50.), (2, 95., 60.), (0, 80., 40.)] {
+            assert_eq!(
+                cache.q0rg_shown_bbox(&project, 2, frame),
+                Some((60., 20., right, bottom))
+            );
+        }
+        let mut app = crate::app::EditorApp::default();
+        app.state.project = project;
+        let mask_ref = PlacementRef {
+            q0rg_id: 2,
+            layer_id: 2,
+            placement_idx: 0,
+        };
+        let source = crate::tools::frames_single_placement_frame(&mut app, mask_ref, 0).unwrap();
+        assert_eq!(source.local_bbox, Some((0., 0., 100., 100.)));
+    }
+
+    #[test]
+    fn marquee_checks_the_shared_area_of_mask_and_artwork() {
+        let project = masked_symbol();
         let mut textures = TextureCache::default();
         let revision = (1, 1);
         let visible = (162., 22., 168., 27.);

@@ -34,7 +34,7 @@ use q0s_format::v2::{
 
 mod history;
 mod marquee;
-pub(crate) use marquee::{frame_region_hits, marquee_candidates};
+pub(crate) use marquee::{frame_region_hits, marquee_candidates, masked_layer_hits_point};
 
 const Q0RG_RECURSION_LIMIT: u8 = 8;
 const BEZIER_SAMPLES_PER_SEGMENT: usize = 16;
@@ -7462,7 +7462,7 @@ fn mask_layer_has_active_art(
             .is_empty()
 }
 
-fn layer_has_mask_assignment(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> bool {
+pub(crate) fn layer_has_mask_assignment(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> bool {
     let mut current = Some(layer_id);
     for _ in 0..=q0s_format::v2::MAX_LAYER_FOLDER_NESTING_DEPTH {
         let Some(id) = current else {
@@ -12098,7 +12098,7 @@ fn asset_stroke_padding(asset: &Asset) -> f32 {
 
 /// Mask source artwork controls clipping, not the body of an enclosing symbol.
 /// Direct selection on the mask's own timeline still uses ordinary layer rules.
-/// Masked content contributes its full bounds regardless of the clipping shape.
+/// Clipped layers are measured separately, after applying their masks.
 pub(crate) fn symbol_content_layer_is_visible(
     project: &ProjectV2,
     q0rg_id: u16,
@@ -12636,9 +12636,15 @@ fn q0rg_shown_bbox(
     } else {
         0
     };
+    let mut masks = None;
     let mut bounds = None;
     for layer in &q0rg.layers {
         if !symbol_content_layer_is_visible(project, q0rg_id, layer.layer_id) {
+            continue;
+        }
+        if layer_has_mask_assignment(project, q0rg_id, layer.layer_id) {
+            let clipped = marquee::masked_layer_bounds(project, q0rg, layer, local, &mut masks);
+            bounds = union_bbox(bounds, clipped);
             continue;
         }
         for active in q0s_format::raster::active_placement_states_at(layer, local) {
@@ -12909,9 +12915,15 @@ impl PlacementBoundsCache {
         if let Some(cached) = self.q0rg_frame_bounds.get(&(q0rg_id, local, depth)) {
             return *cached;
         }
+        let mut masks = None;
         let mut bounds = None;
         for layer in &q0rg.layers {
             if !symbol_content_layer_is_visible(project, q0rg_id, layer.layer_id) {
+                continue;
+            }
+            if layer_has_mask_assignment(project, q0rg_id, layer.layer_id) {
+                let clipped = marquee::masked_layer_bounds(project, q0rg, layer, local, &mut masks);
+                bounds = union_bbox(bounds, clipped);
                 continue;
             }
             let has_child_q0rg = layer
@@ -13128,6 +13140,12 @@ impl PlacementBoundsCache {
         for layer in &q0rg.layers {
             if !symbol_content_layer_is_visible(project, q0rg_id, layer.layer_id) {
                 continue;
+            }
+            // A mask can change on a different key or tween from the artwork.
+            // The all-frames box is not the body of a clipped instance.
+            if layer_has_mask_assignment(project, q0rg_id, layer.layer_id) {
+                is_static = false;
+                break;
             }
             for placement in &layer.placements {
                 if !matches!(placement.tween, Tween::None) {
