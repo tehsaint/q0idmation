@@ -3496,6 +3496,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "q0fla",
  "q0icon",
  "q0qir",
  "q0s-format",

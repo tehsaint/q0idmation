@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Profile {
     pub movie: Option<PathBuf>,
+    /// Native projects to pack as rooms/<file stem>.q0s beside the QIR app.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<PathBuf>,
+    /// An AIR profile publishes an indexed collection of q1s scenes with
+    /// preserved ActionScript. It does not produce a QIR bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air: Option<AirOptions>,
     /// PNG for the window, the exe, the Linux menu and the launcher.
     pub icon: Option<PathBuf>,
     /// Re-save the movie packed before embedding it: smaller apps, and old
@@ -26,6 +33,8 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             movie: None,
+            rooms: Vec::new(),
+            air: None,
             icon: None,
             repack: true,
             manifest: q0qir::Manifest::default(),
@@ -36,6 +45,21 @@ impl Default for Profile {
             output: OutputOptions::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AirOptions {
+    /// Captive AIR runtime, descriptor, extensions and media.
+    pub resources: PathBuf,
+    /// Editable scene tree. Each .q1s has an adjacent .qflash source.
+    pub scenes: PathBuf,
+    /// JSON array of SWF paths relative to the built application.
+    pub index: PathBuf,
+    /// Output filename, including .exe.
+    pub executable: String,
+    /// Optional SHA-256 of the original launcher's PE .text section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,22 +160,55 @@ impl Default for OutputOptions {
 }
 
 impl Profile {
+    fn project_paths_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        let profile_paths = [&mut self.movie, &mut self.icon, &mut self.output.folder];
+        self.air
+            .iter_mut()
+            .flat_map(|air| [&mut air.resources, &mut air.scenes, &mut air.index])
+            .chain(self.rooms.iter_mut())
+            .chain(profile_paths.into_iter().flatten())
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+        let mut profile: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        // Multi-file projects travel as a directory. Keep the established
+        // convention for resolving paths in older single-movie profiles.
+        if profile.air.is_some() || !profile.rooms.is_empty() {
+            let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+            let base = absolute.parent().unwrap_or_else(|| Path::new(""));
+            for path in profile.project_paths_mut() {
+                *path = base.join(&*path);
+            }
+        }
+        Ok(profile)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        let mut stored = self.clone();
+        if stored.air.is_some() || !stored.rooms.is_empty() {
+            let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+            if let Some(base) = absolute.parent() {
+                for path in stored.project_paths_mut() {
+                    if let Ok(relative) = path.strip_prefix(base) {
+                        *path = relative.to_path_buf();
+                    }
+                }
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(|error| error.to_string())?;
         std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
     }
 
     /// Where builds go.
     pub fn output_folder(&self) -> Option<PathBuf> {
         self.output.folder.clone().or_else(|| {
-            self.movie
+            self.air
                 .as_ref()
-                .and_then(|movie| movie.parent())
+                .map(|air| &air.scenes)
+                .or(self.movie.as_ref())
+                .and_then(|path| path.parent())
                 .map(|folder| folder.join("build"))
         })
     }
@@ -219,6 +276,37 @@ mod tests {
             let id = default_app_id(name, author);
             assert!(q0qir::is_app_id(&id), "{name:?} by {author:?} gave {id:?}");
         }
+    }
+
+    #[test]
+    fn saving_a_native_profile_keeps_its_relative_room_sources() {
+        let dir =
+            std::env::temp_dir().join(format!("q0build-native-profile-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("game.q0build");
+        std::fs::write(
+            &file,
+            r#"{
+            "movie":"rooms/1_01.q1s",
+            "rooms":["rooms/1_01.q1s","other/1_02.q1s"],
+            "icon":"game.png",
+            "output":{"folder":"build"}
+        }"#,
+        )
+        .unwrap();
+        let mut profile = Profile::load(&file).unwrap();
+        assert_eq!(
+            profile.rooms,
+            [dir.join("rooms/1_01.q1s"), dir.join("other/1_02.q1s")]
+        );
+        assert_eq!(profile.output_folder(), Some(dir.join("build")));
+        profile.manifest.app.name = "Edited in Q0Build".into();
+        profile.save(&file).unwrap();
+        let saved: Profile = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(saved.rooms.iter().all(|room| room.is_relative()));
+        assert_eq!(Profile::load(&file).unwrap(), profile);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

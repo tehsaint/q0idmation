@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod air_scene;
 mod apk;
 mod app;
 mod appimage;
@@ -56,6 +57,19 @@ fn main() -> std::process::ExitCode {
         .skip(1)
         .map(std::path::PathBuf::from)
         .collect();
+    if let [flag, input, project] = arguments.as_slice() {
+        if flag.as_os_str() == "--import-swf" {
+            #[cfg(windows)]
+            attach_console();
+            return match air_scene::import(input, project) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     if let [flag, profile] = arguments.as_slice() {
         if flag.as_os_str() == "--build" {
             #[cfg(windows)]

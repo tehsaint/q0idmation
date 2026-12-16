@@ -8,6 +8,9 @@ use crate::icons::AppIcon;
 use crate::profile::Profile;
 use crate::runtimes::{self, Target};
 
+mod air;
+mod rooms;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -24,7 +27,7 @@ pub enum Event {
 
 #[derive(Debug, Clone)]
 pub struct Artifact {
-    pub target: Target,
+    pub target_slug: &'static str,
     pub path: PathBuf,
     pub bytes: u64,
 }
@@ -65,6 +68,14 @@ pub fn targets(profile: &Profile) -> Vec<Target> {
         .collect()
 }
 
+pub fn target_count(profile: &Profile) -> usize {
+    if profile.air.is_some() {
+        1
+    } else {
+        targets(profile).len()
+    }
+}
+
 pub fn spawn(profile: Profile) -> Receiver<Event> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -76,7 +87,11 @@ pub fn spawn(profile: Profile) -> Receiver<Event> {
         if let Err(error) = &result {
             report.log(Level::Bad, error.clone());
         }
-        if profile.output.keep_log {
+        // AIR writes its log inside its validated build directory only.
+        if profile.output.keep_log
+            && profile.air.is_none()
+            && (profile.rooms.is_empty() || result.is_ok())
+        {
             if let Some(folder) = profile.output_folder() {
                 let _ = std::fs::create_dir_all(&folder);
                 let _ =
@@ -254,9 +269,25 @@ pub fn app_icon(profile: &Profile) -> Result<AppIcon, String> {
 }
 
 fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> {
+    if !profile.manifest.rooms.is_empty() {
+        return Err("place the list of room projects in the profile's top-level rooms field; Q0Build generates manifest.rooms".into());
+    }
+    if let Some(options) = &profile.air {
+        if !profile.rooms.is_empty() {
+            return Err("native QIR rooms cannot be combined with an AIR profile".into());
+        }
+        return air::run(profile, options, report);
+    }
     let targets = targets(profile);
     if targets.is_empty() {
         return Err("tick at least one target on the Targets page".into());
+    }
+    if !profile.rooms.is_empty()
+        && targets
+            .iter()
+            .any(|target| !matches!(target, Target::WindowsX64 | Target::WindowsArm64))
+    {
+        return Err("native room packages currently require Windows desktop targets".into());
     }
     let problems = profile.manifest.problems();
     if !problems.is_empty() {
@@ -265,29 +296,46 @@ fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> 
             problems.join("; ")
         ));
     }
-    let folder = profile
+    let output = profile
         .output_folder()
         .ok_or("choose an output folder on the Output page")?;
-    std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    std::fs::create_dir_all(&output).map_err(|error| format!("{}: {error}", output.display()))?;
     report.log(
         Level::Info,
         format!(
             "building {} {} into {}",
             profile.manifest.app.name,
             profile.manifest.app.version,
-            folder.display()
+            output.display()
         ),
     );
 
     report.progress(0.03, "reading the movie");
     let movie = movie_bytes(profile, &mut |level, text| report.log(level, text))?;
-    report.progress(0.08, "preparing the icon");
+    let mut manifest = profile.manifest.clone();
+    let package = if profile.rooms.is_empty() {
+        None
+    } else {
+        Some(rooms::Package::prepare(
+            profile,
+            &output,
+            &movie,
+            &mut manifest,
+            report,
+        )?)
+    };
+    let folder = package
+        .as_ref()
+        .map_or(output.as_path(), |p| p.root.as_path());
+    let rooms = package.as_ref().map_or(&[][..], |p| p.files.as_slice());
+    let start = if package.is_some() { 0.75 } else { 0.1 };
+    report.progress(start - 0.02, "preparing the icon");
     let icon = app_icon(profile)?;
     for note in &icon.notes {
         report.log(Level::Warn, format!("icon: {note}"));
     }
     let bundle = q0qir::Bundle {
-        manifest: profile.manifest.clone(),
+        manifest,
         icon_png: Some(icon.png(256)),
         movie,
     }
@@ -299,9 +347,9 @@ fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> 
 
     let date = today();
     let mut artifacts = Vec::new();
-    let step = 0.85 / targets.len() as f32;
+    let step = (0.95 - start) / targets.len() as f32;
     for (index, target) in targets.iter().enumerate() {
-        let base = 0.1 + step * index as f32;
+        let base = start + step * index as f32;
         report.progress(base, format!("building {}", target.label()));
         let stem = profile.file_stem(target.slug(), &date);
         let path = folder.join(format!("{stem}.{}", target.extension()));
@@ -325,15 +373,21 @@ fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> 
             );
         }
         if profile.output.zip {
-            zip_one(&path).map_err(|error| format!("zipping {}: {error}", path.display()))?;
+            zip_one(&path, rooms)
+                .map_err(|error| format!("zipping {}: {error}", path.display()))?;
         }
         let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         report.log(
             Level::Good,
-            format!("{} → {} ({})", target.label(), path.display(), size(bytes)),
+            format!(
+                "{} → {} ({})",
+                target.label(),
+                output.join(path.file_name().unwrap()).display(),
+                size(bytes)
+            ),
         );
         artifacts.push(Artifact {
-            target: *target,
+            target_slug: target.slug(),
             path,
             bytes,
         });
@@ -343,8 +397,11 @@ fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> 
     }
     if profile.output.checksums {
         report.progress(0.97, "writing checksums");
-        write_checksums(&folder, &artifacts, profile.output.zip)?;
+        write_checksums(folder, &artifacts, profile.output.zip, rooms)?;
         report.log(Level::Info, "SHA256SUMS.txt written");
+    }
+    if let Some(package) = package {
+        package.publish(&output, &mut artifacts, &profile.output)?;
     }
     report.progress(1.0, "done");
     if artifacts.len() < targets.len() {
@@ -391,6 +448,7 @@ fn build_windows(
         let info = crate::winres::FileInfo {
             app: &profile.manifest.app,
             file_name: &file_name,
+            comment: "Built with Q0Build (q0idmation QIR)",
         };
         match crate::winres::apply(path, icon, &info) {
             Ok(()) => report.log(Level::Info, "exe icon and file details written"),
@@ -495,7 +553,7 @@ pub fn elf_size(bytes: &[u8]) -> Option<u64> {
     Some(section_headers + entry_size * count)
 }
 
-fn zip_one(path: &Path) -> std::io::Result<()> {
+fn zip_one(path: &Path, rooms: &[PathBuf]) -> std::io::Result<()> {
     let zip_path = path.with_extension(format!(
         "{}.zip",
         path.extension()
@@ -512,16 +570,30 @@ fn zip_one(path: &Path) -> std::io::Result<()> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     writer.start_file(name, options)?;
-    std::io::Write::write_all(&mut writer, &std::fs::read(path)?)?;
+    std::io::copy(&mut std::fs::File::open(path)?, &mut writer)?;
+    for room in rooms {
+        writer.start_file(
+            room.to_string_lossy().replace('\\', "/"),
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )?;
+        let mut input = std::fs::File::open(path.parent().unwrap().join(room))?;
+        std::io::copy(&mut input, &mut writer)?;
+    }
     writer.finish()?;
     Ok(())
 }
 
-fn write_checksums(folder: &Path, artifacts: &[Artifact], zipped: bool) -> Result<(), String> {
+fn write_checksums(
+    folder: &Path,
+    artifacts: &[Artifact],
+    zipped: bool,
+    rooms: &[PathBuf],
+) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let mut lines = Vec::new();
+    let mut files = Vec::new();
     for artifact in artifacts {
-        let mut files = vec![artifact.path.clone()];
+        files.push(artifact.path.clone());
         if zipped {
             let ext = artifact
                 .path
@@ -530,17 +602,19 @@ fn write_checksums(folder: &Path, artifacts: &[Artifact], zipped: bool) -> Resul
                 .unwrap_or_default();
             files.push(artifact.path.with_extension(format!("{ext}.zip")));
         }
-        for file in files {
-            let bytes =
-                std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-            let digest = Sha256::digest(&bytes);
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            let name = file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            lines.push(format!("{hex}  {name}"));
-        }
+    }
+    files.extend(rooms.iter().map(|room| folder.join(room)));
+    for file in files {
+        let mut digest = Sha256::new();
+        std::fs::File::open(&file)
+            .and_then(|mut input| std::io::copy(&mut input, &mut digest))
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        let name = file
+            .strip_prefix(folder)
+            .map_err(|error| error.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        lines.push(format!("{:x}  {name}", digest.finalize()));
     }
     std::fs::write(folder.join("SHA256SUMS.txt"), lines.join("\n") + "\n")
         .map_err(|error| error.to_string())

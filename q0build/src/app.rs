@@ -140,6 +140,9 @@ impl Q0Build {
                 Ok(profile) => {
                     self.saved = profile.clone();
                     self.profile = profile;
+                    if self.profile.air.is_some() {
+                        self.page = Page::Project;
+                    }
                     self.profile_path = Some(path.to_path_buf());
                     self.settings.remember(path);
                     self.say(format!("opened {}", path.display()));
@@ -284,6 +287,16 @@ impl Q0Build {
 
     /// Plays the app as the runtime would, without building anything.
     fn test_run(&mut self) {
+        if !self.profile.rooms.is_empty() {
+            self.say("Build the game first. Run its executable beside the rooms folder.");
+            return;
+        }
+        if self.profile.air.is_some() {
+            self.say(
+                "Build the AIR package and run its Windows x86 executable from the output folder.",
+            );
+            return;
+        }
         let host = if cfg!(windows) {
             if cfg!(target_arch = "aarch64") {
                 Target::WindowsArm64
@@ -381,18 +394,24 @@ impl Q0Build {
                         ui,
                         "▶  Test run",
                         Tone::Accent,
-                        self.profile.movie.is_some(),
+                        self.profile.movie.is_some()
+                            && self.profile.air.is_none()
+                            && self.profile.rooms.is_empty(),
                     )
                     .clicked()
                     {
                         self.test_run();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let count = builder::targets(&self.profile).len();
-                        let ready =
-                            self.running.is_none() && self.profile.movie.is_some() && count > 0;
+                        let count = builder::target_count(&self.profile);
+                        let air = self.profile.air.is_some();
+                        let ready = self.running.is_none()
+                            && (air || self.profile.movie.is_some())
+                            && count > 0;
                         let label = if self.running.is_some() {
                             "Building…".to_string()
+                        } else if air {
+                            "Build AIR x86".to_string()
                         } else {
                             format!("Build {count} app{}", if count == 1 { "" } else { "s" })
                         };
@@ -419,14 +438,23 @@ impl Q0Build {
             )
             .show(ctx, |ui| {
                 style::nav_caption(ui, "App");
-                let target_count = builder::targets(&self.profile).len().to_string();
+                let target_count = builder::target_count(&self.profile).to_string();
                 for (page, glyph, label) in Page::SETTINGS {
+                    if self.profile.air.is_some()
+                        && matches!(page, Page::Window | Page::Runtime | Page::Data)
+                    {
+                        continue;
+                    }
                     let badge = match page {
                         Page::App if !self.profile.manifest.problems().is_empty() => {
                             Some(("fix", style::warn()))
                         }
                         Page::Targets => Some((target_count.as_str(), style::skin().accent)),
-                        Page::Project if self.profile.movie.is_none() => Some(("!", style::warn())),
+                        Page::Project
+                            if self.profile.movie.is_none() && self.profile.air.is_none() =>
+                        {
+                            Some(("!", style::warn()))
+                        }
                         _ => None,
                     };
                     if style::nav_item(ui, glyph, label, self.page == page, badge).clicked() {
@@ -486,7 +514,7 @@ impl Q0Build {
                                 if let Some(Ok(artifacts)) = &self.finished {
                                     for artifact in artifacts {
                                         ui.horizontal(|ui| {
-                                            style::pill(ui, artifact.target.slug(), style::go());
+                                            style::pill(ui, artifact.target_slug, style::go());
                                             ui.label(
                                                 RichText::new(artifact.path.display().to_string())
                                                     .monospace()
@@ -540,7 +568,14 @@ impl Q0Build {
                         .color(style::skin().dim)
                         .strong(),
                 );
-                for target in Target::ALL {
+                if self.profile.air.is_some() {
+                    style::pill(ui, "Windows x86 · AIR", style::skin().accent);
+                    ui.label("Captive runtime and ActionScript");
+                }
+                for target in Target::ALL
+                    .into_iter()
+                    .filter(|_| self.profile.air.is_none())
+                {
                     let wanted = builder::targets(&self.profile).contains(&target);
                     let found = runtimes::locate(target).is_some();
                     ui.horizontal(|ui| {
@@ -741,7 +776,7 @@ impl Q0Build {
                             ui.close_menu();
                             self.start_build();
                         }
-                        if ui.add(egui::Button::new("Test run").shortcut_text("F5")).clicked() {
+                        if ui.add_enabled(self.profile.air.is_none() && self.profile.rooms.is_empty(), egui::Button::new("Test run").shortcut_text("F5")).clicked() {
                             ui.close_menu();
                             self.test_run();
                         }
@@ -848,7 +883,7 @@ impl Q0Build {
                     let app = &self.profile.manifest.app;
                     ui.label(small(format!("{} {}", app.name, app.version), skin.dim));
                     ui.separator();
-                    let targets = builder::targets(&self.profile).len();
+                    let targets = builder::target_count(&self.profile);
                     ui.label(small(format!("{targets} target(s)"), skin.dim));
                     match &self.finished {
                         Some(Ok(artifacts)) => {
@@ -990,6 +1025,10 @@ impl Q0Build {
     }
 
     fn page_project(&mut self, ui: &mut egui::Ui) {
+        if self.profile.air.is_some() {
+            self.air_project(ui);
+            return;
+        }
         if self.profile.movie.is_none() {
             self.start_page(ui);
             return;
@@ -1046,6 +1085,43 @@ impl Q0Build {
                 ui.checkbox(&mut self.profile.repack, "");
             });
         });
+        style::group(ui, "Native rooms", |ui| {
+            ui.horizontal(|ui| {
+                if style::button(ui, "Add rooms…", Tone::Plain, true).clicked() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("q1s projects", &["q1s"])
+                        .pick_files()
+                    {
+                        for file in files {
+                            if !self.profile.rooms.contains(&file) {
+                                self.profile.rooms.push(file);
+                            }
+                        }
+                    }
+                }
+                ui.label(format!("{} projects", self.profile.rooms.len()));
+            });
+            if !self.profile.rooms.is_empty() {
+                ui.label("Windows desktop games load rooms/<name>.q0s beside the executable. Include the opening project here to return to it.");
+                let mut remove = None;
+                egui::ScrollArea::vertical()
+                    .id_source("native-rooms")
+                    .max_height(155.0)
+                    .show(ui, |ui| {
+                        for (i, path) in self.profile.rooms.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                                style::path_label(ui, &path.display().to_string(), 12.0);
+                            });
+                        }
+                    });
+                if let Some(i) = remove {
+                    self.profile.rooms.remove(i);
+                }
+            }
+        });
         style::group(ui, "Icon", |ui| {
             style::row(ui, "Icon picture", "PNG, ideally 256 × 256 or larger. Used for the window, the exe, the Linux menu and the phone launcher.", |ui| {
                 let text = self.profile.icon.as_ref().map_or("none (a plain one is made)".into(), |path| path.display().to_string());
@@ -1073,6 +1149,46 @@ impl Q0Build {
                 let text = self.profile_path.as_ref().map_or("not saved yet".into(), |path| path.display().to_string());
                 style::path_label(ui, &text, 12.0);
             });
+        });
+    }
+
+    fn air_project(&mut self, ui: &mut egui::Ui) {
+        let Some(air) = &self.profile.air else { return };
+        style::group(ui, "Windows x86 · AIR compatibility", |ui| {
+            ui.label("Build publishes each indexed q1s scene with its matching qflash source. The bundled AIR runtime runs the original ActionScript.");
+            ui.label("The AIR application descriptor controls the window, runtime and save location. Keep the full output folder together.");
+            ui.add_space(8.0);
+            for (name, path) in [
+                ("Scenes", &air.scenes),
+                ("Scene index", &air.index),
+                ("AIR and media", &air.resources),
+            ] {
+                ui.label(RichText::new(name).strong());
+                style::path_label(ui, &path.display().to_string(), 12.0);
+            }
+            ui.label(RichText::new("Executable").strong());
+            style::path_label(ui, &air.executable, 12.0);
+        });
+        style::group(ui, "Windows", |ui| {
+            style::row(
+                ui,
+                "Icon and file details",
+                "Write the app name, version, author and icon to the executable.",
+                |ui| {
+                    ui.checkbox(&mut self.profile.windows.file_info, "");
+                },
+            );
+            if let Some(icon) = &self.profile.icon {
+                style::path_label(ui, &icon.display().to_string(), 12.0);
+            }
+            if style::button(ui, "Choose icon…", Tone::Plain, true).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png"])
+                    .pick_file()
+                {
+                    self.profile.icon = Some(path);
+                }
+            }
         });
     }
 
@@ -1517,6 +1633,10 @@ impl Q0Build {
     }
 
     fn page_targets(&mut self, ui: &mut egui::Ui) {
+        if self.profile.air.is_some() {
+            self.air_project(ui);
+            return;
+        }
         style::group(ui, "Build for", |ui| {
             for target in Target::ALL {
                 let found = runtimes::locate(target);
@@ -1616,10 +1736,13 @@ impl Q0Build {
     }
 
     fn page_output(&mut self, ui: &mut egui::Ui) {
+        let air = self.profile.air.is_some();
         let default_folder = self
             .profile
-            .movie
+            .air
             .as_ref()
+            .map(|air| &air.scenes)
+            .or(self.profile.movie.as_ref())
             .and_then(|movie| movie.parent())
             .map(|folder| folder.join("build").display().to_string())
             .unwrap_or_else(|| "build/ beside the movie".into());
@@ -1643,6 +1766,10 @@ impl Q0Build {
                     output.folder = None;
                 }
             });
+            if air {
+                ui.label("The AIR profile sets the executable name. Choose an empty build folder or the output of a previous AIR build.");
+                return;
+            }
             style::row(
                 ui,
                 "File names",
@@ -1670,14 +1797,27 @@ impl Q0Build {
             style::row(
                 ui,
                 "Check every build",
-                "Reads each result back and checks the movie inside before calling it done.",
+                if air {
+                    "Compare each copied resource with its source using SHA-256."
+                } else {
+                    "Reads each result back and checks the movie inside before calling it done."
+                },
                 |ui| {
                     ui.checkbox(&mut output.verify, "");
                 },
             );
-            style::row(ui, "Zip each build", "A .zip beside each file, ready for Discord and itch.io (keeps the AppImage runnable).", |ui| {
-                ui.checkbox(&mut output.zip, "");
-            });
+            style::row(
+                ui,
+                "Zip each build",
+                if air {
+                    "Archive the complete AIR application folder."
+                } else {
+                    "A .zip beside each file, ready for Discord and itch.io (keeps the AppImage runnable)."
+                },
+                |ui| {
+                    ui.checkbox(&mut output.zip, "");
+                },
+            );
             style::row(
                 ui,
                 "Checksums",
@@ -1975,6 +2115,7 @@ impl Q0Build {
                                                 inspect::format_label(&built.bundle.movie)
                                             ),
                                         ),
+                                        ("Native rooms", manifest.rooms.len().to_string()),
                                         ("Whole file", builder::size(built.file_bytes)),
                                         ("Checksum", "matches".into()),
                                     ] {
@@ -2019,7 +2160,10 @@ impl Q0Build {
                 }
             }
         }
-        if let Some(manifest) = adopt {
+        if let Some(mut manifest) = adopt {
+            // The chosen profile owns the room sources, and a fresh
+            // checksum list is always generated when building them.
+            manifest.rooms.clear();
             self.profile.manifest = manifest;
             self.say("settings taken from the app; the movie stays as chosen");
         }

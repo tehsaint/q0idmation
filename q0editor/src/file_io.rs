@@ -360,9 +360,10 @@ pub(crate) fn open_dialog() -> crate::platform::FileDialog {
     crate::platform::FileDialog::new()
         .add_filter(
             "q0editor documents",
-            &["q1s", "fla", "xfl", "q0l", "q0lang", "qx", "q0ex"],
+            &["q1s", "q0build", "fla", "xfl", "swf", "q0l", "q0lang", "qx", "q0ex"],
         )
         .add_filter("q0s project (.q1s)", &[Q1S_EXTENSION])
+        .add_filter("q0build game project (.q0build)", &["q0build"])
         .add_filter(
             "Adobe Animate or Flash (.fla, .xfl, .swf)",
             q0fla::IMPORT_EXTENSIONS,

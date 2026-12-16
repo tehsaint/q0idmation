@@ -22,6 +22,7 @@ ring = "0.17"
 q0qir = { path = "../q0qir" }
 q0theme = { path = "../q0theme" }
 q0s-format = { path = "../q0s-format" }
+q0fla = { path = "../q0fla" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

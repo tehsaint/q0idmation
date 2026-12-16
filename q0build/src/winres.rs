@@ -13,6 +13,7 @@ const RT_VERSION: u16 = 16;
 pub struct FileInfo<'a> {
     pub app: &'a q0qir::AppInfo,
     pub file_name: &'a str,
+    pub comment: &'a str,
 }
 
 /// The VS_VERSIONINFO resource for `info`.
@@ -60,7 +61,7 @@ pub fn version_resource(info: &FileInfo) -> Vec<u8> {
         ("OriginalFilename", info.file_name),
         ("ProductName", app.name.as_str()),
         ("ProductVersion", app.version.as_str()),
-        ("Comments", "Built with Q0Build (q0idmation QIR)"),
+        ("Comments", info.comment),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())
@@ -314,6 +315,7 @@ mod tests {
         let resource = version_resource(&FileInfo {
             app: &app,
             file_name: "Bullet-Box.exe",
+            comment: "Built with Q0Build (q0idmation QIR)",
         });
         assert_eq!(
             u16::from_le_bytes([resource[0], resource[1]]) as usize,

@@ -1,3 +1,5 @@
+mod air_project;
+
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -479,6 +481,7 @@ pub struct EditorApp {
     pub textures: TextureCache,
     pub(crate) animation_preview: panels::animation_preview::Preview,
     pub(crate) fast_preview: crate::fast_preview::FastPreview,
+    air_projects: Vec<air_project::SceneIndex>,
     /// Timed recovery snapshots of unsaved documents and crash recovery.
     pub(crate) autosave: crate::autosave::Autosave,
     /// A blank keyframe made inside a shape tween, waiting to be drawn on.
@@ -1731,6 +1734,7 @@ impl Default for EditorApp {
             textures: TextureCache::default(),
             animation_preview: Default::default(),
             fast_preview: crate::fast_preview::FastPreview::default(),
+            air_projects: Vec::new(),
             autosave: crate::autosave::Autosave::default(),
             shape_tween_continuation: None,
             shape_tweens_checked: None,
@@ -2503,6 +2507,9 @@ impl EditorApp {
     ) -> ProjectWorkspace {
         let repaired = crate::timeline_edit::sync_project_folder_timelines(&mut project);
         let mut session = Session::for_project(&project);
+        if file_path.as_ref().is_some_and(|p| p.with_extension("qflash").is_file()) {
+            session.current_frame = air_project::first_art_frame(&project);
+        }
         session.brush_cap = self.settings.brush_cap.into();
         session.brush_join = self.settings.brush_join.into();
         session.brush = self.settings.brush.to_runtime();
@@ -14919,6 +14926,9 @@ impl EditorApp {
     }
 
     fn open_from_path(&mut self, ctx: &Context, path: &std::path::Path) -> bool {
+        if air_project::is_profile(path) {
+            return self.open_air_project(ctx, path);
+        }
         if let Some(tab_id) = self.find_document_tab_by_path(path) {
             self.switch_to_document_tab(tab_id);
             self.session.status = format!("already open: {}", path.display());
@@ -15012,7 +15022,7 @@ impl EditorApp {
             .is_some_and(|extension| extension.eq_ignore_ascii_case(file_io::Q1S_EXTENSION));
         if q0ex::is_plugin_path(path) {
             self.queue(Action::InstallPluginFromPath(path.clone()));
-        } else if is_project || q0fla::is_import_path(path) || file_io::is_q0lang_path(path) {
+        } else if is_project || air_project::is_profile(path) || q0fla::is_import_path(path) || file_io::is_q0lang_path(path) {
             self.queue(Action::OpenProjectFromPath(path.clone()));
         } else if self.show_home || !self.project_active {
             self.session.status = "open or create a project before importing media".to_string();
@@ -16737,6 +16747,7 @@ impl EditorApp {
                 if !stage_only && !preview_focused {
                     panels::menu::render_bar(self, ctx);
                     panels::tabs::render(self, ctx);
+                    self.air_scene_bar(ctx);
                 }
             });
         }
