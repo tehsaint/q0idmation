@@ -355,6 +355,7 @@ fn layer_folders_and_depth_order_survive_q1s_roundtrip() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );
@@ -369,6 +370,7 @@ fn layer_folders_and_depth_order_survive_q1s_roundtrip() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );
@@ -383,6 +385,7 @@ fn layer_folders_and_depth_order_survive_q1s_roundtrip() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );
@@ -415,6 +418,7 @@ fn layer_folder_cannot_hold_keyframes_or_have_noncontiguous_children() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );
@@ -442,6 +446,7 @@ fn layer_folder_cannot_hold_keyframes_or_have_noncontiguous_children() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );
@@ -456,6 +461,7 @@ fn layer_folder_cannot_hold_keyframes_or_have_noncontiguous_children() {
             locked: false,
             mask_preview: false,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         },
     );

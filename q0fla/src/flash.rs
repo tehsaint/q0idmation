@@ -34,6 +34,10 @@ use crate::xfl_content::{
 };
 use crate::{ImportError, ImportReport, ImportedProject};
 
+mod morph;
+mod publish;
+pub use publish::{import_linked, publish_swf};
+
 /// The main timeline's q0rg.
 const MAIN: u16 = 1;
 /// Flash's gradient square is 32768 twips wide; q0s gradients span -1..1.
@@ -53,6 +57,14 @@ pub fn import_swf(path: &Path) -> Result<ImportedProject, ImportError> {
 }
 
 pub fn import_swf_bytes(bytes: &[u8], name: &str) -> Result<ImportedProject, ImportError> {
+    convert_swf(bytes, name, None)
+}
+
+fn convert_swf(
+    bytes: &[u8],
+    name: &str,
+    bindings: Option<&mut publish::Bindings>,
+) -> Result<ImportedProject, ImportError> {
     let buffer = swf::decompress_swf(bytes)
         .map_err(|error| ImportError::Invalid(format!("not a readable SWF: {error}")))?;
     let movie = swf::parse_swf(&buffer)
@@ -99,6 +111,8 @@ pub fn import_swf_bytes(bytes: &[u8], name: &str) -> Result<ImportedProject, Imp
         next_instance: 1,
         characters: HashMap::new(),
         movie_clips: HashSet::new(),
+        morphs: morph::Morphs::collect(&movie.tags),
+        source_depths: HashMap::new(),
         bitmaps: HashMap::new(),
         fonts: HashMap::new(),
         sounds: HashMap::new(),
@@ -119,6 +133,22 @@ pub fn import_swf_bytes(bytes: &[u8], name: &str) -> Result<ImportedProject, Imp
     convert.define_all(&movie.tags);
     let main = convert.timeline(MAIN, "Main timeline", &movie.tags, header.num_frames());
     convert.project.q0rgs.insert(0, main);
+    if let Some(bindings) = bindings {
+        bindings.depths = std::mem::take(&mut convert.source_depths);
+        bindings.bitmaps = convert
+            .bitmaps
+            .iter()
+            .map(|(&ch, &asset)| (asset, ch))
+            .collect();
+        bindings.sprites.insert(MAIN, 0);
+        for (&ch, target) in &convert.characters {
+            if let Target::Q0rg(id) = target {
+                if convert.movie_clips.contains(id) {
+                    bindings.sprites.insert(*id, ch);
+                }
+            }
+        }
+    }
     convert.finish()
 }
 
@@ -159,6 +189,7 @@ struct ImportedSound {
 #[derive(Clone, PartialEq)]
 struct Shown {
     character: CharacterId,
+    ratio: u16,
     matrix: Affine,
     fx: PlacementFx,
     name: Option<String>,
@@ -195,6 +226,9 @@ struct Converter {
     characters: HashMap<CharacterId, Target>,
     /// q0rgs that came from movie clips: they keep their own clocks.
     movie_clips: HashSet<u16>,
+    morphs: morph::Morphs,
+    /// A named layer or a split mask stream can still address the SWF depth.
+    source_depths: HashMap<LayerKey, u16>,
     bitmaps: HashMap<CharacterId, u16>,
     fonts: HashMap<CharacterId, FontGlyphs>,
     sounds: HashMap<CharacterId, ImportedSound>,
@@ -273,7 +307,7 @@ fn fill_style(fill: &FillStyle) -> RawFillStyle {
             id,
             matrix,
             is_repeating,
-            ..
+            is_smoothed,
         } => {
             // Bitmap fill matrices map texels to twips at 20 per pixel.
             let mut transform = matrix_px(matrix);
@@ -286,6 +320,7 @@ fn fill_style(fill: &FillStyle) -> RawFillStyle {
                 name: None,
                 transform,
                 tiled: *is_repeating,
+                smoothed: *is_smoothed,
             }
         }
     }
@@ -315,8 +350,9 @@ fn line_style(line: &LineStyle) -> Stroke {
     let width = line.width().get() as f32 / 20.0;
     Stroke {
         color,
-        // Width 0 is Flash's hairline: one pixel at any zoom.
-        width: if width <= 0.0 { 1.0 } else { width },
+        // Flash authors also encode hairlines as one twip. Keeping a literal
+        // 0.05-pixel stroke makes curves disappear between sample rows.
+        width: if line.width().get() <= 1 { 0.0 } else { width },
         cap: match line.start_cap() {
             LineCapStyle::Round => CapShape::Round,
             LineCapStyle::None => CapShape::Butt,
@@ -347,6 +383,10 @@ fn raw_shape_groups(styles: &ShapeStyles, records: &[ShapeRecord]) -> Vec<RawSha
     let make_group = |styles: &ShapeStyles| -> RawShape {
         let mut shape = empty_shape();
         for (i, fill) in styles.fill_styles.iter().enumerate() {
+            // The authoring tool reserves bitmap 0xffff for an empty fill.
+            if matches!(fill, FillStyle::Bitmap { id: u16::MAX, .. }) {
+                continue;
+            }
             if let Ok(id) = u16::try_from(i + 1) {
                 shape.fills.insert(id, fill_style(fill));
             }
@@ -610,6 +650,21 @@ fn decode_jpeg(data: &[u8]) -> Result<(u16, u16, Vec<u8>), String> {
     crate::xfl_content::decode_jpeg(&data).map_err(|error| error.to_string())
 }
 
+/// Flash JPEG3/4 and Lossless2 ARGB pixels have already had their channels
+/// multiplied by alpha. q0s stores straight RGBA and applies alpha at draw time.
+fn straight_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    match a {
+        0 => [0; 4],
+        255 => [r, g, b, a],
+        _ => {
+            let alpha = u16::from(a);
+            // JPEG compression can push a channel slightly above its alpha.
+            let straight = |c: u8| ((u16::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            [straight(r), straight(g), straight(b), a]
+        }
+    }
+}
+
 /// DefineBitsLossless(2) pixels as straight RGBA.
 fn decode_lossless(bits: &swf::DefineBitsLossless<'_>) -> Result<(u16, u16, Vec<u8>), String> {
     let data = inflate(&bits.data).unwrap_or_else(|_| bits.data.to_vec());
@@ -654,20 +709,7 @@ fn decode_lossless(bits: &swf::DefineBitsLossless<'_>) -> Result<(u16, u16, Vec<
         swf::BitmapFormat::Rgb32 => {
             for pixel in data.as_chunks::<4>().0.iter().take(width * height) {
                 let a = if alpha { pixel[0] } else { 255 };
-                // Lossless2 colours are premultiplied by their alpha.
-                let straight = |c: u8| {
-                    if alpha && a > 0 && a < 255 {
-                        ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
-                    } else {
-                        c
-                    }
-                };
-                rgba.extend_from_slice(&[
-                    straight(pixel[1]),
-                    straight(pixel[2]),
-                    straight(pixel[3]),
-                    a,
-                ]);
+                rgba.extend_from_slice(&straight_rgba(pixel[1], pixel[2], pixel[3], a));
             }
             if rgba.len() < width * height * 4 {
                 return Err(short());
@@ -890,6 +932,14 @@ impl Converter {
 
     fn collect_exports(&mut self, tags: &[Tag<'_>]) {
         for tag in tags {
+            if let Tag::SymbolClass(links) = tag {
+                for link in links.iter().filter(|link| link.id != 0) {
+                    let name = self.text(link.class_name);
+                    if !name.trim().is_empty() && !name.chars().any(char::is_control) {
+                        self.exports.entry(link.id).or_insert(name);
+                    }
+                }
+            }
             if let Tag::ExportAssets(assets) = tag {
                 for asset in assets {
                     let name = self.text(asset.name);
@@ -927,7 +977,7 @@ impl Converter {
                     let decoded = decode_jpeg(jpeg.data).map(|(w, h, mut pixels)| {
                         if let Ok(alpha) = inflate(jpeg.alpha_data) {
                             for (pixel, a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
-                                pixel[3] = a;
+                                *pixel = straight_rgba(pixel[0], pixel[1], pixel[2], a);
                             }
                         }
                         (w, h, pixels)
@@ -989,9 +1039,7 @@ impl Converter {
                         decode_sound(&sound.format, sound_data(sound), Some(sound.num_samples));
                     self.sound(sound.id, decoded);
                 }
-                Tag::DefineMorphShape(_) => {
-                    self.note("shape tweens made in Flash (morph shapes) are not converted yet");
-                }
+                Tag::DefineMorphShape(shape) => self.morph(shape),
                 Tag::DefineVideoStream(_) => {
                     self.note("embedded video is not converted yet");
                 }
@@ -1723,6 +1771,7 @@ impl Converter {
     fn place(&mut self, live: &mut BTreeMap<u16, Shown>, place: &PlaceObject<'_>) {
         let fresh = |character, instance| Shown {
             character,
+            ratio: 0,
             matrix: Affine::IDENTITY,
             fx: PlacementFx::default(),
             name: None,
@@ -1736,6 +1785,7 @@ impl Converter {
                 match live.get_mut(&place.depth) {
                     Some(shown) if matches!(place.action, PlaceObjectAction::Replace(_)) => {
                         shown.character = character;
+                        shown.ratio = 0;
                         shown.instance = instance;
                     }
                     _ => {
@@ -1748,6 +1798,9 @@ impl Converter {
         let Some(shown) = live.get_mut(&place.depth) else {
             return;
         };
+        if let Some(ratio) = place.ratio {
+            shown.ratio = ratio;
+        }
         if let Some(matrix) = &place.matrix {
             shown.matrix = matrix_px(matrix);
         }
@@ -2103,6 +2156,9 @@ impl Converter {
                         ),
                     };
                     let mut fx = shown.fx;
+                    if let Some(playback) = self.morphs.playback(shown.character, shown.ratio) {
+                        fx.q0rg_playback = playback;
+                    }
                     if hidden {
                         fx.opacity = 0.0;
                     }
@@ -2161,6 +2217,8 @@ impl Converter {
                 if placements.is_empty() {
                     continue;
                 }
+                self.source_depths
+                    .insert(LayerKey { q0rg_id, layer_id }, *depth);
                 self.keyframes += keys.len();
                 let default_name = match stream {
                     DepthStream::Mask { clip_depth } => {
@@ -2272,6 +2330,14 @@ impl Converter {
         // Flash resolves a label to its first frame; q0s keeps names unique.
         let mut seen = HashSet::new();
         for (at, label) in labels {
+            let clean = label.trim().replace(char::is_control, " ");
+            if clean != label {
+                self.note("whitespace and control characters in frame labels were normalized");
+            }
+            let label = clean.trim().to_owned();
+            if label.is_empty() {
+                continue;
+            }
             if !seen.insert(label.clone()) {
                 continue;
             }
@@ -3318,6 +3384,20 @@ fn strip_html(html: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn swf_fill_sampling_and_hairlines_follow_the_source() {
+        for is_smoothed in [false, true] {
+            let fill = FillStyle::Bitmap {
+                id: 7, matrix: swf::Matrix::default(), is_repeating: false, is_smoothed,
+            };
+            assert!(matches!(fill_style(&fill), RawFillStyle::Bitmap { smoothed, .. } if smoothed == is_smoothed));
+        }
+        for (twips, width) in [(0, 0.0), (1, 0.0), (8, 0.4), (20, 1.0)] {
+            let style = LineStyle::default().with_width(swf::Twips::new(twips));
+            assert_eq!(line_style(&style).width, width);
+        }
+    }
+
     /// Converts the SWF named by Q0FLA_SWF and prints the report:
     /// Q0FLA_SWF=movie.swf cargo test -p q0fla --release -- --ignored --nocapture
     #[test]
@@ -3538,6 +3618,8 @@ mod tests {
             next_instance: 1,
             characters: HashMap::new(),
             movie_clips: HashSet::new(),
+            morphs: Default::default(),
+            source_depths: HashMap::new(),
             bitmaps: HashMap::new(),
             fonts: HashMap::new(),
             sounds: HashMap::new(),
@@ -3551,6 +3633,13 @@ mod tests {
             keyframes: 0,
             scripts: ScriptCounts::default(),
         }
+    }
+
+    #[test]
+    fn jpeg_alpha_recovers_straight_color_and_clamps_compression_noise() {
+        assert_eq!(straight_rgba(64, 32, 129, 128), [128, 64, 255, 128]);
+        assert_eq!(straight_rgba(250, 4, 7, 0), [0; 4]);
+        assert_eq!(straight_rgba(250, 4, 7, 255), [250, 4, 7, 255]);
     }
 
     #[test]
@@ -3645,6 +3734,8 @@ mod tests {
             next_instance: 1,
             characters: HashMap::new(),
             movie_clips: HashSet::new(),
+            morphs: Default::default(),
+            source_depths: HashMap::new(),
             bitmaps: HashMap::new(),
             fonts: HashMap::new(),
             sounds: HashMap::new(),
@@ -3740,6 +3831,8 @@ mod tests {
             next_instance: 1,
             characters: HashMap::from([(1, Target::Asset(1))]),
             movie_clips: HashSet::new(),
+            morphs: Default::default(),
+            source_depths: HashMap::new(),
             bitmaps: HashMap::new(),
             fonts: HashMap::new(),
             sounds: HashMap::new(),

@@ -391,7 +391,7 @@ struct CachedAppearanceTexture {
 
 #[derive(Default)]
 pub struct TextureCache {
-    by_asset_id: HashMap<u16, TextureHandle>,
+    by_asset_id: HashMap<(u16, bool), TextureHandle>,
     /// Raster drawings, chunk by chunk.
     raster: q0glblend::raster_tiles::RasterTextures,
     /// Immutable meshes in artwork coordinates, shared across frames.
@@ -777,6 +777,8 @@ struct StageView {
     origin: Pos2,
     /// pixels-per-stage-unit (square pixels).
     scale: f32,
+    /// egui points per physical display pixel, independent of zoom.
+    pixel_width: f32,
 }
 
 /// Paint one frame of a v2 movie into `target_rect`. The stage is
@@ -876,7 +878,7 @@ pub fn paint_v2_frame_with_runtime_overrides(
             Color32::from_rgba_unmultiplied(bg.r, bg.g, bg.b, 255),
         );
     }
-    let view = StageView { origin, scale };
+    let view = StageView { origin, scale, pixel_width: ctx.pixels_per_point().recip() };
     // Masks and layer effects run on the GPU like the editor does. Rasterizing
     // the whole frame on the CPU is only a fallback for effects the active GPU
     // backend cannot render (e.g. mask-layer filters, or shadows/outlines on WebGL).
@@ -1124,6 +1126,7 @@ fn similarity(affine: Affine) -> bool {
 fn local_solid_meshes(
     vector: &q0s_format::v2::VectorAsset,
     appearance: Option<&VectorAppearance>,
+    pixel_width: f32,
 ) -> Vec<std::sync::Arc<Mesh>> {
     let paths: Vec<_> = vector
         .paths
@@ -1166,7 +1169,8 @@ fn local_solid_meshes(
             meshes.push(std::sync::Arc::new(mesh));
         }
     }
-    if let Some(stroke) = vector.stroke {
+    if let Some(mut stroke) = vector.stroke {
+        stroke.width = stroke.screen_width(1.0, pixel_width);
         for (points, closed) in &paths {
             if let Some(mesh) = styled_stroke_mesh(
                 points,
@@ -1304,6 +1308,10 @@ fn build_cached_solid_vector(
                     *closed,
                 ));
             }
+            // Hairlines are tessellated after projecting their centreline.
+            if stroke.width == 0.0 {
+                continue;
+            }
             if let Some(mesh) = styled_stroke_mesh(
                 points,
                 stroke.width,
@@ -1371,12 +1379,12 @@ fn vector_primitives(
     for source in &cached.fills {
         out.push(transform_cached_solid(source, transform, view, color));
     }
-    if vector.stroke.is_none() || similarity(transform) {
+    if vector.stroke.is_none_or(|stroke| stroke.width > 0.0 && similarity(transform)) {
         for source in &cached.strokes {
             out.push(transform_cached_solid(source, transform, view, color));
         }
     } else if let Some(stroke) = vector.stroke {
-        let width = stroke.width * transform.uniform_scale() * view.scale;
+        let width = stroke.screen_width(transform.uniform_scale() * view.scale, view.pixel_width);
         if width > 0.0 {
             let stroke_color = color.apply(rgba_to_color32(stroke.color));
             for (polyline_local, closed) in &cached.stroke_paths {
@@ -1822,9 +1830,10 @@ fn morphed_meshes(
     color: q0glblend::ColorTransform,
     opacity: f32,
 ) -> Vec<Mesh> {
+    let local_pixel = view.pixel_width / (transform.uniform_scale() * view.scale).max(1.0e-6);
     shapes
         .iter()
-        .flat_map(|shape| local_solid_meshes(shape, None))
+        .flat_map(|shape| local_solid_meshes(shape, None, local_pixel))
         .map(|source| {
             let mut mesh = source.as_ref().clone();
             for vertex in &mut mesh.vertices {
@@ -2243,6 +2252,7 @@ fn paint_q0rg(
             continue;
         }
         let shape_morph = active_morph(project, layer, local_frame, &active);
+        let smooth_bitmaps = project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps;
         for mut active in active {
             let Some(placement) = layer.placements.get(active.index) else {
                 continue;
@@ -2383,6 +2393,7 @@ fn paint_q0rg(
                                         painter,
                                         ctx,
                                         asset,
+                                        smooth_bitmaps,
                                         project.asset_appearances.get(&id),
                                         composed,
                                         view,
@@ -2771,6 +2782,7 @@ fn paint_q0rg(
                                         painter,
                                         ctx,
                                         asset,
+                                        smooth_bitmaps,
                                         project.asset_appearances.get(&id),
                                         composed,
                                         view,
@@ -2821,6 +2833,7 @@ fn paint_q0rg(
                             painter,
                             ctx,
                             asset,
+                            smooth_bitmaps,
                             project.asset_appearances.get(&asset_id),
                             composed,
                             view,
@@ -2887,22 +2900,21 @@ fn bitmap_texture(
     cache: &mut TextureCache,
     ctx: &Context,
     b: &q0s_format::v2::BitmapAsset,
+    smooth: bool,
 ) -> TextureHandle {
     cache
         .by_asset_id
-        .entry(b.asset_id)
+        .entry((b.asset_id, smooth))
         .or_insert_with(|| {
             let image = ColorImage::from_rgba_unmultiplied(
                 [usize::from(b.width), usize::from(b.height)],
                 &b.rgba,
             );
-            // Bitmaps keep their pixels, as on the editor stage and in
-            // exports: linear filtering blurred every sprite that sat between
-            // whole pixels, so a moving sprite went soft and snapped back.
+            // One source bitmap can be a pixel sprite and a smooth fill.
             ctx.load_texture(
                 format!("q0player_asset_{}", b.asset_id),
                 image,
-                TextureOptions::NEAREST,
+                if smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST },
             )
         })
         .clone()
@@ -3380,7 +3392,8 @@ fn collect_masked_layer(
             _ if !plain.is_identity() => None,
             Target::Asset(id) => match find_asset(project, cache, id) {
                 Some(Asset::Bitmap(b)) => Some(ctx.map(|ctx| {
-                    let texture = bitmap_texture(cache, ctx, b);
+                    let smooth = project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps;
+                    let texture = bitmap_texture(cache, ctx, b, smooth);
                     Some((texture, f32::from(b.width), f32::from(b.height)))
                 })),
                 Some(Asset::Q0v(v)) => Some(ctx.map(|ctx| {
@@ -3541,6 +3554,7 @@ fn paint_asset(
     painter: &Painter,
     ctx: &Context,
     asset: &Asset,
+    smooth_bitmaps: bool,
     appearance: Option<&VectorAppearance>,
     transform: Affine,
     view: &StageView,
@@ -3553,7 +3567,7 @@ fn paint_asset(
     match asset {
         Asset::Bitmap(b) => {
             batch.flush(painter);
-            let texture = bitmap_texture(cache, ctx, b);
+            let texture = bitmap_texture(cache, ctx, b, smooth_bitmaps);
             let (w, h) = (f32::from(b.width), f32::from(b.height));
             let mesh = image_quad(texture.id(), w, h, transform, view);
             q0glblend::paint_mesh_color(painter, mesh, color_transform);
@@ -3830,7 +3844,7 @@ fn paint_asset(
             // shows 2×-thick outlines, then by view.scale for the
             // stage→screen mapping.
             let Some(stroke) = v.stroke else { return };
-            let width = stroke.width * transform.uniform_scale() * view.scale;
+            let width = stroke.screen_width(transform.uniform_scale() * view.scale, view.pixel_width);
             if width <= 0.0 {
                 return;
             }
@@ -4039,7 +4053,7 @@ pub fn paint_live_draws(
             .intersect(Rect::from_min_size(origin, drawn)),
     );
     let painter = &clipped;
-    let view = StageView { origin, scale };
+    let view = StageView { origin, scale, pixel_width: ctx.pixels_per_point().recip() };
     let to_screen = |x: f32, y: f32| pos2(origin.x + x * scale, origin.y + y * scale);
     let color_of = |rgba: Rgba| Color32::from_rgba_unmultiplied(rgba.r, rgba.g, rgba.b, rgba.a);
 
@@ -4101,6 +4115,7 @@ pub fn paint_live_draws(
                                 painter,
                                 ctx,
                                 asset,
+                                false,
                                 project.asset_appearances.get(&id),
                                 affine,
                                 &view,
@@ -4430,6 +4445,56 @@ fn rgba_to_color32(c: Rgba) -> Color32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bitmap_cache_separates_linear_and_nearest_uploads() {
+        let ctx = Context::default();
+        let mut cache = TextureCache::default();
+        let bitmap = q0s_format::v2::BitmapAsset {
+            asset_id: 7,
+            width: 1,
+            height: 1,
+            rgba: std::sync::Arc::new(vec![128, 128, 128, 255]),
+        };
+        let frame = ctx.run(Default::default(), |ctx| {
+            let nearest = bitmap_texture(&mut cache, ctx, &bitmap, false);
+            let smooth = bitmap_texture(&mut cache, ctx, &bitmap, true);
+            assert_ne!(nearest.id(), smooth.id());
+            assert_eq!(bitmap_texture(&mut cache, ctx, &bitmap, true).id(), smooth.id());
+        });
+        for (smooth, options) in [(false, TextureOptions::NEAREST), (true, TextureOptions::LINEAR)] {
+            let tex = cache.by_asset_id[&(7, smooth)].id();
+            assert!(frame.textures_delta.set.iter().any(|(id, d)| *id == tex && d.options == options));
+        }
+    }
+
+    #[test]
+    fn device_hairline_has_one_pixel_at_multiple_zooms() {
+        use q0s_format::v2::{Anchor, Path, Stroke, VectorAsset};
+        let vector = VectorAsset {
+            asset_id: 7,
+            paths: vec![Path {
+                closed: false,
+                anchors: [0.0, 20.0].map(|x| Anchor {
+                    point: Vec2::new(x, 1.0), in_handle: None, out_handle: None,
+                }).to_vec(),
+            }],
+            fill: None,
+            stroke: Some(Stroke {
+                color: Rgba { r: 0, g: 0, b: 0, a: 255 },
+                width: 0.0,
+                cap: q0s_format::geom::CapShape::Butt,
+                join: q0s_format::geom::JoinShape::Round,
+            }),
+        };
+        let mut cache = TextureCache::default();
+        for (scale, pixel_width) in [(1.0, 1.0), (2.0, 1.0), (4.0, 0.5)] {
+            let view = StageView { origin: Pos2::ZERO, scale, pixel_width };
+            let p = vector_primitives(&vector, None, Affine::IDENTITY, &view, &mut cache, Default::default());
+            let VectorGroupPrimitive::Solid(mesh) = &p[0] else { panic!("missing hairline") };
+            assert!((mesh.calc_bounds().height() - pixel_width).abs() < 0.001);
+        }
+    }
+
     fn mesh_covers_point(
         buffers: &VertexBuffers<lyon_path::math::Point, u32>,
         point: Pos2,
@@ -4576,6 +4641,7 @@ mod tests {
         let view = StageView {
             origin: Pos2::ZERO,
             scale: 3.0,
+            pixel_width: 1.0,
         };
         let mut cache = TextureCache::default();
         let first = gradient_primitive(
@@ -4645,6 +4711,7 @@ mod tests {
         let view = StageView {
             origin: pos2(0.0, 0.0),
             scale: 1.0,
+            pixel_width: 1.0,
         };
         let mut mesh = Mesh::default();
         emit_gradient_triangle(

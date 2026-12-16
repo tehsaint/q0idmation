@@ -327,6 +327,7 @@ pub(crate) fn rasterize_asset_alone(
     let mut buffer = vec![0u8; w as usize * h as usize * 4];
     let mut context = AssetRasterContext {
         transform,
+        smooth_bitmaps: false,
         buffer: &mut buffer,
         width: w,
         height: h,
@@ -1443,6 +1444,7 @@ fn rasterize_placement_fx_tile_with_runtime_state(
     render_placement_target(
         project,
         host_q0rg_id,
+        project.placement_smooth_bitmaps(host_q0rg_id, placement),
         placement,
         playback_start_frame,
         fx,
@@ -1595,6 +1597,7 @@ fn rasterize_placement_outer_fx_tile(
     render_placement_target(
         project,
         host_q0rg_id,
+        project.placement_smooth_bitmaps(host_q0rg_id, placement),
         placement,
         playback_start_frame,
         fx,
@@ -2873,6 +2876,7 @@ fn render_layer_contents(
     rig_pose: Option<&crate::rig::RigPose>,
     cache: Option<&FrameRasterCache>,
 ) {
+    let smooth_bitmaps = project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps;
     let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
     let active_states = match cache {
         Some(cache) => cache.active_placements(q0rg_id, layer, local_frame),
@@ -2914,6 +2918,7 @@ fn render_layer_contents(
             render_placement_target(
                 project,
                 q0rg_id,
+                smooth_bitmaps,
                 placement,
                 active.playback_start_frame,
                 visual_fx,
@@ -3007,6 +3012,7 @@ fn render_layer_contents(
                                 rasterize_bitmap_blended(
                                     b,
                                     composed,
+                                    smooth_bitmaps,
                                     visual_fx.blend_mode,
                                     visual_fx.opacity,
                                     buffer,
@@ -3023,6 +3029,7 @@ fn render_layer_contents(
                                     rasterize_bitmap_blended(
                                         &bitmap,
                                         composed,
+                                        false,
                                         visual_fx.blend_mode,
                                         visual_fx.opacity,
                                         buffer,
@@ -3136,6 +3143,7 @@ fn render_layer_contents(
                     render_placement_target(
                         project,
                         q0rg_id,
+                        smooth_bitmaps,
                         placement,
                         active.playback_start_frame,
                         visual_fx,
@@ -3210,6 +3218,7 @@ fn render_layer_contents(
             render_placement_target(
                 project,
                 q0rg_id,
+                smooth_bitmaps,
                 placement,
                 active.playback_start_frame,
                 visual_fx,
@@ -3360,6 +3369,7 @@ fn render_masked_layer_contents(
     masks: &[&[u8]],
     cache: Option<&FrameRasterCache>,
 ) {
+    let smooth_bitmaps = project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps;
     let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
     let mut projected_mask_bounds = None;
     let active_states = match cache {
@@ -3457,6 +3467,7 @@ fn render_masked_layer_contents(
             render_placement_target(
                 project,
                 q0rg_id,
+                smooth_bitmaps,
                 placement,
                 active.playback_start_frame,
                 active.fx,
@@ -3521,6 +3532,7 @@ fn render_masked_layer_contents(
 fn render_placement_target(
     project: &ProjectV2,
     host_q0rg_id: u16,
+    smooth_bitmaps: bool,
     placement: &Placement,
     playback_start_frame: u16,
     resolved_fx: PlacementFx,
@@ -3570,6 +3582,7 @@ fn render_placement_target(
                 three_pass::flush(project, buffer);
                 let mut context = AssetRasterContext {
                     transform: composed,
+                    smooth_bitmaps,
                     buffer,
                     width: w,
                     height: h,
@@ -4726,6 +4739,7 @@ const FLATTEN_SAMPLES: usize = 16;
 
 struct AssetRasterContext<'a> {
     transform: Affine,
+    smooth_bitmaps: bool,
     buffer: &'a mut [u8],
     width: u32,
     height: u32,
@@ -4743,6 +4757,7 @@ fn rasterize_asset(
         Asset::Bitmap(b) => rasterize_bitmap(
             b,
             context.transform,
+            context.smooth_bitmaps,
             context.buffer,
             context.width,
             context.height,
@@ -4764,6 +4779,7 @@ fn rasterize_asset(
             rasterize_bitmap(
                 &bitmap,
                 context.transform,
+                false,
                 context.buffer,
                 context.width,
                 context.height,
@@ -5426,7 +5442,8 @@ fn fill_stroke(
         return;
     }
     let world: Vec<Vec2> = local.iter().map(|point| t.apply(*point)).collect();
-    let half = stroke.width * 0.5 * t.uniform_scale();
+    let pixel = OUTLINE_SAMPLE_SCALE.with(|scale| scale.get());
+    let half = stroke.screen_width(t.uniform_scale(), pixel) * 0.5;
     let polygons = crate::geom::stroke_polygons(&world, path.closed, half, stroke.cap, stroke.join);
     if !polygons.is_empty() {
         scanline_fill_multi(&polygons, stroke.color, buffer, w, h);
@@ -5531,13 +5548,52 @@ fn sample_tile_bilinear(tile: &RasterizedVectorAppearance, x: f32, y: f32) -> Op
     })
 }
 
-fn rasterize_bitmap(b: &BitmapAsset, t: Affine, buffer: &mut [u8], w: u32, h: u32) {
-    rasterize_bitmap_blended(b, t, BlendMode::Normal, 1.0, buffer, w, h);
+fn rasterize_bitmap(b: &BitmapAsset, t: Affine, smooth: bool, buffer: &mut [u8], w: u32, h: u32) {
+    rasterize_bitmap_blended(b, t, smooth, BlendMode::Normal, 1.0, buffer, w, h);
 }
 
+/// Match the GPU's linear clamp sampler. Source bytes are straight alpha,
+/// so weight RGB by coverage before interpolation to avoid coloured fringes
+/// from fully transparent texels. Four 8-bit weights sum to 65536 in 2D.
+#[inline]
+fn sample_bitmap_linear(bitmap: &BitmapAsset, u: f32, v: f32) -> Rgba {
+    let w = usize::from(bitmap.width);
+    let h = usize::from(bitmap.height);
+    let x = (u - 0.5).max(0.0);
+    let y = (v - 0.5).max(0.0);
+    let x0 = x as usize;
+    let y0 = y as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let dx = ((x - x0 as f32) * 256.0 + 0.5) as u32;
+    let dy = ((y - y0 as f32) * 256.0 + 0.5) as u32;
+    let pixels = bitmap.rgba.as_chunks::<4>().0;
+    let a = pixels[y0 * w + x0];
+    let b = pixels[y0 * w + x1];
+    let c = pixels[y1 * w + x0];
+    let d = pixels[y1 * w + x1];
+    let wa = (256 - dx) * (256 - dy) * u32::from(a[3]);
+    let wb = dx * (256 - dy) * u32::from(b[3]);
+    let wc = (256 - dx) * dy * u32::from(c[3]);
+    let wd = dx * dy * u32::from(d[3]);
+    let coverage = wa + wb + wc + wd;
+    let alpha = ((coverage + 32768) >> 16) as u8;
+    if alpha == 0 {
+        return Rgba { r: 0, g: 0, b: 0, a: 0 };
+    }
+    let channel = |i: usize| {
+        let sum = u32::from(a[i]) * wa + u32::from(b[i]) * wb
+            + u32::from(c[i]) * wc + u32::from(d[i]) * wd;
+        ((sum + coverage / 2) / coverage) as u8
+    };
+    Rgba { r: channel(0), g: channel(1), b: channel(2), a: alpha }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_bitmap_blended(
     b: &BitmapAsset,
     t: Affine,
+    smooth: bool,
     mode: BlendMode,
     opacity: f32,
     buffer: &mut [u8],
@@ -5587,7 +5643,27 @@ fn rasterize_bitmap_blended(
     let w_usize = w as usize;
     let src_rgba = b.rgba.as_slice();
     let x0_f = x_start as f32 + 0.5;
-    if mode == BlendMode::Normal {
+    let pixel_aligned = t.a11.abs() == 1.0 && t.a22.abs() == 1.0
+        && t.a12 == 0.0 && t.a21 == 0.0 && t.tx.fract() == 0.0 && t.ty.fract() == 0.0;
+    if smooth && !pixel_aligned {
+        for yi in y_start..=y_end {
+            let y_f = yi as f32 + 0.5;
+            let mut u = inv.a11 * x0_f + inv.a12 * y_f + inv.tx;
+            let mut v = inv.a21 * x0_f + inv.a22 * y_f + inv.ty;
+            let dst_row = yi as usize * w_usize;
+            for xi in x_start..=x_end {
+                if u >= 0.0 && v >= 0.0 && u < bw && v < bh {
+                    let mut pixel = sample_bitmap_linear(b, u, v);
+                    pixel.a = alpha_lut[usize::from(pixel.a)];
+                    if pixel.a != 0 {
+                        blend_pixel_with_mode(buffer, (dst_row + xi as usize) * 4, pixel, mode);
+                    }
+                }
+                u += inv.a11;
+                v += inv.a21;
+            }
+        }
+    } else if mode == BlendMode::Normal {
         for yi in y_start..=y_end {
             let y_f = yi as f32 + 0.5;
             let mut u = inv.a11 * x0_f + inv.a12 * y_f + inv.tx;
@@ -6142,6 +6218,26 @@ mod resolver_tests {
         Anchor, GradientFill, GradientKind, GradientStop, Layer, Path as VPath, Placement,
         ProjectMeta, Q0rg, Tween, VectorAppearance, VectorMaterial,
     };
+
+    #[test]
+    fn smooth_sampling_clamps_texel_centres_and_filters_premultiplied_alpha() {
+        let mut bitmap = BitmapAsset {
+            asset_id: 1,
+            width: 2,
+            height: 1,
+            rgba: Arc::new(vec![255, 0, 0, 255, 0, 0, 255, 0]),
+        };
+        assert_eq!(sample_bitmap_linear(&bitmap, 0.1, 0.2).a, 255);
+        assert_eq!(sample_bitmap_linear(&bitmap, 1.9, 0.8).a, 0);
+        assert_eq!(sample_bitmap_linear(&bitmap, 1.0, 0.5),
+            Rgba { r: 255, g: 0, b: 0, a: 128 });
+        Arc::make_mut(&mut bitmap.rgba)[7] = 255;
+        for (smooth, expected) in [(false, [255, 0, 0, 255]), (true, [191, 0, 64, 255])] {
+            let mut pixels = [0; 32];
+            rasterize_bitmap(&bitmap, Affine::from_uniform_scale(2.0), smooth, &mut pixels, 4, 2);
+            assert_eq!(&pixels[4..8], &expected);
+        }
+    }
 
     #[test]
     fn tween_interpolates_alpha_and_filters_with_the_same_progress() {

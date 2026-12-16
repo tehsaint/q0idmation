@@ -156,7 +156,12 @@ pub const Q1S_VERSION_WIDE_PLACEMENT_COUNTS: u16 = 52;
 /// v53: force layers and their simulation settings.
 pub const Q1S_VERSION_FORCE: u16 = 53;
 pub const Q1S_VERSION_FORCE_OPTIONS: u16 = 54;
-pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_FORCE_OPTIONS;
+/// v55: opt-in bilinear bitmap filtering and zero-width device hairlines.
+pub const Q1S_VERSION_BITMAP_SAMPLING: u16 = 55;
+/// Version 56 uses a u32 byte count for each symbol's q0lang source.
+/// Frame scripts, names and other short strings keep their previous layout.
+pub const Q1S_VERSION_LONG_SCRIPTS: u16 = 56;
+pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_LONG_SCRIPTS;
 /// A packed `.q1s`: not a body version but a container around one, as
 /// `.q0s` v42 is. After it come the body's own version and length, then the
 /// body, with packed paths, deflated. A tenth of the size or less for most
@@ -249,6 +254,8 @@ pub struct Rgba {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Stroke {
     pub color: Rgba,
+    /// Positive widths scale with the drawing. Zero denotes a hairline
+    /// exactly one output pixel wide, independent of stage zoom (v55+).
     pub width: f32,
     /// Cap shape applied to open paths' endpoints. On-disk the field is
     /// optional (legacy strokes default to `Round`) so old files still
@@ -261,6 +268,10 @@ pub struct Stroke {
 }
 
 impl Stroke {
+    pub fn screen_width(&self, scale: f32, pixel_width: f32) -> f32 {
+        if self.width == 0.0 { pixel_width } else { self.width * scale }
+    }
+
     /// Whether this stroke needs q1s v41 to be stored as it is.
     pub fn needs_v41(&self) -> bool {
         self.cap == crate::geom::CapShape::Square || self.join != crate::geom::JoinShape::Bevel
@@ -1896,6 +1907,9 @@ pub struct LayerMetadata {
     /// A raster layer: its keyframes hold pixel drawings, and the raster
     /// tools paint on it. Everything else about it is an ordinary layer.
     pub raster: bool,
+    /// Filter bitmap placements on this layer in premultiplied alpha.
+    /// Ordinary sprites, including pixel art, use nearest-neighbour sampling.
+    pub smooth_bitmaps: bool,
     pub fx: LayerFx,
 }
 
@@ -2262,7 +2276,46 @@ pub struct ProjectV2 {
     pub q0rgs: Vec<Q0rg>,
 }
 
+/// Migrate a known legacy Flash import whose source used smooth bitmap fills.
+/// Older importers discarded the sampling flag. Calling this is an explicit
+/// choice by the converter, never an assumption when opening other projects.
+pub fn upgrade_flash_sampling(project: &mut ProjectV2) {
+    for q in &project.q0rgs {
+        if q.frame_count == 1 && q.name.contains(" / Bitmap fill ")
+            && q.layers.len() == 2
+            && q.layers.iter().any(|l| l.layer_id == 1 && l.name == "Bitmap")
+            && q.layers.iter().any(|l| l.layer_id == 2 && l.name == "Fill boundary")
+        {
+            if let Some(layer) = project.layer_metadata.get_mut(&LayerKey::new(q.q0rg_id, 1)) {
+                if layer.mask_layer_id == Some(2) {
+                    layer.smooth_bitmaps = true;
+                }
+            }
+        }
+    }
+    for asset in &mut project.assets {
+        if let Asset::Vector(vector) = asset {
+            if let Some(stroke) = &mut vector.stroke {
+                if stroke.width == 1.0 / 20.0 {
+                    stroke.width = 0.0;
+                }
+            }
+        }
+    }
+}
+
 impl ProjectV2 {
+    /// Lookup for standalone placement renderers without a layer handle.
+    pub fn placement_smooth_bitmaps(&self, host: u16, placement: &Placement) -> bool {
+        matches!(placement.target, Target::Asset(_))
+            && self.q0rgs.iter().find(|q| q.q0rg_id == host).is_some_and(|q| {
+                q.layers.iter().any(|layer| {
+                    self.layer_metadata(host, layer.layer_id).smooth_bitmaps
+                        && layer.placements.iter().any(|p| std::ptr::eq(p, placement) || p == placement)
+                })
+            })
+    }
+
     pub fn is_scene_root(&self, q0rg_id: u16) -> bool {
         if self.runtime.scenes.is_empty() {
             q0rg_id == self.meta.entry_q0rg_id
@@ -4161,8 +4214,8 @@ pub fn validate(project: &ProjectV2) -> Result<(), Error> {
                     if !stroke.width.is_finite() {
                         return Err(Error::Validation("stroke width must be finite"));
                     }
-                    if stroke.width <= 0.0 {
-                        return Err(Error::Validation("stroke width must be > 0"));
+                    if stroke.width < 0.0 {
+                        return Err(Error::Validation("stroke width must be nonnegative"));
                     }
                 }
             }
@@ -5191,9 +5244,20 @@ pub(crate) fn inflate_body(packed: &[u8], len: usize, offset: usize) -> Result<V
 /// Body flag: vector paths are packed (see `write_packed_paths`).
 pub(crate) const BODY_FLAG_PACKED_PATHS: u16 = 1;
 
+fn uses_device_sampling(project: &ProjectV2) -> bool {
+    project.layer_metadata.values().any(|layer| layer.smooth_bitmaps)
+        || project.assets.iter().any(|asset| {
+            matches!(asset, Asset::Vector(v) if v.stroke.is_some_and(|s| s.width == 0.0))
+        })
+}
+
 /// `write`, optionally packing vector paths. Packed bodies are for .q0s.
 pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, Error> {
-    let version = if uses_force_options(project) {
+    let version = if project.q0rgs.iter().any(|q| q.script.len() > usize::from(u16::MAX)) {
+        Q1S_VERSION_LONG_SCRIPTS
+    } else if uses_device_sampling(project) {
+        Q1S_VERSION_BITMAP_SAMPLING
+    } else if uses_force_options(project) {
         Q1S_VERSION_FORCE_OPTIONS
     } else if uses_force(project) {
         Q1S_VERSION_FORCE
@@ -5479,8 +5543,13 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
         && version != Q1S_VERSION_FORCE
         && version != Q1S_VERSION_FORCE_OPTIONS
+        && version != Q1S_VERSION_BITMAP_SAMPLING
+        && version != Q1S_VERSION_LONG_SCRIPTS
     {
         return Err(Error::UnsupportedVersion(version));
+    }
+    if version < Q1S_VERSION_BITMAP_SAMPLING && uses_device_sampling(project) {
+        return Err(Error::Validation("legacy versions cannot store bitmap filtering or hairlines"));
     }
     if version < Q1S_VERSION_LAYER_FX
         && project
@@ -5995,6 +6064,9 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
             }
             if version >= Q1S_VERSION_RASTER {
                 out.push(u8::from(value.raster));
+            }
+            if version >= Q1S_VERSION_BITMAP_SAMPLING {
+                out.push(u8::from(value.smooth_bitmaps));
             }
             if version >= Q1S_VERSION_LAYER_FX {
                 write_placement_fx(&mut out, value.fx.filters, version);
@@ -7772,7 +7844,14 @@ fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error>
     out.extend_from_slice(&q0rg.q0rg_id.to_le_bytes());
     write_string_u16(out, &q0rg.name)?;
     out.extend_from_slice(&q0rg.frame_count.to_le_bytes());
-    write_string_u16(out, &q0rg.script)?;
+    if version >= Q1S_VERSION_LONG_SCRIPTS {
+        let len = u32::try_from(q0rg.script.len())
+            .map_err(|_| Error::Overflow("symbol script exceeds u32 byte length"))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(q0rg.script.as_bytes());
+    } else {
+        write_string_u16(out, &q0rg.script)?;
+    }
 
     let layer_count =
         u16::try_from(q0rg.layers.len()).map_err(|_| Error::Overflow("layer count exceeds u16"))?;
@@ -7955,7 +8034,9 @@ pub(crate) fn is_known_version(version: u16) -> bool {
         && version != Q1S_VERSION_OUTLINE_FX
         && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
         && version != Q1S_VERSION_FORCE
-        && version != Q1S_VERSION_FORCE_OPTIONS)
+        && version != Q1S_VERSION_FORCE_OPTIONS
+        && version != Q1S_VERSION_BITMAP_SAMPLING
+        && version != Q1S_VERSION_LONG_SCRIPTS)
 }
 
 /// Parse a project body after a six-byte wrapper header without copying the
@@ -8116,6 +8197,15 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
                     1 => true,
                     _ => return Err(Error::Validation("invalid layer graphics type")),
                 };
+            let smooth_bitmaps = if version >= Q1S_VERSION_BITMAP_SAMPLING {
+                match c.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Validation("invalid bitmap sampling flag")),
+                }
+            } else {
+                false
+            };
             let fx = if version >= Q1S_VERSION_LAYER_FX {
                 let filters = read_placement_fx(&mut c, version)?;
                 let outline = match c.read_u8()? {
@@ -8151,6 +8241,7 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
                         locked,
                         mask_preview,
                         raster,
+                        smooth_bitmaps,
                         fx,
                     },
                 )
@@ -8635,6 +8726,9 @@ fn parse_asset(
                 }
                 _ => return Err(Error::Validation("invalid has_stroke flag")),
             };
+            if version < Q1S_VERSION_BITMAP_SAMPLING && stroke.is_some_and(|s| s.width == 0.0) {
+                return Err(Error::Validation("stroke width must be > 0"));
+            }
 
             let repeated = packed && {
                 match c.read_u8()? {
@@ -9167,7 +9261,14 @@ fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
     let q0rg_id = c.read_u16()?;
     let name = c.read_string_u16()?;
     let frame_count = c.read_u16()?;
-    let script = c.read_string_u16()?;
+    let script = if version >= Q1S_VERSION_LONG_SCRIPTS {
+        let len = c.read_u32()? as usize;
+        std::str::from_utf8(c.read_exact(len)?)
+            .map_err(|_| Error::InvalidUtf8)?
+            .to_owned()
+    } else {
+        c.read_string_u16()?
+    };
     let layer_count = c.read_u16()?;
 
     let mut layers = Vec::with_capacity(usize::from(layer_count));
@@ -9463,6 +9564,48 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn flash_sampling_is_explicit_and_survives_project_and_player_files() {
+        let mut p = legacy_project();
+        let key = LayerKey::new(1, 1);
+        let q = &mut p.q0rgs[0];
+        q.frame_count = 1;
+        q.name = "Shape 1 / Bitmap fill 1".into();
+        q.layers[0].name = "Bitmap".into();
+        let mut boundary = q.layers[0].clone();
+        boundary.layer_id = 2;
+        boundary.name = "Fill boundary".into();
+        boundary.placements.clear();
+        q.layers.push(boundary);
+        p.layer_metadata.insert(key, LayerMetadata {
+            mask_layer_id: Some(2), ..Default::default()
+        });
+        p.layer_metadata.insert(LayerKey::new(1, 2), LayerMetadata {
+            kind: LayerKind::Mask, ..Default::default()
+        });
+        let Asset::Vector(v) = &mut p.assets[0] else { unreachable!() };
+        v.stroke = Some(Stroke {
+            width: 0.05, color: p.meta.background_color,
+            cap: crate::geom::CapShape::Round, join: crate::geom::JoinShape::Round,
+        });
+        let old = write(&p).unwrap();
+        assert!(u16::from_le_bytes([old[4], old[5]]) < Q1S_VERSION_BITMAP_SAMPLING);
+        assert!(!parse(&old).unwrap().layer_metadata[&key].smooth_bitmaps);
+        upgrade_flash_sampling(&mut p);
+        assert!(write_version(&p, Q1S_VERSION_FORCE_OPTIONS).is_err());
+        let player = crate::q0s_v2::write_q0s_v2(&p).unwrap();
+        for decoded in [
+            parse(&write_packed(&p).unwrap()).unwrap(),
+            crate::q0s_v2::parse_q0s_v2(&player).unwrap(),
+        ] {
+            assert!(decoded.layer_metadata[&key].smooth_bitmaps);
+            let Asset::Vector(v) = &decoded.assets[0] else { unreachable!() };
+            let line = v.stroke.unwrap();
+            assert_eq!(line.width, 0.0);
+            assert_eq!(line.screen_width(4.0, 0.5), 0.5);
+        }
+    }
+
+    #[test]
     fn stroke_ends_and_corners_survive_a_save() {
         let mut project = legacy_project();
         project.assets.push(Asset::Vector(VectorAsset {
@@ -9546,6 +9689,20 @@ mod compatibility_tests {
         );
         let parsed = parse(&bytes).unwrap();
         assert_eq!(parsed.runtime.physics, project.runtime.physics);
+    }
+
+    #[test]
+    fn long_symbol_scripts_round_trip_in_editable_and_exported_projects() {
+        let mut p = legacy_project();
+        p.q0rgs[0].script = "# й\n".repeat(18_000);
+        let bytes = write(&p).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q1S_VERSION_LONG_SCRIPTS);
+        assert!(write_version(&p, Q1S_VERSION_BITMAP_SAMPLING).is_err());
+        assert_eq!(parse(&bytes).unwrap().q0rgs[0].script, p.q0rgs[0].script);
+        let packed = write_packed(&p).unwrap();
+        assert_eq!(parse(&packed).unwrap().q0rgs[0].script, p.q0rgs[0].script);
+        let movie = crate::write_q0s_v2(&p).unwrap();
+        assert_eq!(crate::parse_q0s_v2(&movie).unwrap().q0rgs[0].script, p.q0rgs[0].script);
     }
 
     fn legacy_project() -> ProjectV2 {
@@ -9916,6 +10073,7 @@ mod compatibility_tests {
                 locked: false,
                 mask_preview: false,
                 raster: false,
+                smooth_bitmaps: false,
                 fx: Default::default(),
             },
         );

@@ -6711,6 +6711,7 @@ mod tests {
                     locked: false,
                     mask_preview: false,
                     raster: false,
+                    smooth_bitmaps: false,
                     fx: Default::default(),
                 },
             );
@@ -6726,6 +6727,7 @@ mod tests {
                 locked: false,
                 mask_preview: false,
                 raster: false,
+                smooth_bitmaps: false,
                 fx: Default::default(),
             },
         );
@@ -6909,6 +6911,7 @@ mod tests {
                 locked: false,
                 mask_preview: false,
                 raster: false,
+                smooth_bitmaps: false,
                 fx: Default::default(),
             },
         );
@@ -6923,6 +6926,7 @@ mod tests {
                 locked: false,
                 mask_preview: false,
                 raster: false,
+                smooth_bitmaps: false,
                 fx: Default::default(),
             },
         );

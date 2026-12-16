@@ -521,6 +521,7 @@ fn parse_fill_style(
             name: None,
             transform,
             tiled: subtype & 1 == 0,
+            smoothed: false,
         });
     }
     Some(RawFillStyle::Solid(color))

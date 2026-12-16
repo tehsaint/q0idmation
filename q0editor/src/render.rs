@@ -1420,7 +1420,7 @@ pub struct TextureCache {
     /// Compensate only that live local scale so authored stroke widths stay
     /// constant during the gesture just as they will after the bake.
     live_raw_stroke_scale_compensation: HashMap<u16, f32>,
-    by_asset_id: HashMap<u16, TextureHandle>,
+    by_asset_id: HashMap<(u16, bool), TextureHandle>,
     /// Raster drawings, chunk by chunk (`q0glblend::raster_tiles`).
     pub(crate) raster: q0glblend::raster_tiles::RasterTextures,
     canvas_background: Option<CachedCanvasBackground>,
@@ -3083,7 +3083,8 @@ impl TextureCache {
             cache.bounds.invalidate_asset(asset_id);
         }
         self.live_raw_stroke_scale_compensation.remove(&asset_id);
-        self.by_asset_id.remove(&asset_id);
+        self.by_asset_id.remove(&(asset_id, false));
+        self.by_asset_id.remove(&(asset_id, true));
         self.vector_render_by_asset.remove(&asset_id);
         self.vector_group_fill_by_asset.remove(&asset_id);
         self.vector_group_stroke_by_asset.remove(&asset_id);
@@ -3392,6 +3393,10 @@ impl TextureCache {
         transform: Affine,
         view: &StageView,
     ) -> Option<(CachedVectorGroupFill, Affine)> {
+        // Zoom-invariant local meshes cannot represent a device hairline.
+        if vector.stroke?.width == 0.0 {
+            return None;
+        }
         if affine_is_similarity(transform) {
             return self
                 .vector_group_stroke(vector)
@@ -5691,11 +5696,34 @@ fn video_frame_mesh(
     mesh
 }
 
+fn bitmap_texture<'a>(
+    textures: &'a mut TextureCache,
+    ctx: &Context,
+    bitmap: &q0s_format::v2::BitmapAsset,
+    smooth: bool,
+) -> &'a TextureHandle {
+    textures
+        .by_asset_id
+        .entry((bitmap.asset_id, smooth))
+        .or_insert_with(|| {
+            let image = ColorImage::from_rgba_unmultiplied(
+                [usize::from(bitmap.width), usize::from(bitmap.height)],
+                &bitmap.rgba,
+            );
+            ctx.load_texture(
+                format!("q0s_asset_{}", bitmap.asset_id),
+                image,
+                if smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST },
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_vector_asset_group_primitives(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     asset_id: u16,
+    smooth_bitmaps: bool,
     elapsed_host_frames: u16,
     transform: Affine,
     view: &StageView,
@@ -5709,20 +5737,7 @@ fn collect_vector_asset_group_primitives(
     };
     let vector = match asset {
         Asset::Bitmap(bitmap) => {
-            let texture = textures
-                .by_asset_id
-                .entry(bitmap.asset_id)
-                .or_insert_with(|| {
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [usize::from(bitmap.width), usize::from(bitmap.height)],
-                        &bitmap.rgba,
-                    );
-                    ctx.load_texture(
-                        format!("q0s_asset_{}", bitmap.asset_id),
-                        image,
-                        TextureOptions::NEAREST,
-                    )
-                });
+            let texture = bitmap_texture(textures, ctx, bitmap, smooth_bitmaps);
             let local_corners = [
                 Vec2::new(0.0, 0.0),
                 Vec2::new(f32::from(bitmap.width), 0.0),
@@ -5841,7 +5856,7 @@ fn collect_vector_asset_group_primitives(
         }
     }
     vector.stroke.is_none()
-        || collect_vector_group_stroke(vector, transform, view, textures, tint, primitives)
+        || collect_vector_group_stroke(vector, transform, view, textures, tint, primitives, ctx.pixels_per_point().recip())
 }
 
 #[cfg(feature = "appearance-mask-eraser")]
@@ -5894,10 +5909,11 @@ fn collect_vector_group_stroke(
     textures: &mut TextureCache,
     tint: Color32,
     primitives: &mut Vec<q0glblend::VectorGroupPrimitive>,
+    pixel_width: f32,
 ) -> bool {
     let started = std::time::Instant::now();
     let result =
-        collect_vector_group_stroke_impl(vector, transform, view, textures, tint, primitives);
+        collect_vector_group_stroke_impl(vector, transform, view, textures, tint, primitives, pixel_width);
     textures.stage_work_timings.group_strokes += started.elapsed();
     result
 }
@@ -5909,6 +5925,7 @@ fn collect_vector_group_stroke_impl(
     textures: &mut TextureCache,
     tint: Color32,
     primitives: &mut Vec<q0glblend::VectorGroupPrimitive>,
+    pixel_width: f32,
 ) -> bool {
     let Some(stroke) = vector.stroke else {
         return true;
@@ -5930,7 +5947,7 @@ fn collect_vector_group_stroke_impl(
         return true;
     }
     let scale = transform.uniform_scale().abs() * view.effective_scale().abs();
-    let width = stroke.width * scale;
+    let width = stroke.screen_width(scale, pixel_width);
     if !width.is_finite() || width <= 0.0 {
         return false;
     }
@@ -6029,6 +6046,7 @@ fn collect_vector_q0rg_group_primitives(
                         project,
                         lookup,
                         asset_id,
+                        project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps,
                         local_frame.saturating_sub(resolved.playback_start_frame),
                         composed,
                         view,
@@ -6126,6 +6144,7 @@ fn try_render_gpu_vector_filter_placement(
             project,
             lookup,
             asset_id,
+            project.placement_smooth_bitmaps(host_q0rg_id, placement),
             local_frame.saturating_sub(playback_start_frame),
             composed,
             view,
@@ -6370,6 +6389,7 @@ fn try_render_gpu_vector_blend_placement(
             project,
             lookup,
             asset_id,
+            project.placement_smooth_bitmaps(host_q0rg_id, placement),
             local_frame.saturating_sub(playback_start_frame),
             composed,
             view,
@@ -8001,6 +8021,7 @@ fn collect_gpu_mask_placement_primitives(
             project,
             lookup,
             asset_id,
+            project.placement_smooth_bitmaps(q0rg_id, placement),
             frame.saturating_sub(active.playback_start_frame),
             composed,
             view,
@@ -9095,6 +9116,7 @@ fn render_q0rg_with_vector_batch(
                                     render_asset_color(
                                         painter,
                                         asset,
+                                        metadata.smooth_bitmaps,
                                         None,
                                         composed,
                                         view,
@@ -9207,6 +9229,7 @@ fn render_q0rg_with_vector_batch(
                                     render_asset_color(
                                         painter,
                                         asset,
+                                        metadata.smooth_bitmaps,
                                         project.asset_appearances.get(&id),
                                         composed,
                                         view,
@@ -9490,6 +9513,7 @@ fn render_q0rg_with_vector_batch(
                                     render_asset_color(
                                         painter,
                                         asset,
+                                        metadata.smooth_bitmaps,
                                         project.asset_appearances.get(&asset_id),
                                         composed,
                                         view,
@@ -9603,6 +9627,7 @@ fn render_q0rg_with_vector_batch(
                         render_asset_color(
                             painter,
                             deformed.as_ref().unwrap_or(asset),
+                            metadata.smooth_bitmaps,
                             appearance,
                             composed,
                             view,
@@ -10018,6 +10043,7 @@ fn render_asset(
     render_asset_color(
         painter,
         asset,
+        false,
         appearance,
         transform,
         view,
@@ -10034,6 +10060,7 @@ fn render_asset(
 fn render_asset_color(
     painter: &Painter,
     asset: &Asset,
+    smooth_bitmaps: bool,
     appearance: Option<&VectorAppearance>,
     transform: Affine,
     view: &StageView,
@@ -10047,17 +10074,7 @@ fn render_asset_color(
 ) {
     match asset {
         Asset::Bitmap(b) => {
-            let tex = textures.by_asset_id.entry(b.asset_id).or_insert_with(|| {
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [usize::from(b.width), usize::from(b.height)],
-                    &b.rgba,
-                );
-                ctx.load_texture(
-                    format!("q0s_asset_{}", b.asset_id),
-                    image,
-                    TextureOptions::NEAREST,
-                )
-            });
+            let tex = bitmap_texture(textures, ctx, b, smooth_bitmaps);
 
             let w = f32::from(b.width);
             let h = f32::from(b.height);
@@ -10137,7 +10154,7 @@ fn render_asset_color(
                         let geometry = textures.vector_render_geometry(v);
                         let parent_scale = transform.uniform_scale();
                         let stroke = Stroke::new(
-                            stroke_style.width * parent_scale * view.effective_scale(),
+                            stroke_style.screen_width(parent_scale * view.effective_scale(), ctx.pixels_per_point().recip()),
                             modulate(rgba_to_color32(stroke_style.color), tint),
                         );
                         for (polyline_local, closed) in &geometry.stroke_paths {
@@ -10294,7 +10311,7 @@ fn render_asset_color(
             let compensation = textures.live_raw_stroke_scale_compensation(v.asset_id);
             let geometry = textures.vector_render_geometry(v);
             let cached_stroke = v.stroke.and_then(|stroke| {
-                if (compensation - 1.0).abs() > 1.0e-6 {
+                if stroke.width == 0.0 || (compensation - 1.0).abs() > 1.0e-6 {
                     return None;
                 }
                 cached_vector_stroke_mesh(
@@ -10329,8 +10346,10 @@ fn render_asset_color(
                 }
                 if let Some(s) = &v.stroke {
                     let color = modulate(rgba_to_color32(s.color), tint);
-                    let stroke =
-                        Stroke::new(s.width * parent_scale * view.effective_scale(), color);
+                    let stroke = Stroke::new(
+                        s.screen_width(parent_scale * view.effective_scale(), ctx.pixels_per_point().recip()),
+                        color,
+                    );
                     for (polyline_local, closed) in &geometry.stroke_paths {
                         if polyline_local.len() < 2 {
                             continue;
@@ -10350,7 +10369,7 @@ fn render_asset_color(
                             q0glblend::paint_mesh_color(painter, mesh, color_transform);
                         }
                         if !*closed && matches!(s.cap, q0s_format::geom::CapShape::Round) {
-                            let radius = s.width * parent_scale * view.effective_scale() * 0.5;
+                            let radius = stroke.width * 0.5;
                             if let Some(point) = polyline_screen.first() {
                                 painter.circle_filled(*point, radius, color_transform.apply(color));
                             }
@@ -13575,7 +13594,7 @@ fn paint_dynamic_vector_strokes(
     tint: Color32,
     color_transform: q0glblend::ColorTransform,
 ) {
-    let width = stroke.width * transform.uniform_scale() * view.effective_scale();
+    let width = stroke.screen_width(transform.uniform_scale() * view.effective_scale(), painter.ctx().pixels_per_point().recip());
     let color = modulate(rgba_to_color32(stroke.color), tint);
     for (points, closed) in paths {
         if points.len() < 2 {
@@ -15616,6 +15635,7 @@ mod tests {
             &project,
             &lookup,
             70,
+            false,
             0,
             placement_transform,
             &view,
@@ -15733,7 +15753,7 @@ mod tests {
                 cache.fx_placement_textures.is_empty(),
                 "bitmap q0rg {label} fell back to CPU-rasterized placement fx"
             );
-            assert!(cache.by_asset_id.contains_key(&93));
+            assert!(cache.by_asset_id.contains_key(&(93, false)));
         }
     }
     #[test]
@@ -19254,6 +19274,7 @@ mod tests {
             &mut cache,
             Color32::WHITE,
             &mut primitives,
+            1.0,
         ));
         assert_eq!(primitives.len(), 1);
         match &primitives[0] {

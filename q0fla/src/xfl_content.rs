@@ -124,6 +124,7 @@ pub(crate) enum RawFillStyle {
         /// Maps bitmap pixels into the shape's local space.
         transform: Affine,
         tiled: bool,
+        smoothed: bool,
     },
 }
 
@@ -1337,6 +1338,7 @@ fn build_q0rg(
             // Animate shows a locked mask's clipping; open it the same way.
             mask_preview: raw_layer.kind == LayerKind::Mask && raw_layer.locked,
             raster: false,
+            smooth_bitmaps: false,
             fx: Default::default(),
         };
         if layer_metadata != LayerMetadata::default() {
@@ -1804,7 +1806,7 @@ pub(crate) fn shape_targets(
             edge.stroke = None;
         }
         let RawFillStyle::Bitmap {
-            transform, tiled, ..
+            transform, tiled, smoothed, ..
         } = fill
         else {
             targets.extend(
@@ -1954,6 +1956,7 @@ pub(crate) fn shape_targets(
             LayerKey::new(id, 1),
             LayerMetadata {
                 mask_layer_id: Some(2),
+                smooth_bitmaps: *smoothed,
                 ..Default::default()
             },
         );
@@ -3455,6 +3458,7 @@ fn handle_shape_empty(
                         reference: 0,
                         name: attr(reader, element, b"bitmapPath")?,
                         transform: Affine::IDENTITY,
+                        smoothed: false,
                         tiled: attr(reader, element, b"bitmapIsClipped")?.as_deref()
                             != Some("true"),
                     },
@@ -3520,6 +3524,7 @@ fn handle_shape_end(name: &[u8], depth: usize, shape: &mut Option<ShapeState>) {
                     reference: 0,
                     name: Some(fill.name),
                     transform: fill.matrix,
+                    smoothed: false,
                     tiled: fill.tiled,
                 },
             );
