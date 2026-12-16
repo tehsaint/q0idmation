@@ -81,6 +81,27 @@ struct LoopContext {
     break_patches: Vec<(usize, usize)>,
 }
 
+// Give literal mistakes a source line even inside a handler that has not
+// run yet. The runtime checks dynamic expressions after evaluating them.
+fn sound_arguments_valid(args: &[Value]) -> bool {
+    (1..=2).contains(&args.len())
+        && args.iter().enumerate().all(|(index, value)| {
+            let number = match value {
+                Value::Number(raw) => raw.parse::<f64>(),
+                Value::Unary {
+                    op: UnaryOp::Neg,
+                    value,
+                } => match value.as_ref() {
+                    Value::Number(raw) => raw.parse::<f64>().map(|n| -n),
+                    _ => return true,
+                },
+                Value::String(_) | Value::Bool(_) | Value::Null => return false,
+                _ => return true,
+            };
+            number.is_ok_and(|n| super::valid_sound_argument(index, n))
+        })
+}
+
 impl Compiler {
     fn compile_statements(
         &mut self,
@@ -187,6 +208,13 @@ impl Compiler {
                 }
             }
             Statement::WindowCommand { command, args } => {
+                if command == "app.sound" && !sound_arguments_valid(args) {
+                    self.diagnostics.push(Diagnostic {
+                        line,
+                        message: format!("q0app.sound! {}", super::SOUND_USAGE),
+                    });
+                    return;
+                }
                 if let Some(argc) = self.compile_args(args, line, "q0.window command", context) {
                     let command = self.name_constant(command, line);
                     self.chunk.emit_op(Opcode::Window, line);

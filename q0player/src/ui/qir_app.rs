@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::audio::TimelineAudioPlayback;
 use eframe::App;
 use egui::{
     Align2, Color32, ColorImage, Context, FontId, Key, Modifiers, RichText, TextureHandle,
@@ -12,7 +13,6 @@ use egui::{
 };
 use q0qir::{Bundle, EscapeKey, Manifest, StartMode, Unfocused};
 use q0s_format::q0lang::runtime::WindowCommand;
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 use super::perf::{PerfLog, Span};
 use super::qir::{QirSession, SaveFile};
@@ -301,6 +301,7 @@ struct QirRunning {
     script_backdrop: Option<q0s_format::q0lang::runtime::Backdrop>,
     timeline_audio: Option<TimelineAudioPlayback>,
     observed_scene_generation: u64,
+    observed_audio: (u64, bool),
     last_pointer_stage: Option<(f32, f32, bool)>,
     screen_kept_on: bool,
     touch_pad: TouchPad,
@@ -329,6 +330,7 @@ impl QirApp {
                 script_backdrop: None,
                 timeline_audio: None,
                 observed_scene_generation: 0,
+                observed_audio: (0, false),
                 last_pointer_stage: None,
                 screen_kept_on: false,
                 touch_pad: TouchPad::default(),
@@ -690,6 +692,8 @@ impl QirRunning {
 
         self.sync_scene_resources_if_needed();
         self.viewport(ctx);
+        // Pointer events in the viewport can seek the movie this same frame.
+        self.sync_scene_resources_if_needed();
         self.perf_toast(ctx);
         self.apply_window_requests(ctx);
 
@@ -701,7 +705,21 @@ impl QirRunning {
     #[allow(clippy::result_large_err)]
     fn open_movie(&mut self, ctx: &Context, movie: &[u8]) -> Result<(), QirErrorInfo> {
         let manifest = self.session.manifest.clone();
-        match load_qir_movie(movie) {
+        let loaded = if manifest.rooms.is_empty() {
+            load_qir_movie(movie)
+        } else {
+            let mut args = std::env::args_os().skip(1);
+            let path = if args.next().is_some_and(|arg| arg == "--qir") {
+                args.next().map(PathBuf::from)
+            } else {
+                std::env::current_exe().ok()
+            };
+            let folder = path.as_deref().and_then(Path::parent)
+                .ok_or_else(|| QirErrorInfo::from_error_message("cannot locate room directory"))?
+                .join("rooms");
+            Player::from_qir_rooms(movie, &folder, &manifest.rooms, self.app_globals())
+        };
+        match loaded {
             Ok(mut player) => {
                 player.set_loop_enabled(manifest.behaviour.loop_playback);
                 if manifest.behaviour.all_scenes {
@@ -741,8 +759,8 @@ impl QirRunning {
         }
     }
 
-    fn attach_app_globals(&mut self) {
-        let app = crate::AppGlobals {
+    fn app_globals(&self) -> crate::AppGlobals {
+        crate::AppGlobals {
             name: self.session.manifest.app.name.clone(),
             id: self.session.manifest.app.id.clone(),
             version: self.session.manifest.app.version.clone(),
@@ -751,7 +769,11 @@ impl QirRunning {
             debug: self.session.manifest.diagnostics.debug,
             args: self.session.args.join(" "),
             saves: self.saves.values.clone(),
-        };
+        }
+    }
+
+    fn attach_app_globals(&mut self) {
+        let app = self.app_globals();
         if let Some(player) = self.player.as_mut() {
             player.set_app(app);
         }
@@ -838,21 +860,34 @@ impl QirRunning {
             return;
         };
         let generation = player.scene_generation();
-        if generation == self.observed_scene_generation {
-            return;
+        let scene_changed = generation != self.observed_scene_generation;
+        if scene_changed {
+            self.observed_scene_generation = generation;
+            self.last_pointer_stage = None;
+            if let Some(audio) = self.timeline_audio.as_mut() {
+                audio.clear_voices();
+            }
+            self.frame_tex = None;
+            self.v2_textures.invalidate();
         }
-        self.observed_scene_generation = generation;
-        self.frame_tex = None;
-        self.v2_textures.invalidate();
-        if let Err(error) = self.sync_timeline_audio() {
-            self.session.log(&format!("scene audio warning: {error}"));
+        let playing = player.is_playing();
+        if scene_changed || player.audio_sync_generation() != self.observed_audio.0 {
+            if let Err(error) = self.sync_timeline_audio() {
+                self.session.log(&format!("scene audio warning: {error}"));
+            }
+        } else if playing != self.observed_audio.1 {
+            self.observed_audio.1 = playing;
+            self.set_timeline_audio_playing(playing);
         }
     }
 
     fn sync_timeline_audio(&mut self) -> Result<(), String> {
+        self.observed_audio = self
+            .player
+            .as_ref()
+            .map_or((0, false), |p| (p.audio_sync_generation(), p.is_playing()));
         let has_audio = self.player.as_ref().is_some_and(Player::has_audio_timeline);
-        if !has_audio {
-            self.timeline_audio = None;
+        if !has_audio && self.timeline_audio.is_none() {
             return Ok(());
         }
         if self.timeline_audio.is_none() {
@@ -988,6 +1023,19 @@ impl QirRunning {
                             .log(&format!("could not forget a save: {error}"));
                     }
                 }
+                WindowCommand::AppSound { asset_id, volume } => {
+                    if let Some(player) = &self.player {
+                        if let Err(error) = TimelineAudioPlayback::effect(
+                            &mut self.timeline_audio,
+                            player,
+                            asset_id,
+                            volume,
+                        ) {
+                            self.session.log(&format!("sound warning: {error}"));
+                        }
+                    }
+                }
+                WindowCommand::NewGame | WindowCommand::Checkpoint { .. } => {}
                 WindowCommand::AppOpen(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                 WindowCommand::AppLog(line) => self.session.log(&line),
                 WindowCommand::RootTimeline { .. } => {}
@@ -997,6 +1045,15 @@ impl QirRunning {
                         chosen => Some(chosen),
                     };
                 }
+            }
+        }
+        if !self.session.manifest.rooms.is_empty() {
+            if let Some(audio) = self.timeline_audio.as_ref() {
+                let gain = match self.saves.values.get("volume") {
+                    Some(q0s_format::q0lang::runtime::RuntimeValue::Number(n)) => n.clamp(0., 100.) as f32 / 100.,
+                    _ => 1.,
+                };
+                audio.set_gain(gain);
             }
         }
     }
@@ -1104,6 +1161,8 @@ impl QirRunning {
             )
         {
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if inside && player.is_hovering_clickable() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         self.last_pointer_stage = Some(now);
     }
@@ -1392,121 +1451,6 @@ fn movie_window_icon(player: &Player, source: &str) -> Result<egui::IconData, St
         width,
         height,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Audio playback
-
-#[derive(Clone)]
-struct AudioTimelineSource {
-    timeline: crate::PlayerAudioTimeline,
-    sample_frame: u64,
-    channel: u16,
-}
-
-impl AudioTimelineSource {
-    fn new(timeline: crate::PlayerAudioTimeline) -> Self {
-        let sample_frame = timeline.start_sample_frame;
-        Self {
-            timeline,
-            sample_frame,
-            channel: 0,
-        }
-    }
-}
-
-impl Iterator for AudioTimelineSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.sample_frame >= self.timeline.total_sample_frames {
-            return None;
-        }
-        let sample = crate::sample_audio_timeline(&self.timeline, self.sample_frame, self.channel);
-        self.channel += 1;
-        if self.channel >= crate::PLAYER_AUDIO_CHANNELS {
-            self.channel = 0;
-            self.sample_frame += 1;
-        }
-        Some(sample)
-    }
-}
-
-impl Source for AudioTimelineSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> u16 {
-        crate::PLAYER_AUDIO_CHANNELS
-    }
-
-    fn sample_rate(&self) -> u32 {
-        crate::PLAYER_AUDIO_SAMPLE_RATE
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        let remaining = self
-            .timeline
-            .total_sample_frames
-            .saturating_sub(self.sample_frame);
-        Some(Duration::from_secs_f64(
-            remaining as f64 / f64::from(crate::PLAYER_AUDIO_SAMPLE_RATE),
-        ))
-    }
-}
-
-struct TimelineAudioPlayback {
-    _stream: OutputStream,
-    handle: OutputStreamHandle,
-    sink: Option<Sink>,
-}
-
-impl TimelineAudioPlayback {
-    fn new() -> Result<Self, String> {
-        let (stream, handle) = OutputStream::try_default()
-            .map_err(|error| format!("open default audio output: {error}"))?;
-        Ok(Self {
-            _stream: stream,
-            handle,
-            sink: None,
-        })
-    }
-
-    fn sync(&mut self, player: &Player) -> Result<(), String> {
-        if let Some(sink) = self.sink.take() {
-            sink.stop();
-        }
-        let Some(audio) = player.audio_timeline() else {
-            return Ok(());
-        };
-        let sink = Sink::try_new(&self.handle)
-            .map_err(|error| format!("create timeline audio sink: {error}"))?;
-        if audio.start_sample_frame < audio.total_sample_frames {
-            sink.append(AudioTimelineSource::new(audio.clone()));
-        }
-        if player.is_loop_enabled() && audio.total_sample_frames > 0 {
-            let mut loop_audio = audio;
-            loop_audio.start_sample_frame = 0;
-            sink.append(AudioTimelineSource::new(loop_audio).repeat_infinite());
-        }
-        if !player.is_playing() {
-            sink.pause();
-        }
-        self.sink = Some(sink);
-        Ok(())
-    }
-
-    fn set_playing(&self, playing: bool) {
-        let Some(sink) = self.sink.as_ref() else {
-            return;
-        };
-        if playing {
-            sink.play();
-        } else {
-            sink.pause();
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

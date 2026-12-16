@@ -1466,7 +1466,15 @@ fn runtime_action_label(action: &super::runtime::RuntimeAction) -> String {
                 WindowCommand::AppForget(Some(key)) => format!("q0app.forget! {key:?}"),
                 WindowCommand::AppForget(None) => "q0app.forget!".to_string(),
                 WindowCommand::AppOpen(url) => format!("q0app.open! {url:?}"),
+                WindowCommand::NewGame => "q0app.newgame!".into(),
+                WindowCommand::Checkpoint { slot, restore } => {
+                    let name = if *restore { "restore" } else { "checkpoint" };
+                    format!("q0app.{name}! {slot}")
+                }
                 WindowCommand::AppLog(text) => format!("q0app.log! {text:?}"),
+                WindowCommand::AppSound { asset_id, volume } => {
+                    format!("q0app.sound! {asset_id}, {volume}")
+                }
                 WindowCommand::RootTimeline { play, target } => format!(
                     "{} {}",
                     if *play { "rootrun!" } else { "rootstop!" },

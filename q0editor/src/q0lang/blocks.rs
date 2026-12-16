@@ -178,6 +178,7 @@ impl Cat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Arg {
     Num,
+    Sound,
     Text,
     Layer,
     Thing,
@@ -248,6 +249,10 @@ const ENTRIES: &[Entry] = &[
     entry!("q0window.minimize!", "MINIMIZE WINDOW", Window),
     entry!("q0window.perf!", "COPY PERFORMANCE LOG", Window),
     entry!("q0window.quit!", "QUIT", Window),
+    entry!("q0app.sound!", "PLAY SOUND {asset} AT {volume} %", Fx, "asset": Sound, "volume": Num),
+    entry!("q0app.checkpoint!", "SAVE ROOM IN SLOT {slot}", Fx, "slot": Num),
+    entry!("q0app.restore!", "LOAD ROOM FROM SLOT {slot}", Fx, "slot": Num),
+    entry!("q0app.newgame!", "NEW GAME", Fx),
     // effects
     entry!("q0particles.start!", "START PARTICLES {emitter}", Fx, "emitter": Emitter),
     entry!("q0particles.stop!", "STOP PARTICLES {emitter}", Fx, "emitter": Emitter),
@@ -306,6 +311,7 @@ fn library_of(name: &str) -> Option<&'static str> {
         "self" => "q0.object",
         "q0layer" => "q0.layer",
         "q0window" | "window" | "screen" => "q0.window",
+        "q0app" | "app" | "save" => "q0.app",
         "q0particles" => "q0.particles",
         "q0light" => "q0.light",
         "q0physics" => "q0.physics",
@@ -361,6 +367,7 @@ pub struct Names {
     pub scenes: Vec<String>,
     pub controls: Vec<String>,
     pub poses: Vec<String>,
+    pub sounds: Vec<(u16, String)>,
 }
 
 impl Names {
@@ -377,6 +384,18 @@ impl Names {
             .collect();
         instances.sort();
         names.instances = instances;
+        for asset in &project.assets {
+            if let q0s_format::v2::Asset::Q0v(media) = asset {
+                if crate::audio::q0v_is_audio_only_bytes(&media.bytes) {
+                    let id = media.asset_id;
+                    let label = project
+                        .asset_names
+                        .get(&id)
+                        .map_or_else(|| id.to_string(), |name| format!("{id} · {name}"));
+                    names.sounds.push((id, label));
+                }
+            }
+        }
         if let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) {
             names.layers = q0rg
                 .layers
@@ -437,6 +456,7 @@ impl Names {
 
     fn for_arg(&self, arg: Arg) -> Vec<String> {
         match arg {
+            Arg::Sound => self.sounds.iter().map(|(_, name)| name.clone()).collect(),
             Arg::Layer => self.layers.clone(),
             Arg::Thing | Arg::Body => self.instances.clone(),
             Arg::Emitter => self.emitters.clone(),
@@ -802,6 +822,11 @@ fn statement_look<'e>(statement: &'e Statement, names: &Names) -> Look<'e> {
     if let Some((name, args)) = command_name(statement) {
         let mut parts = Vec::new();
         let cat = match entry(&name) {
+            Some(entry) if name == "q0app.sound!" && args.len() == 1 => {
+                parts.push(Part::Word("PLAY SOUND".into()));
+                parts.push(Part::Slot(vec![Step::Slot(0)], &args[0], Arg::Sound));
+                entry.cat
+            }
             Some(entry) => {
                 label_parts(entry, args, &[], &mut parts);
                 entry.cat
@@ -1814,7 +1839,9 @@ impl Default for BlockEditor {
 /// A value to start a slot with.
 fn default_arg(name: &str, arg: Arg, names: &Names) -> String {
     match arg {
+        Arg::Sound => names.sounds.first().map_or(1, |(id, _)| *id).to_string(),
         Arg::Num => match name {
+            "volume" => "100",
             "count" => "20",
             "radius" => "40",
             "alpha" | "value" | "weight" | "t" => "1",
@@ -2723,7 +2750,12 @@ impl BlockEditor {
         }
         if let Some(name) = chosen {
             let editing = self.editing.take().expect("editing");
-            return apply_field(program, &editing.path, &editing.kind, &name);
+            let text = if matches!(editing.kind, FieldKind::Literal(Arg::Sound)) {
+                name.split_once(" · ").map_or(name.as_str(), |(id, _)| id)
+            } else {
+                &name
+            };
+            return apply_field(program, &editing.path, &editing.kind, text);
         }
         if editing.fresh {
             response.request_focus();
@@ -3106,6 +3138,7 @@ fn apply_field(program: &mut Vec<Statement>, path: &[Step], kind: &FieldKind, te
                 (Value::String(_), _) => Value::String(text.to_string()),
                 _ if text.is_empty() => match arg {
                     Arg::Num => Value::Number("0".into()),
+                    Arg::Sound => Value::Number("1".into()),
                     _ => Value::String(String::new()),
                 },
                 _ => match parser::parse_expression(text) {
@@ -3438,6 +3471,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sound_block_uses_an_embedded_asset_id_and_imports_q0_app() {
+        let mut names = names();
+        names.sounds.push((42, "42 · chime".into()));
+        let source = entry_source(entry("q0app.sound!").unwrap(), &names);
+        assert_eq!(source, "q0app.sound! 42, 100");
+        let payload = palette_payload(&source, false).unwrap();
+        assert_eq!(payload_imports(&payload), ["q0.app"]);
+        let short = "import q0.app\nq0app.sound! 42\n";
+        assert_eq!(write(&read(short).unwrap()).0, short);
     }
 
     #[test]

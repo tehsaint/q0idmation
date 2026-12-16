@@ -20,9 +20,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::audio::TimelineAudioPlayback;
 use eframe::App;
 use egui::{Color32, ColorImage, Context, Key, Modifiers, TextureHandle, TextureOptions, Vec2};
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 use super::analytics::FileStats;
 use super::chrome;
@@ -147,118 +147,6 @@ enum DialogTab {
 }
 
 const DIALOG_TABS: [DialogTab; 2] = [DialogTab::Credits, DialogTab::Settings];
-
-#[derive(Clone)]
-struct PlayerAudioSource {
-    timeline: crate::PlayerAudioTimeline,
-    sample_frame: u64,
-    channel: u16,
-}
-
-impl PlayerAudioSource {
-    fn new(timeline: crate::PlayerAudioTimeline) -> Self {
-        let sample_frame = timeline.start_sample_frame;
-        Self {
-            timeline,
-            sample_frame,
-            channel: 0,
-        }
-    }
-}
-
-impl Iterator for PlayerAudioSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.sample_frame >= self.timeline.total_sample_frames {
-            return None;
-        }
-        let sample = crate::sample_audio_timeline(&self.timeline, self.sample_frame, self.channel);
-        self.channel += 1;
-        if self.channel >= crate::PLAYER_AUDIO_CHANNELS {
-            self.channel = 0;
-            self.sample_frame += 1;
-        }
-        Some(sample)
-    }
-}
-
-impl Source for PlayerAudioSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> u16 {
-        crate::PLAYER_AUDIO_CHANNELS
-    }
-
-    fn sample_rate(&self) -> u32 {
-        crate::PLAYER_AUDIO_SAMPLE_RATE
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        let remaining = self
-            .timeline
-            .total_sample_frames
-            .saturating_sub(self.sample_frame);
-        Some(Duration::from_secs_f64(
-            remaining as f64 / f64::from(crate::PLAYER_AUDIO_SAMPLE_RATE),
-        ))
-    }
-}
-
-struct TimelineAudioPlayback {
-    _stream: OutputStream,
-    handle: OutputStreamHandle,
-    sink: Option<Sink>,
-}
-
-impl TimelineAudioPlayback {
-    fn new() -> Result<Self, String> {
-        let (stream, handle) = OutputStream::try_default()
-            .map_err(|error| format!("open default audio output: {error}"))?;
-        Ok(Self {
-            _stream: stream,
-            handle,
-            sink: None,
-        })
-    }
-
-    fn sync(&mut self, player: &Player) -> Result<(), String> {
-        if let Some(sink) = self.sink.take() {
-            sink.stop();
-        }
-        let Some(audio) = player.audio_timeline() else {
-            return Ok(());
-        };
-        let sink = Sink::try_new(&self.handle)
-            .map_err(|error| format!("create timeline audio sink: {error}"))?;
-        if audio.start_sample_frame < audio.total_sample_frames {
-            sink.append(PlayerAudioSource::new(audio.clone()));
-        }
-        if player.is_loop_enabled() && audio.total_sample_frames > 0 {
-            let mut loop_audio = audio;
-            loop_audio.start_sample_frame = 0;
-            sink.append(PlayerAudioSource::new(loop_audio).repeat_infinite());
-        }
-        if !player.is_playing() {
-            sink.pause();
-        }
-        self.sink = Some(sink);
-        Ok(())
-    }
-
-    fn set_playing(&self, playing: bool) {
-        let Some(sink) = self.sink.as_ref() else {
-            return;
-        };
-        if playing {
-            sink.play();
-        } else {
-            sink.pause();
-        }
-    }
-}
 
 impl PlayerApp {
     pub fn new(initial_file: Option<PathBuf>, ctx: &Context) -> Self {
@@ -488,8 +376,7 @@ impl PlayerApp {
         };
         self.observed_audio_sync_generation = player.audio_sync_generation();
         self.observed_audio_playing = player.is_playing();
-        if !player.has_audio_timeline() {
-            self.timeline_audio = None;
+        if !player.has_audio_timeline() && self.timeline_audio.is_none() {
             return Ok(());
         }
         if self.timeline_audio.is_none() {
@@ -725,6 +612,10 @@ impl PlayerApp {
             return;
         }
         self.observed_scene_generation = generation;
+        self.last_pointer_stage = None;
+        if let Some(audio) = self.timeline_audio.as_mut() {
+            audio.clear_voices();
+        }
         let alias = player.active_scene_alias().map(str::to_owned);
 
         // Asset ids are scoped to one ProjectV2. Keeping texture handles from
@@ -1068,6 +959,19 @@ impl PlayerApp {
                         self.app_log(&format!("could not forget a save: {error}"));
                     }
                 }
+                WindowCommand::AppSound { asset_id, volume } => {
+                    if let Some(player) = &self.player {
+                        if let Err(error) = TimelineAudioPlayback::effect(
+                            &mut self.timeline_audio,
+                            player,
+                            asset_id,
+                            volume,
+                        ) {
+                            self.status = format!("sound warning: {error}");
+                        }
+                    }
+                }
+                WindowCommand::NewGame | WindowCommand::Checkpoint { .. } => {}
                 WindowCommand::AppOpen(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
                 WindowCommand::AppLog(line) => self.app_log(&line),
                 // The movie handles these before they reach the window.

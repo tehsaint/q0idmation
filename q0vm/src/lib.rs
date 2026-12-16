@@ -144,6 +144,18 @@ pub struct IndexedData {
 }
 
 impl IndexedData {
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u32, &Value)> {
+        self.columns.iter().flat_map(|(key, column)| {
+            column.iter().map(move |(&index, value)| (key.as_str(), index, value))
+        })
+    }
+
+    /// Restore through the same validation and memory limits as q0data.set.
+    pub fn set(&mut self, key: String, index: u32, value: Value) -> Result<(), String> {
+        self.access("q0data.set", &[Value::String(key), Value::Number(index as f64), value])?;
+        Ok(())
+    }
+
     fn access(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
         let [Value::String(column), Value::Number(index), rest @ ..] = args else {
             return Err(format!("{name} expects a column name and integer index"));

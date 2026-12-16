@@ -531,10 +531,14 @@ impl Player {
             ("app.debug".to_string(), RuntimeValue::Bool(self.app.debug)),
             ("app.args".to_string(), text(&self.app.args)),
         ];
+        if self.rooms.is_some() && !self.app.saves.contains_key("volume") {
+            globals.push(("save.volume".into(),RuntimeValue::Number(100.)));
+        }
         globals.extend(
             self.app
                 .saves
                 .iter()
+                .filter(|(key, _)| !key.starts_with("_room_"))
                 .map(|(key, value)| (format!("save.{key}"), value.clone())),
         );
         globals

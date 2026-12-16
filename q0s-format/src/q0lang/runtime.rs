@@ -32,6 +32,25 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn indexed_data(&self) -> &q0vm::IndexedData {
+        &self.data
+    }
+
+    pub fn set_indexed_value(&mut self, column: String, index: u32, value: RuntimeValue) -> Result<(), String> {
+        self.data.set(column, index, value)
+    }
+
+    /// Room files own their event handlers and code. Retain the game's
+    /// variables and indexed data, without keeping every visited room live.
+    pub fn reset_room_handlers(&mut self) {
+        self.listeners.clear();
+        self.public_functions.clear();
+        self.private_functions.clear();
+        self.imported_libraries.clear();
+        self.compiled_functions.clear();
+        self.compiled_source_cache.clear();
+    }
+
     pub fn new() -> Self {
         Self {
             vars: BTreeMap::new(),
@@ -584,6 +603,30 @@ fn emit_window_command(command: &str, args: &[RuntimeValue], report: &mut Execut
         }),
         ("app.forget", []) => Some(WindowCommand::AppForget(None)),
         ("app.forget", [key]) => save_key(key).map(|key| WindowCommand::AppForget(Some(key))),
+        ("app.newgame", []) => Some(WindowCommand::NewGame),
+        ("app.checkpoint" | "app.restore", [slot]) => finite_number(slot)
+            .filter(|n| (0.0..=255.0).contains(n) && n.fract() == 0.0)
+            .map(|n| WindowCommand::Checkpoint {
+                slot: n as u8,
+                restore: command == "app.restore",
+            }),
+        ("app.sound", values) => {
+            let sound = |id: &RuntimeValue, volume: f64| {
+                let id = finite_number(id)?;
+                if !super::valid_sound_argument(0, id) || !super::valid_sound_argument(1, volume) {
+                    return None;
+                }
+                Some(WindowCommand::AppSound {
+                    asset_id: id as u16,
+                    volume: volume as u8,
+                })
+            };
+            match values {
+                [id] => sound(id, 100.0),
+                [id, volume] => finite_number(volume).and_then(|v| sound(id, v)),
+                _ => None,
+            }
+        }
         (super::parser::ROOT_RUN | super::parser::ROOT_STOP, []) => {
             Some(WindowCommand::RootTimeline {
                 play: command == super::parser::ROOT_RUN,
@@ -611,7 +654,7 @@ fn emit_window_command(command: &str, args: &[RuntimeValue], report: &mut Execut
         (
             "fullscreen" | "ui" | "hotkeys" | "top" | "move" | "size" | "center" | "title"
             | "minimize" | "perf" | "quit" | "icon" | "decorations" | "titlebar" | "background"
-            | "app.save" | "app.forget" | "app.open" | "app.log" | "root.run" | "root.stop",
+            | "app.checkpoint" | "app.restore" | "app.save" | "app.forget" | "app.open" | "app.log" | "root.run" | "root.stop",
             _,
         ) => None,
         _ if command.starts_with(super::parser::APP_COMMAND_PREFIX) => {
@@ -640,6 +683,8 @@ fn emit_window_command(command: &str, args: &[RuntimeValue], report: &mut Execut
                     "save" => "expects a name and a value: q0app.save! \"best\", score",
                     "forget" => "expects a saved name, or nothing to forget every save",
                     "open" => "expects a web address starting with https:// or http://",
+                    "sound" => super::SOUND_USAGE,
+                    "checkpoint" | "restore" => "expects an integer slot from 0 to 255",
                     _ => "expects something to write",
                 };
                 report.diagnostics.push(RuntimeDiagnostic::at_line(
@@ -938,8 +983,16 @@ pub enum WindowCommand {
     },
     /// `q0app.forget!`: one saved value, or every one.
     AppForget(Option<String>),
+    /// Save an on-disk room's entry state, or return to that entry.
+    Checkpoint { slot: u8, restore: bool },
+    NewGame,
     /// `q0app.open!`: a web page in the system browser.
     AppOpen(String),
+    /// Play one embedded audio asset once. Volume is a percentage.
+    AppSound {
+        asset_id: u16,
+        volume: u8,
+    },
     /// `rootrun!` / `rootstop!`: the main timeline, from any script, the way
     /// Flash code says `_root.gotoAndPlay(...)`.
     RootTimeline {
@@ -1121,6 +1174,66 @@ impl RuntimeDiagnosticExt for RuntimeDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_sound_plays_by_id_with_an_optional_volume_and_works_in_handlers() {
+        let source = "import q0.app\nq0app.sound! 65535\nq0app.sound! 1, 0\n";
+        let program = crate::q0lang::parser::parse(source);
+        assert_eq!(
+            crate::q0lang::printer::print_program(&program.statements).0,
+            source
+        );
+        let mut runtime = Runtime::new();
+        let sound =
+            |asset_id, volume| RuntimeAction::Window(WindowCommand::AppSound { asset_id, volume });
+        let report = runtime.execute_source(source);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(report.actions, [sound(65535, 100), sound(1, 0)]);
+        let setup = runtime.execute_source(
+            "pb func chime id {\n  q0app.sound! id, 20 + 5\n}\nlisten mouse.click chime\n",
+        );
+        assert!(setup.diagnostics.is_empty(), "{:?}", setup.diagnostics);
+        let event = runtime.dispatch_event("mouse.click", &[RuntimeValue::Number(7.0)], 100);
+        assert!(event.diagnostics.is_empty(), "{:?}", event.diagnostics);
+        assert_eq!(event.actions, [sound(7, 25)]);
+    }
+
+    #[test]
+    fn app_sound_rejects_paths_and_invalid_ranges_before_dispatch() {
+        let mut runtime = Runtime::new();
+        for bad in [
+            "",
+            "0",
+            "65536",
+            "1.5",
+            "true",
+            "\"sound.mp3\"",
+            "1, -1",
+            "1, 101",
+            "1, 2.5",
+            "1, null",
+            "1, 2, 3",
+            "id",
+            "7, level",
+        ] {
+            let report = runtime.execute_source(&format!(
+                "id = \"https://example.com/sound\"\nlevel = 200\nq0app.sound! {bad}\n"
+            ));
+            assert!(report.actions.is_empty(), "{bad}");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.starts_with("q0app.sound!")),
+                "{bad}: {:?}",
+                report.diagnostics
+            );
+        }
+        let compiled =
+            compiler::compile_source("import q0.app\npb func click {\n  q0app.sound! 0\n}\n");
+        assert_eq!(compiled.diagnostics.len(), 1);
+        assert_eq!(compiled.diagnostics[0].line, 3);
+    }
 
     #[test]
     fn indexed_data_is_sparse_and_survives_calls_and_events() {

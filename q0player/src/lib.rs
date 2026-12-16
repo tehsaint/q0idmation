@@ -1,6 +1,7 @@
 mod layers;
 mod live;
 mod objects;
+mod rooms;
 #[cfg(any(feature = "native-ui", feature = "browser-gpu"))]
 mod transport;
 #[cfg(any(feature = "native-ui", feature = "qir-runtime"))]
@@ -179,6 +180,7 @@ pub struct Player {
     four_way: bool,
     objects: objects::ObjectWorld,
     scene_library: HashMap<String, Arc<ProjectV2>>,
+    rooms: Option<rooms::RoomFiles>,
     active_scene_alias: Option<String>,
     document_scene_sequence: Vec<u16>,
     scene_generation: u64,
@@ -482,6 +484,7 @@ impl Player {
             four_way: false,
             objects: objects::ObjectWorld::default(),
             scene_library: HashMap::new(),
+            rooms: None,
             active_scene_alias: None,
             document_scene_sequence: Vec::new(),
             scene_generation: 0,
@@ -525,6 +528,7 @@ impl Player {
                 four_way: false,
                 objects: objects::ObjectWorld::default(),
                 scene_library: HashMap::new(),
+                rooms: None,
                 active_scene_alias: None,
                 document_scene_sequence: Vec::new(),
                 scene_generation: 0,
@@ -541,7 +545,16 @@ impl Player {
 
     /// Build a live player directly from a parsed `ProjectV2` (loaded from
     /// either `.q0s` v2+ or `.q1s` v2+).
-    pub fn from_project_v2(mut project: ProjectV2) -> Result<Self, Error> {
+    pub fn from_project_v2(project: ProjectV2) -> Result<Self, Error> {
+        Self::init_project(project, None, None, AppGlobals::default())
+    }
+
+    fn init_project(
+        mut project: ProjectV2,
+        rooms: Option<rooms::RoomFiles>,
+        entry_alias: Option<String>,
+        app: AppGlobals,
+    ) -> Result<Self, Error> {
         // Placements without an identity would all share one runtime
         // state per timeline, and every nested q0rg would then show the
         // frame of whichever was updated last.
@@ -588,12 +601,13 @@ impl Player {
             collision: None,
             solids: Vec::new(),
             window_requests: Vec::new(),
-            app: AppGlobals::default(),
+            app,
             window: WindowInfo::default(),
             four_way: false,
             objects: objects::ObjectWorld::default(),
             scene_library,
-            active_scene_alias: None,
+            rooms,
+            active_scene_alias: entry_alias,
             document_scene_sequence: Vec::new(),
             scene_generation: 0,
             audio_sync_generation: 0,
@@ -610,6 +624,9 @@ impl Player {
                 .values()
                 .any(|scene| reads_four_way(scene));
         let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
+        if player.rooms.is_some() {
+            player.enter_room("");
+        }
         player.sync_q0lang_host_globals();
         let mut startup_q0lang = startup_q0lang;
         startup_q0lang.sort_by_key(|(node_id, _, _)| *node_id);
@@ -1077,6 +1094,8 @@ impl Player {
 
     pub fn is_hovering_clickable(&self) -> bool {
         self.objects.has_hovered_clickable()
+            || (matches!(self.script_value("mouse.inside"), Some(RuntimeValue::Bool(true)))
+                && matches!(self.script_value("mouse.hand"), Some(RuntimeValue::Bool(true))))
     }
 
     pub(crate) fn audio_timeline(&self) -> Option<PlayerAudioTimeline> {
@@ -1680,7 +1699,12 @@ impl Player {
                     self.scene_runtime.set_pose(key, pose);
                 }
                 RuntimeAction::SceneSwitch { alias } => {
+                    let generation = self.scene_generation;
                     self.switch_to_bundled_scene(alias, transition_budget);
+                    if self.rooms.is_some() && generation != self.scene_generation {
+                        // Do not apply the old room's remaining timeline commands to the new one.
+                        return;
+                    }
                 }
                 RuntimeAction::RigSetPosition { control, x, y } => {
                     if let Some(owner) = self.current_entry_q0rg_id() {
@@ -1726,6 +1750,20 @@ impl Player {
                         transition_budget,
                     );
                 }
+                RuntimeAction::Window(WindowCommand::NewGame) => {
+                    if self.restart_rooms(transition_budget) {
+                        return;
+                    }
+                }
+                RuntimeAction::Window(WindowCommand::Checkpoint { slot, restore }) => {
+                    if *restore {
+                        if self.restore_checkpoint(*slot, transition_budget) {
+                            return;
+                        }
+                    } else {
+                        self.checkpoint(*slot);
+                    }
+                }
                 RuntimeAction::Window(command) => self.request_window(command.clone()),
             }
         }
@@ -1749,7 +1787,20 @@ impl Player {
             });
             return;
         }
-        let Some(project) = self.scene_library.get(alias).cloned() else {
+        let from_disk = self.rooms.as_ref().is_some_and(|rooms| rooms.contains(alias));
+        let project = if let Some(rooms) = self.rooms.as_ref().filter(|_| from_disk) {
+            match rooms.load(alias) {
+                Ok(project) => Arc::new(project),
+                Err(error) => {
+                    self.initial_script_diagnostics.push(RuntimeDiagnostic {
+                        line: 0, message: format!("cannot enter room {alias}: {error}"),
+                    });
+                    return;
+                }
+            }
+        } else if let Some(project) = self.scene_library.get(alias).cloned() {
+            project
+        } else {
             self.initial_script_diagnostics.push(RuntimeDiagnostic {
                 line: 0,
                 message: format!("q0scene.switch! could not find bundled movie alias `{alias}`"),
@@ -1791,7 +1842,16 @@ impl Player {
         self.rig_runtime_overrides.clear();
         self.audio_timeline = audio_timeline;
         self.accumulator_sec = 0.0;
-        self.active_scene_alias = Some(alias.to_string());
+        let previous = self.active_scene_alias.replace(alias.to_string());
+        self.object_index = None;
+        self.runtime_bounds_cache = None;
+        self.collision = None;
+        if from_disk {
+            self.enter_room(previous.as_deref().unwrap_or(""));
+            self.playing = true;
+            self.document_scene_sequence.clear();
+            self.four_way = self.project_v2().is_some_and(reads_four_way);
+        }
         self.scene_generation = self.scene_generation.wrapping_add(1);
         self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
 
@@ -2778,6 +2838,37 @@ pb func update current_vy {
         assert!(
             (sample_audio_timeline(&seeked, seeked.start_sample_frame, 0) - 0.25).abs() < 0.001
         );
+    }
+
+    #[test]
+    #[cfg(feature = "qir-runtime")]
+    fn app_sound_uses_independent_cached_voices_and_preserves_timeline() {
+        let mut project = q0s_format::parse_q0s_v2(&q0s_v2_with_timeline_audio(false)).unwrap();
+        project.q0rgs[0].script = "import q0.app\nq0app.sound! 77, 25\nq0app.sound! 77\n".into();
+        let mut player = Player::from_project_v2(project).unwrap();
+        let before = player.audio_sync_generation();
+        let mut sounds = crate::ui::audio::Sounds::default();
+        let voices: Vec<_> = player
+            .take_window_requests()
+            .into_iter()
+            .filter_map(|command| {
+                if let WindowCommand::AppSound { asset_id, volume } = command {
+                    return sounds.cue(&player, asset_id, volume);
+                }
+                None
+            })
+            .collect();
+        assert_eq!(voices.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(
+            &voices[0].clips[0].media,
+            &voices[1].clips[0].media
+        ));
+        assert!((sample_audio_timeline(&voices[0], 0, 0) - 0.125).abs() < 0.001);
+        assert!((sample_audio_timeline(&voices[1], 0, 0) - 0.5).abs() < 0.001);
+        assert!(sounds.cue(&player, 77, 0).is_none());
+        assert!(sounds.cue(&player, 7, 100).is_none());
+        assert_eq!(player.audio_sync_generation(), before);
+        assert_eq!(player.audio_timeline().unwrap().start_sample_frame, 0);
     }
 
     #[test]

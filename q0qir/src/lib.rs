@@ -12,6 +12,7 @@
 //!           movie_len(u64) fnv1a64(payload)(u64), little-endian
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -37,6 +38,10 @@ pub struct Manifest {
     pub data: DataSettings,
     pub diagnostics: Diagnostics,
     pub splash: Splash,
+    /// Native scene aliases beside the executable. Values are checksum()
+    /// over the complete packed rooms/<alias>.q0s file, before decoding.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rooms: BTreeMap<String, u64>,
 }
 
 impl Default for Manifest {
@@ -50,6 +55,7 @@ impl Default for Manifest {
             data: DataSettings::default(),
             diagnostics: Diagnostics::default(),
             splash: Splash::default(),
+            rooms: BTreeMap::new(),
         }
     }
 }
@@ -359,8 +365,30 @@ impl Manifest {
         if !matches!(self.render.msaa, 1 | 2 | 4 | 8) {
             problems.push("anti-aliasing must be 1, 2, 4 or 8 samples".into());
         }
+        for alias in self.rooms.keys() {
+            if !is_room_alias(alias) {
+                problems.push(format!("invalid room name {alias:?}"));
+            }
+        }
         problems
     }
+}
+
+/// A script can address one named room, never a path. Restrict the filename
+/// even on other platforms so the same game can be built and run on Windows.
+pub fn is_room_alias(name: &str) -> bool {
+    if !(1..=96).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
 }
 
 /// Whether `id` can be an Android package name and a folder name.
@@ -649,6 +677,28 @@ mod tests {
         assert_eq!(manifest.app.name, "Old");
         assert_eq!(manifest.window, WindowSettings::default());
         assert_eq!(manifest.title(), "Old");
+        assert!(manifest.rooms.is_empty());
+        assert!(!serde_json::to_string(&manifest)
+            .unwrap()
+            .contains("\"rooms\""));
+    }
+
+    #[test]
+    fn room_checksums_are_carried_by_the_bundle() {
+        let mut bundle = sample();
+        bundle
+            .manifest
+            .rooms
+            .insert("1_01".into(), checksum(&bundle.movie));
+        bundle.manifest.rooms.insert("exit-a".into(), u64::MAX);
+        assert!(bundle.manifest.problems().is_empty());
+        assert_eq!(Bundle::decode(&bundle.encode(), true).unwrap(), bundle);
+        for bad in [
+            "", "../room", "a/b", "a\\b", "x:y", "room.q0s", "CON", "lpt3", "nul", "aux",
+        ] {
+            assert!(!is_room_alias(bad), "{bad}");
+        }
+        assert!(!is_room_alias(&"a".repeat(97)));
     }
 
     #[test]

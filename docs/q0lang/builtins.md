@@ -12,7 +12,7 @@
 | `q0.math` | `pi`, `tau`, `sin`, `cos`, `tan`, `atan2`, `sqrt`, `abs`, `min`, `max`, `clamp`, `lerp`, `floor`, `ceil`, `round` |
 | `q0.timeline` | `gorun!`, `gostop!`, `stop!`, `play!`, `gonext!`, `goprev!`, `rootrun!`, `rootstop!`, `frame`, `label` |
 | `q0.object` | `self.x`, `self.y`, `self.frame`, `self.playing`, `self.name`, `self.id`, `self.width`, `self.height`, `self.left`, `self.right`, `self.top`, `self.bottom`, `self.hovered`, `self.mouse_x`, `self.mouse_y` |
-| `q0.mouse` | `mouse.down`, `mouse.up`, `mouse.move`, `mouse.click`, `mouse.right`, `mouse.hide_cursor`, `mouse.double`, `mouse.wheel`, `mouse.over`, `mouse.out` |
+| `q0.mouse` | `mouse.down`, `mouse.up`, `mouse.move`, `mouse.click`, `mouse.right`, `mouse.hide_cursor`, `mouse.hand`, `mouse.double`, `mouse.wheel`, `mouse.over`, `mouse.out` |
 | `q0.input` | `input.left`, `input.right`, `input.jump`, `input.jump_pressed`, `input.up`, `input.down`, `input.action`, `input.action_pressed`, `input.ctrl`, `input.alt`, `input.shift`, `key.down`, `key.up` |
 | `q0.scene` | `stage.width`, `stage.height`, `player.x`, `player.y`, `player.left`, `player.right`, `player.top`, `player.bottom`, `player.width`, `player.height`, `q0scene.switch!`, `q0scene.pose!`, `q0scene.hide!`, `q0scene.hit` |
 | `q0.data` | `q0data.get`, `q0data.set` |
@@ -23,7 +23,7 @@
 | `q0.light` | `q0light.on!`, `q0light.off!`, `q0light.move!`, `q0light.color!`, `q0light.brightness!`, `q0light.size!`, `q0light.darkness!` |
 | `q0.layer` | `q0layer.hide!`, `q0layer.show!`, `q0layer.move!`, `q0layer.alpha!`, `q0layer.reset!`, `q0layer.solid!`, `q0layer.unsolid!`, `q0layer.touches`, `q0layer.which`, `q0layer.hit`, `q0layer.circle`, `q0layer.box`, `q0layer.visible`, `q0layer.count` |
 | `q0.window` | `q0window.fullscreen!`, `q0window.ui!`, `q0window.hotkeys!`, `q0window.move!`, `q0window.size!`, `q0window.center!`, `q0window.title!`, `q0window.background!`, `q0window.top!`, `q0window.minimize!`, `q0window.perf!`, `q0window.quit!`, `window.x`, `window.y`, `window.width`, `window.height`, `window.fullscreen`, `window.ui`, `screen.width`, `screen.height` |
-| `q0.app` | `q0app.save!`, `q0app.forget!`, `q0app.open!`, `q0app.log!`, `app.name`, `app.id`, `app.version`, `app.author`, `app.platform`, `app.packaged`, `app.debug`, `app.args`, `save.<name>` |
+| `q0.app` | `q0app.save!`, `q0app.forget!`, `q0app.checkpoint!`, `q0app.restore!`, `q0app.newgame!`, `q0app.open!`, `q0app.log!`, `q0app.sound!`, `app.name`, `app.id`, `app.version`, `app.author`, `app.platform`, `app.packaged`, `app.debug`, `app.args`, `save.<name>` |
 | `q0shell` | `q0shell.print!`, `q0shell.read!`, `q0shell.write!`, `q0shell.append!`, `q0shell.mkdir!`, `q0shell.list!`, `q0shell.move!`, `q0shell.delete!` |
 
 This is the list of libraries the parser recognises, not a promise that every host implements every symbol. `frame` holds the current frame only inside object scripts; `label` has no value yet. `player` stands for an instance name you give in the project. The [availability table](hosts.md) explains which program supports what.
@@ -104,6 +104,10 @@ Commands are statements; they never return a value into an expression. Put a spa
 | `gonext!`, `goprev!` | none; one frame on or back, then stop | editor preview, player |
 | `rootrun! target`, `rootstop! target` | like `gorun!`/`gostop!`, always on the main timeline; the target may be left out | editor preview, player |
 | `q0scene.switch! alias` | the alias of a bundled scene, as a string | player |
+| `mouse.hand = true` | use a pointing hand over an active target. clear it when the target is disabled or the pointer leaves | desktop player |
+| `q0app.checkpoint! slot` | save the current room's entry state in slot 0–255 and set `save.slotN` | native rooms |
+| `q0app.restore! slot` | restore the entry variables and indexed data, then run the room's script from the start | native rooms |
+| `q0app.newgame!` | restart at the entry room with fresh variables and indexed data. saved slots remain available | native rooms |
 | `q0rig.position! control, x, y` | name, two numbers | player |
 | `q0rig.value! control, value` | name, number | player |
 | `q0rig.reset! control` | name | player |
@@ -141,6 +145,7 @@ Commands are statements; they never return a value into an expression. Put a spa
 | `q0app.forget! name`, `q0app.forget!` | one saved name, or nothing to forget every save | player |
 | `q0app.open! url` | a web address starting with `https://` or `http://` | player |
 | `q0app.log! values...` | written to the app's log and console (see [QIR](../qir.md)) | player |
+| `q0app.sound! asset_id`, `q0app.sound! asset_id, volume` | play an embedded audio asset once. use an integer id from 1 to 65535 and an optional integer volume from 0 to 100 (default 100) | desktop player |
 | `q0shell.print! value, ...` | zero to 255 values | shell |
 | `q0shell.read! path` | path | shell |
 | `q0shell.write! path, text` | path, value to write | shell |
@@ -185,4 +190,19 @@ if app.packaged {
 | `app.debug` | true when the app was built with Debug build ticked |
 | `app.args` | the command line after the program, separated by spaces |
 | `save.<name>` | what `q0app.save!` kept under that name |
+
+### sound effects
+
+use the play sound block in the fx palette to choose a sound from the
+project library. the script stores its numeric asset id. file paths and urls
+are rejected. this example plays sound 42 at 65% volume on each click.
+
+```q0lang
+import q0.app
+import q0.mouse
+pb func chime target {
+    q0app.sound! 42, 65
+}
+listen mouse.click chime
+```
 

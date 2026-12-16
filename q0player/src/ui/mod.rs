@@ -6,6 +6,7 @@ pub mod analytics;
 #[cfg(feature = "native-ui")]
 pub mod app;
 mod atomic_file;
+pub(crate) mod audio;
 #[cfg(feature = "native-ui")]
 mod chrome;
 #[cfg(feature = "native-ui")]
