@@ -1,6 +1,7 @@
 //! Home fills the workspace. Only the lists scroll on a desktop.
 mod flipbook;
 mod logo;
+mod tips;
 pub(crate) use flipbook::Flipbook;
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -33,7 +34,8 @@ fn page(app: &mut EditorApp, ui: &mut Ui) {
     let gap = if wide { width * 0.022 } else { width * 0.03 };
     let banner = (size.y * if wide { 0.36 } else { 0.334 }).clamp(144., 480.);
     let pad = (size.y * 0.034).clamp(10., 48.);
-    let tall = (size.y - banner - 2. * pad - 42.).max(286.);
+    let tip_gap = 8.;
+    let tall = (size.y - banner - pad - 2. * tip_gap - tips::HEIGHT).max(286.);
     let separate = width >= 1010.;
     let stacked = width < 652.;
     let base = app.settings.theme.deep_bg.to_color32();
@@ -114,8 +116,9 @@ fn page(app: &mut EditorApp, ui: &mut Ui) {
                             tabs,
                         );
                     }
-                    ui.add_space(tall + pad);
-                    footer(app, ui);
+                    ui.add_space(tall + tip_gap);
+                    tips::show(app, ui);
+                    ui.add_space(tip_gap);
                 });
         });
 }
@@ -758,39 +761,6 @@ fn release_card(app: &EditorApp, ui: &mut Ui, release: &ReleaseNote) {
     render_release_markdown(app, ui, &release.body);
     ui.add_space(6.);
     ui.hyperlink_to("View on GitHub", &release.url);
-}
-
-fn footer(app: &EditorApp, ui: &mut Ui) {
-    const TIPS: [&str; 8] = [
-        "Hold Alt to draw a rectangle or ellipse from its center.",
-        "F6 inserts a keyframe. F7 inserts a blank one.",
-        "Hold Shift to snap a line to an angle.",
-        "Use Edit frames to move several frames together.",
-        "Drag a layer’s square onto another layer to set its parent.",
-        "Right-click a frame span to add a motion or shape tween.",
-        "Choose Straighten in the Pencil tool to smooth out shaky lines.",
-        "Hold Ctrl and scroll over the timeline to zoom in or out.",
-    ];
-    let day = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |s| s.as_secs() / 86400) as usize;
-    let id = ui.id().with("home_tip");
-    let index = ui
-        .data(|d| d.get_temp::<usize>(id))
-        .unwrap_or(day % TIPS.len());
-    ui.horizontal_wrapped(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
-        paint_icon(
-            ui.painter(),
-            r,
-            Icon::Light,
-            blend(accent(app), ui.visuals().text_color(), 0.32),
-        );
-        ui.label(RichText::new(TIPS[index]).size(13.).color(dim(app)));
-        if crate::ui::icon_button(ui, Icon::Next, "Next tip").clicked() {
-            ui.data_mut(|d| d.insert_temp(id, (index + 1) % TIPS.len()));
-        }
-    });
 }
 
 /// Snapshots left behind by a session that did not exit cleanly.
