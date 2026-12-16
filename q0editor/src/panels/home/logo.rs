@@ -1,12 +1,13 @@
 //! The home mark in units of its outer radius. Its face and the walls of
 //! the extrusion share the two circles and the four corners of the tail.
+mod effects;
+mod solid;
 use crate::ui::blend;
 use egui::{pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2};
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
 const HOLE: f32 = 0.49;
-const DEPTH: f32 = 0.16;
 const TAIL: [Vec2; 4] = [
     vec2(0.035, 0.216),
     vec2(0.376, 0.216),
@@ -15,29 +16,41 @@ const TAIL: [Vec2; 4] = [
 ];
 const SIDES: usize = 112;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Motion {
     Turn,
+    Heart,
     Noise,
+    Flip,
     Neon,
+    Bezier,
     Orbit,
+    Wave,
 }
 
 impl Motion {
     fn duration(self) -> f64 {
         match self {
             Self::Turn => 1.55,
+            Self::Heart => 2.25,
             Self::Noise => 0.62,
+            Self::Flip => 1.55,
             Self::Neon => 1.85,
+            Self::Bezier => 2.4,
             Self::Orbit => 1.7,
+            Self::Wave => 2.15,
         }
     }
     fn next(self) -> Self {
         match self {
-            Self::Turn => Self::Noise,
-            Self::Noise => Self::Neon,
-            Self::Neon => Self::Orbit,
-            Self::Orbit => Self::Turn,
+            Self::Turn => Self::Heart,
+            Self::Heart => Self::Noise,
+            Self::Noise => Self::Flip,
+            Self::Flip => Self::Neon,
+            Self::Neon => Self::Bezier,
+            Self::Bezier => Self::Orbit,
+            Self::Orbit => Self::Wave,
+            Self::Wave => Self::Turn,
         }
     }
 }
@@ -46,9 +59,13 @@ impl Motion {
 struct Pose {
     yaw: f32,
     pitch: f32,
-    neon: Option<f32>,
-    orbit: f32,
-    glitch: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Still,
+    Tilt(Pose),
+    Play(Motion, f32),
 }
 
 fn ease(t: f32) -> f32 {
@@ -56,36 +73,8 @@ fn ease(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-impl Pose {
-    fn motion(effect: Motion, t: f32) -> Self {
-        let mut pose = Self::default();
-        match effect {
-            Motion::Turn => {
-                // A short wind-up, one revolution, then settle face on.
-                pose.yaw = -0.29 * ease(t / 0.19) + (TAU + 0.46) * ease((t - 0.15) / 0.68)
-                    - 0.17 * ease((t - 0.82) / 0.18);
-                pose.pitch = 0.24 * (TAU * t).sin() * (PI * t).sin();
-            }
-            Motion::Noise => {
-                let frame = (t * 18.) as usize;
-                if matches!(frame,1..=4|7..=8|11..=15) {
-                    pose.glitch = frame;
-                }
-            }
-            Motion::Neon => {
-                // A weak first strike, a steady glow, and a brief dip on release.
-                let pulse = |a: f32, b: f32, c: f32, d: f32| {
-                    ease((t - a) / (b - a)) * ease((d - t) / (d - c))
-                };
-                let strike = pulse(0., 0.038, 0.1, 0.148);
-                let steady = pulse(0.165, 0.228, 0.91, 1.);
-                let dip = pulse(0.735, 0.774, 0.784, 0.832);
-                pose.neon = Some(0.075 + 0.65 * strike + 0.925 * steady - 0.58 * dip);
-            }
-            Motion::Orbit => pose.orbit = t,
-        }
-        pose
-    }
+fn pulse(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    ease((t - a) / (b - a)) * ease((d - t) / (d - c))
 }
 
 #[derive(Clone, Copy)]
@@ -108,36 +97,35 @@ impl Animation {
         }
     }
 
-    fn sample(&mut self, now: f64) -> (Pose, Option<f64>) {
+    fn sample(&mut self, now: f64) -> (Frame, Option<f64>) {
         if let Some(pose) = self.drag {
-            return (pose, None);
+            return (Frame::Tilt(pose), None);
         }
         if let Some((time, pose)) = self.release {
             let t = ((now - time) / 0.45) as f32;
             if t < 1. {
                 let spring = (1. - t).powi(3) * (t * 5.).cos();
                 return (
-                    Pose {
+                    Frame::Tilt(Pose {
                         yaw: pose.yaw * spring,
                         pitch: pose.pitch * spring,
-                        ..Pose::default()
-                    },
+                    }),
                     Some(0.),
                 );
             }
             self.release = None;
         }
         if self.paused {
-            return (Pose::default(), None);
+            return (Frame::Still, None);
         }
         if now < self.start {
-            return (Pose::default(), Some(self.start - now));
+            return (Frame::Still, Some(self.start - now));
         }
         let t = (now - self.start) / self.next.duration();
         if t >= 1. {
             self.next = self.next.next();
             self.start = now + 5.;
-            return (Pose::default(), Some(5.));
+            return (Frame::Still, Some(5.));
         }
         // The glitches and neon holds do not need continuous redraws.
         let delay = match self.next {
@@ -147,7 +135,7 @@ impl Animation {
             _ => 0.,
         };
         (
-            Pose::motion(self.next, t as f32),
+            Frame::Play(self.next, t as f32),
             Some(delay * self.next.duration()),
         )
     }
@@ -214,14 +202,8 @@ pub(super) fn show(ui: &mut Ui, rect: Rect, accent: Color32, base: Color32, cont
     } else {
         egui::CursorIcon::Grab
     };
-    response
-        .on_hover_cursor(cursor)
-        .on_hover_text(if state.paused {
-            "Right-click to resume"
-        } else {
-            "Click to animate  ·  Drag to turn  ·  Right-click to pause"
-        });
-    let (pose, wake) = state.sample(now);
+    response.on_hover_cursor(cursor);
+    let (frame, wake) = state.sample(now);
     ui.data_mut(|d| d.insert_temp(id, state));
     if ui.input(|i| i.focused) {
         if let Some(delay) = wake {
@@ -234,7 +216,7 @@ pub(super) fn show(ui: &mut Ui, rect: Rect, accent: Color32, base: Color32, cont
         }
     }
     let mark = Mark::new(center, radius, accent, dark, bg);
-    mark.paint(&painter, pose);
+    mark.paint(&painter, frame);
 }
 
 struct Mark {
@@ -266,24 +248,93 @@ impl Mark {
         }
     }
 
-    fn paint(&self, p: &Painter, pose: Pose) {
-        if let Some(voltage) = pose.neon {
-            return self.neon_sign(p, voltage);
+    fn paint(&self, p: &Painter, frame: Frame) {
+        let scale = p.ctx().pixels_per_point();
+        let flat = || p.add(Shape::mesh(self.face(scale)));
+        match frame {
+            Frame::Still => {
+                flat();
+            }
+            Frame::Tilt(pose) => {
+                p.add(Shape::mesh(self.rotated(pose, scale)));
+            }
+            Frame::Play(_, t) if t <= 0. || t >= 1. => {
+                flat();
+            }
+            Frame::Play(motion, t) => match motion {
+                Motion::Turn => {
+                    // A short wind-up, one revolution, then settle face on.
+                    let pose = Pose {
+                        yaw: -0.29 * ease(t / 0.19) + (TAU + 0.46) * ease((t - 0.15) / 0.68)
+                            - 0.17 * ease((t - 0.82) / 0.18),
+                        pitch: 0.24 * (TAU * t).sin() * (PI * t).sin(),
+                    };
+                    p.add(Shape::mesh(self.rotated(pose, scale)));
+                }
+                Motion::Noise => {
+                    let frame = (t * 18.) as usize;
+                    if matches!(frame, 1..=4 | 7..=8 | 11..=15) {
+                        self.glitch(p, self.face(scale), frame);
+                    } else {
+                        flat();
+                    }
+                }
+                Motion::Neon => {
+                    let strike = pulse(t, 0., 0.038, 0.1, 0.148);
+                    let steady = pulse(t, 0.165, 0.228, 0.91, 1.);
+                    let dip = pulse(t, 0.735, 0.774, 0.784, 0.832);
+                    self.neon_sign(p, 0.075 + 0.65 * strike + 0.925 * steady - 0.58 * dip);
+                }
+                Motion::Orbit => self.orbit(p, t),
+                Motion::Heart => self.heart(p, t),
+                Motion::Flip => self.flip(p, t),
+                Motion::Bezier => self.bezier(p, t),
+                Motion::Wave => self.wave(p, t),
+            },
         }
-        if pose.orbit > 0. {
-            return self.orbit(p, pose.orbit);
-        }
-        let turn = Turn::new(self, pose);
-        if pose.yaw.abs() + pose.pitch.abs() > 0.001 {
-            turn.walls(p);
-        }
-        let mut face = turn.face(p.ctx().pixels_per_point());
-        turn.tail(&mut face);
-        if pose.glitch > 0 {
-            self.glitch(p, face, pose.glitch);
+    }
+
+    fn rotated(&self, pose: Pose, scale: f32) -> Mesh {
+        let yaw = (pose.yaw + PI).rem_euclid(TAU) - PI;
+        if yaw.abs() + pose.pitch.abs() > 0.001 {
+            solid::turn(self, pose, scale)
         } else {
-            p.add(Shape::mesh(face));
+            self.face(scale)
         }
+    }
+
+    fn color(&self, point: Vec2) -> Color32 {
+        blend(self.top, self.bottom, (point.y + 1.) * 0.5)
+    }
+
+    fn face(&self, pixels_per_point: f32) -> Mesh {
+        let mut mesh = Mesh::default();
+        let aa = 0.5 / (self.radius * pixels_per_point);
+        // Feather both contours over one physical pixel.
+        for i in 0..=SIDES {
+            let dir = Vec2::angled(i as f32 * TAU / SIDES as f32);
+            let transparent = Color32::TRANSPARENT;
+            for (radius, color) in [
+                (1. + aa, transparent),
+                (1. - aa, self.color(dir)),
+                (HOLE + aa, self.color(dir * HOLE)),
+                (HOLE - aa, transparent),
+            ] {
+                mesh.colored_vertex(self.center + dir * radius * self.radius, color);
+            }
+            if i > 0 {
+                let start = 4 * i as u32 - 4;
+                for k in start..start + 3 {
+                    quad(&mut mesh, k, k + 1, k + 5, k + 4);
+                }
+            }
+        }
+        let first = mesh.vertices.len() as u32;
+        for point in TAIL {
+            mesh.colored_vertex(self.center + point * self.radius, self.color(point));
+        }
+        quad(&mut mesh, first, first + 1, first + 2, first + 3);
+        mesh
     }
 
     // The tear is clipped to the letter. Draw two displaced color channels
@@ -483,158 +534,69 @@ fn quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
     mesh.add_triangle(a, c, d);
 }
 
-struct Turn<'a> {
-    mark: &'a Mark,
-    sin: f32,
-    cos: f32,
-    tilt: f32,
-    up: f32,
-    scale: f32,
-}
-
-impl<'a> Turn<'a> {
-    fn new(mark: &'a Mark, pose: Pose) -> Self {
-        let (sin, cos) = pose.yaw.sin_cos();
-        let (tilt, up) = pose.pitch.sin_cos();
-        // A tilted tail can extend farther than the ring. Fit that corner
-        // inside the header, including the depth of the back face.
-        let reach = TAIL[2].y * up + TAIL[2].x * sin * tilt + DEPTH * (cos * tilt).abs();
-        let scale = mark.radius / (reach / 1.12).max(1.);
-        Self {
-            mark,
-            scale,
-            sin,
-            cos,
-            tilt,
-            up,
-        }
-    }
-
-    fn project(&self, point: Vec2, z: f32) -> (Pos2, f32) {
-        let x = point.x * self.cos + z * self.sin;
-        let depth = z * self.cos - point.x * self.sin;
-        let y = point.y * self.up - depth * self.tilt;
-        (
-            self.mark.center + vec2(x, y) * self.scale,
-            depth * self.up + point.y * self.tilt,
-        )
-    }
-
-    fn color(&self, point: Vec2) -> Color32 {
-        let grad = blend(self.mark.top, self.mark.bottom, (point.y + 1.) * 0.5);
-        let glint = (1. - (point.x * 0.65 + self.cos * 1.4).abs())
-            .max(0.)
-            .powi(3);
-        blend(grad, Color32::WHITE, self.sin.abs() * glint * 0.48)
-    }
-
-    fn face(&self, pixels_per_point: f32) -> Mesh {
-        let mut mesh = Mesh::default();
-        let z = DEPTH * (self.cos * self.up).signum();
-        let aa = 0.5 / (self.scale * pixels_per_point);
-        // Feather both contours over one physical pixel.
-        for i in 0..=SIDES {
-            let dir = Vec2::angled(i as f32 * TAU / SIDES as f32);
-            let transparent = Color32::TRANSPARENT;
-            for (radius, color) in [
-                (1. + aa, transparent),
-                (1. - aa, self.color(dir)),
-                (HOLE + aa, self.color(dir * HOLE)),
-                (HOLE - aa, transparent),
-            ] {
-                mesh.colored_vertex(self.project(dir * radius, z).0, color);
-            }
-            if i > 0 {
-                let start = 4 * i as u32 - 4;
-                for k in start..start + 3 {
-                    quad(&mut mesh, k, k + 1, k + 5, k + 4);
-                }
-            }
-        }
-        mesh
-    }
-
-    fn tail(&self, mesh: &mut Mesh) {
-        let z = DEPTH * (self.cos * self.up).signum();
-        let first = mesh.vertices.len() as u32;
-        for point in TAIL {
-            mesh.colored_vertex(self.project(point, z).0, self.color(point));
-        }
-        quad(mesh, first, first + 1, first + 2, first + 3);
-    }
-
-    // Trace the actual boundaries, leaving out the parts of the rings
-    // covered by the tail. Only the walls facing the viewer are drawn.
-    fn walls(&self, p: &Painter) {
-        let mut walls = Vec::new();
-        for radius in [1., HOLE] {
-            let intersection = |from: Vec2, to: Vec2| {
-                let dir = (to - from).normalized();
-                let offset = from.dot(dir);
-                let distance =
-                    (offset * offset + radius * radius - from.length_sq()).sqrt() - offset;
-                (from + dir * distance).angle()
-            };
-            let a = intersection(TAIL[0], TAIL[3]);
-            let b = intersection(TAIL[1], TAIL[2]) + TAU;
-            let mut outline: Vec<Vec2> = (0..=SIDES)
-                .map(|i| Vec2::angled(a + (b - a) * i as f32 / SIDES as f32) * radius)
-                .collect();
-            if radius == HOLE {
-                outline.extend([TAIL[1], TAIL[0]]);
-                outline.reverse();
-            } else {
-                outline.extend([TAIL[2], TAIL[3]]);
-            }
-            outline.push(outline[0]);
-            for edge in outline.windows(2) {
-                let (a, za) = self.project(edge[0], -DEPTH);
-                let (b, zb) = self.project(edge[1], -DEPTH);
-                let (c, _) = self.project(edge[1], DEPTH);
-                let (d, _) = self.project(edge[0], DEPTH);
-                if (b - a).rot90().dot(d - a) >= 0. {
-                    continue;
-                }
-                let v = (edge[1] - edge[0]).normalized();
-                let diffuse = (v.x * 0.85 - v.y * self.cos * 0.38).max(0.);
-                let color = blend(Color32::BLACK, self.mark.bottom, 0.17 + 0.43 * diffuse);
-                walls.push((za + zb, [a, b, c, d], color));
-            }
-        }
-        walls.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut mesh = Mesh::default();
-        for (_, points, ink) in walls {
-            let first = mesh.vertices.len() as u32;
-            for point in points {
-                mesh.colored_vertex(point, ink);
-            }
-            quad(&mut mesh, first, first + 1, first + 2, first + 3);
-        }
-        p.add(Shape::mesh(mesh));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CYCLE: [Motion; 8] = [
+        Motion::Turn,
+        Motion::Heart,
+        Motion::Noise,
+        Motion::Flip,
+        Motion::Neon,
+        Motion::Bezier,
+        Motion::Orbit,
+        Motion::Wave,
+    ];
+
+    #[test]
+    fn every_motion_starts_and_finishes_on_the_flat_mark() {
+        let ctx = egui::Context::default();
+        let mark = Mark::new(pos2(150., 150.), 100., Color32::RED, true, Color32::BLACK);
+        let draw = |pose| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                mark.paint(&ctx.layer_painter(egui::LayerId::background()), pose);
+            })
+            .shapes
+        };
+        let flat = draw(Frame::Still);
+        for motion in CYCLE {
+            assert_eq!(draw(Frame::Play(motion, 0.)), flat);
+            assert_eq!(draw(Frame::Play(motion, 1.)), flat);
+        }
+        assert_eq!(
+            draw(Frame::Tilt(Pose {
+                yaw: TAU,
+                pitch: 0.
+            })),
+            flat
+        );
+    }
 
     #[test]
     fn idle_mark_sleeps_and_cycles() {
         let mut animation = Animation::new(100.);
         let (rest, wake) = animation.sample(100.);
-        assert_eq!(rest.yaw, 0.);
+        assert!(matches!(rest, Frame::Still));
         assert!(wake.unwrap() > 1.);
-        assert!(animation.sample(102.4).0.yaw.abs() > 1.);
-        assert_eq!(animation.sample(104.).1, Some(5.));
-        assert!(animation.sample(109.1).0.glitch > 0);
-        assert_eq!(animation.sample(110.).1, Some(5.));
-        assert_eq!(animation.sample(116.2).0.neon, Some(1.));
-        assert_eq!(animation.sample(117.).1, Some(5.));
-        assert!(animation.sample(122.85).0.orbit > 0.49);
-        assert_eq!(animation.sample(124.).1, Some(5.));
-        assert!(matches!(animation.next, Motion::Turn));
+        for motion in CYCLE {
+            let start = animation.start;
+            let (frame, delay) = animation.sample(start + motion.duration() * 0.5);
+            assert!(matches!(frame, Frame::Play(m, t) if m == motion && (t - 0.5).abs() < 0.001));
+            assert_eq!(
+                delay.unwrap() > 0.,
+                matches!(motion, Motion::Noise | Motion::Neon)
+            );
+            let end = start + motion.duration() + 0.001;
+            assert_eq!(animation.sample(end).1, Some(5.));
+            assert!(matches!(
+                animation.sample(end + 2.),
+                (Frame::Still, Some(_))
+            ));
+        }
+        assert_eq!(animation.next, Motion::Turn);
         animation.paused = true;
-        assert!(animation.sample(130.).1.is_none());
+        assert!(animation.sample(animation.start + 0.2).1.is_none());
     }
 
     #[test]
@@ -646,7 +608,7 @@ mod tests {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 mark.paint(
                     &ctx.layer_painter(egui::LayerId::background()),
-                    Pose::motion(Motion::Neon, t),
+                    Frame::Play(Motion::Neon, t),
                 );
             });
             let mut mesh = Mesh::default();
@@ -685,13 +647,17 @@ mod tests {
     fn pointer_can_rotate_pause_and_restart_the_mark() {
         use egui::{Event, PointerButton};
         let ctx = egui::Context::default();
+        ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1000., 280.));
         let center = pos2(705., 140.);
         let mut time = 0.;
         let mut draw = |events| {
             time += 0.02;
             let mut state = None;
-            let _ = ctx.run(
+            let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(rect),
                     time: Some(time),
@@ -705,6 +671,10 @@ mod tests {
                     });
                 },
             );
+            assert!(!out
+                .shapes
+                .iter()
+                .any(|item| matches!(item.shape, Shape::Text(_))));
             state.unwrap()
         };
         let mouse = |pos, button, pressed| {
@@ -719,8 +689,12 @@ mod tests {
             ]
         };
         draw(vec![]);
+        draw(vec![Event::PointerMoved(center)]);
+        draw(vec![]);
         draw(mouse(center, PointerButton::Secondary, true));
         assert!(draw(mouse(center, PointerButton::Secondary, false)).paused);
+        draw(vec![]);
+        draw(vec![]);
         draw(mouse(center, PointerButton::Primary, true));
         let moved = center + vec2(49., -22.);
         let pose = draw(vec![Event::PointerMoved(moved)]).drag.unwrap();
@@ -731,6 +705,13 @@ mod tests {
         draw(mouse(center, PointerButton::Primary, true));
         let state = draw(mouse(center, PointerButton::Primary, false));
         assert!(!state.paused && state.release.is_none());
+        for motion in CYCLE.into_iter().skip(1) {
+            draw(mouse(center, PointerButton::Primary, true));
+            assert_eq!(
+                draw(mouse(center, PointerButton::Primary, false)).next,
+                motion
+            );
+        }
     }
 
     #[test]
@@ -739,13 +720,13 @@ mod tests {
         let center = pos2(180., 155.);
         let mark = Mark::new(center, 112., Color32::RED, true, Color32::BLACK);
         for pose in [
-            Pose {
+            Frame::Tilt(Pose {
                 yaw: PI * 0.5,
                 ..Default::default()
-            },
-            Pose::motion(Motion::Turn, 0.37),
-            Pose::motion(Motion::Neon, 0.5),
-            Pose::motion(Motion::Orbit, 0.5),
+            }),
+            Frame::Play(Motion::Turn, 0.37),
+            Frame::Play(Motion::Neon, 0.5),
+            Frame::Play(Motion::Orbit, 0.5),
         ] {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 mark.paint(&ctx.layer_painter(egui::LayerId::background()), pose);
