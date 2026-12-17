@@ -473,6 +473,10 @@ impl PerfLog {
         self.current_scene = Some(scene);
     }
 
+    pub fn latest_scene(&self) -> Option<ScenePerfContext> {
+        self.history.back()?.scene
+    }
+
     pub fn snapshot_text(&self, selection: &Selection) -> String {
         let frames: Vec<&PerfFrame> = self.history.iter().collect();
         let mut out = String::with_capacity(32 * 1024);
@@ -494,7 +498,7 @@ impl PerfLog {
                 .unwrap_or("unknown")
         ));
         out.push_str(&format!("selection={}\n", selection_summary(selection)));
-        if let Some(scene) = frames.last().and_then(|frame| frame.scene) {
+        if let Some(scene) = self.latest_scene() {
             out.push_str(&format!(
                 "latest_scene zoom={:.2}x view_scale={:.3} pan=({:.1},{:.1}) pointer_over_stage={} cursor_stage={:?} q0rg={} frame={} tool={} q0rg_visits={} active_placements={} vector_items={} vector_batches={} vector_vertices={} vector_indices={} vector_fallbacks={} gpu_callbacks={} filtered_callbacks={} blur_passes={} glow_passes={} filter_work={:.3}Mpp max_region={:.3}Mpx gpu_timer_initialized={} gpu_timer_supported={} gpu_samples={} gpu_avg={:.3}ms gpu_max={:.3}ms gpu_estimate={:.3}ms gpu_cpu_callbacks={} gpu_cpu_avg={:.3}ms gpu_cpu_max={:.3}ms gpu_cache_hits={} gpu_cache_misses={} gpu_dropped={}\n",
                 scene.zoom,

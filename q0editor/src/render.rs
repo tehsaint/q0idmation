@@ -32,8 +32,10 @@ use q0s_format::v2::{
     VectorAppearance, VectorAsset,
 };
 
+mod dense_fills;
 mod history;
 mod marquee;
+pub use dense_fills::PreparedVectors;
 pub(crate) use marquee::{frame_region_hits, marquee_candidates, masked_layer_hits_point};
 
 const Q0RG_RECURSION_LIMIT: u8 = 8;
@@ -194,7 +196,7 @@ impl VectorMeshBatch {
     ) -> bool {
         let fill_color = vector.fill.filter(|_| tint.a() > 0);
         let fill = if fill_color.is_some() {
-            fill_color.zip(textures.vector_group_fill(vector))
+            fill_color.zip(textures.stage_fill(vector, transform, view))
         } else {
             None
         };
@@ -1278,6 +1280,15 @@ struct CachedVectorGroupFill {
 }
 
 impl CachedVectorGroupFill {
+    fn from_stroke(geometry: &CachedVectorRenderGeometry, color: Rgba) -> Option<Self> {
+        Self::from_triangles(
+            &geometry.stroke_vertices,
+            &geometry.stroke_indices,
+            vector_geometry_bounds(&geometry.stroke_vertices),
+            color,
+        )
+    }
+
     fn from_triangles(
         vertices: &[Vec2],
         indices: &[u32],
@@ -1300,7 +1311,11 @@ impl CachedVectorGroupFill {
             indices: indices.to_vec(),
             ..Mesh::default()
         };
-        Some(Self {
+        Some(Self::from_mesh(mesh, bounds, color))
+    }
+
+    fn from_mesh(mesh: Mesh, bounds: Rect, color: Rgba) -> Self {
+        Self {
             mesh: Arc::new(mesh),
             bounds,
             stops: Arc::new(vec![
@@ -1313,7 +1328,7 @@ impl CachedVectorGroupFill {
                     color,
                 },
             ]),
-        })
+        }
     }
 }
 
@@ -1427,6 +1442,7 @@ pub struct TextureCache {
     vector_render_by_asset: HashMap<u16, CachedVectorRenderGeometry>,
     shape_tweens: VecDeque<CachedShapeTween>,
     vector_group_fill_by_asset: HashMap<u16, CachedVectorGroupFill>,
+    dense_fills: HashMap<u16, CachedVectorGroupFill>,
     /// Stroke triangles in the vector's own coordinates, kept on the GPU by
     /// the batched stage renderer.
     vector_group_stroke_by_asset: HashMap<u16, CachedVectorGroupFill>,
@@ -2203,7 +2219,10 @@ impl TextureCache {
         revision: Option<(u64, u64)>,
     ) -> Arc<RenderIndex> {
         if revision.is_some() && self.vector_bounds_revision != revision {
-            self.vector_bounds_by_asset.clear();
+            // A new workspace can already have local bounds from its importer.
+            if self.vector_bounds_revision.is_some() {
+                self.vector_bounds_by_asset.clear();
+            }
             self.vector_bounds_revision = revision;
         }
         if revision.is_some() && self.active_placement_indexes_revision != revision {
@@ -2934,6 +2953,7 @@ impl TextureCache {
     pub(crate) fn take_heavy_cpu_caches(&mut self) -> impl Send + 'static {
         let vector_render = std::mem::take(&mut self.vector_render_by_asset);
         let vector_group_fill = std::mem::take(&mut self.vector_group_fill_by_asset);
+        let dense_fills = std::mem::take(&mut self.dense_fills);
         let vector_group_stroke = std::mem::take(&mut self.vector_group_stroke_by_asset);
         let vector_group_affine_stroke =
             std::mem::take(&mut self.vector_group_affine_stroke_by_key);
@@ -2945,6 +2965,7 @@ impl TextureCache {
         (
             vector_render,
             vector_group_fill,
+            dense_fills,
             vector_group_stroke,
             vector_group_affine_stroke,
             gradient_render,
@@ -2963,6 +2984,7 @@ impl TextureCache {
         self.vector_render_by_asset.clear();
         self.shape_tweens.clear();
         self.vector_group_fill_by_asset.clear();
+        self.dense_fills.clear();
         self.vector_group_stroke_by_asset.clear();
         self.vector_group_affine_stroke_by_key.clear();
         self.gradient_render_by_asset.clear();
@@ -3087,6 +3109,7 @@ impl TextureCache {
         self.by_asset_id.remove(&(asset_id, true));
         self.vector_render_by_asset.remove(&asset_id);
         self.vector_group_fill_by_asset.remove(&asset_id);
+        self.dense_fills.remove(&asset_id);
         self.vector_group_stroke_by_asset.remove(&asset_id);
         self.vector_group_affine_stroke_by_key
             .retain(|(id, _), _| *id != asset_id);
@@ -3371,12 +3394,7 @@ impl TextureCache {
         }
         let stroke = vector.stroke?;
         let geometry = self.vector_render_geometry(vector);
-        let cached = CachedVectorGroupFill::from_triangles(
-            &geometry.stroke_vertices,
-            &geometry.stroke_indices,
-            vector_geometry_bounds(&geometry.stroke_vertices),
-            stroke.color,
-        )?;
+        let cached = CachedVectorGroupFill::from_stroke(geometry, stroke.color)?;
         self.vector_group_stroke_by_asset
             .insert(vector.asset_id, cached.clone());
         Some(cached)
@@ -4019,6 +4037,7 @@ impl TextureCache {
             self.vector_render_by_asset
                 .insert(remainder_asset_id, remainder);
             self.vector_group_fill_by_asset.remove(&remainder_asset_id);
+            self.dense_fills.remove(&remainder_asset_id);
             self.vector_group_stroke_by_asset
                 .remove(&remainder_asset_id);
             self.vector_group_affine_stroke_by_key
@@ -4026,6 +4045,7 @@ impl TextureCache {
         }
         self.vector_render_by_asset.insert(asset_id, seed.render);
         self.vector_group_fill_by_asset.remove(&asset_id);
+        self.dense_fills.remove(&asset_id);
         self.vector_group_stroke_by_asset.remove(&asset_id);
         self.vector_group_affine_stroke_by_key
             .retain(|(id, _), _| *id != asset_id);
@@ -5791,7 +5811,7 @@ fn collect_vector_asset_group_primitives(
     let mut fill_transform = transform;
     match project.asset_appearances.get(&asset_id) {
         None => {
-            if let Some(group_fill) = textures.vector_group_fill(vector) {
+            if let Some(group_fill) = textures.stage_fill(vector, fill_transform, view) {
                 let mut paint = solid_vector_group_paint(&group_fill, fill_transform, view);
                 paint.tint = tint;
                 primitives.push(q0glblend::VectorGroupPrimitive::Gradient {
@@ -5840,7 +5860,7 @@ fn collect_vector_asset_group_primitives(
                 }
                 #[cfg(not(feature = "appearance-mask-eraser"))]
                 return false;
-            } else if let Some(group_fill) = textures.vector_group_fill(vector) {
+            } else if let Some(group_fill) = textures.stage_fill(vector, transform, view) {
                 // `vector_group_fill` is tessellated in local vector coordinates
                 // (`vector.paths`), not canonical field space. Applying
                 // `appearance.field_transform` here shifted solid vectors with a
@@ -10219,7 +10239,7 @@ fn render_asset_color(
                         && v.stroke.is_none()
                     {
                         if let Some(fill) = v.fill {
-                            if let Some(group_fill) = textures.vector_group_fill(v) {
+                            if let Some(group_fill) = textures.stage_fill(v, transform, view) {
                                 let mut paint =
                                     solid_vector_group_paint(&group_fill, transform, view);
                                 paint.tint = tint;

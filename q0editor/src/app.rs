@@ -658,11 +658,13 @@ impl VideoImportDialog {
     }
 }
 
+type FlaImportResult = Result<(q0fla::ImportedProject, crate::render::PreparedVectors), String>;
+
 struct FlaImportJob {
     path: PathBuf,
     purpose: FlaImportPurpose,
-    receiver: Receiver<Result<q0fla::ImportedProject, String>>,
-    completed: Option<Result<q0fla::ImportedProject, String>>,
+    receiver: Receiver<FlaImportResult>,
+    completed: Option<FlaImportResult>,
     started_at: Instant,
     font_dialog: Option<crate::font_replacement::FontReplacementDialog>,
 }
@@ -14857,7 +14859,17 @@ impl EditorApp {
         if let Err(error) = std::thread::Builder::new()
             .name("q0editor-fla-import".to_string())
             .spawn(move || {
-                let result = q0fla::import_path(&thread_path).map_err(|error| error.to_string());
+                let result = q0fla::import_path(&thread_path)
+                    .map(|imported| {
+                        let vectors = match purpose {
+                            FlaImportPurpose::Open => {
+                                crate::render::PreparedVectors::prepare(&imported)
+                            }
+                            FlaImportPurpose::Convert => Default::default(),
+                        };
+                        (imported, vectors)
+                    })
+                    .map_err(|error| error.to_string());
                 let _ = sender.send(result);
             })
         {
@@ -14916,7 +14928,7 @@ impl EditorApp {
         }
 
         if let Some(job) = self.fla_import_job.as_mut() {
-            if let Some(Ok(imported)) = &job.completed {
+            if let Some(Ok((imported, _))) = &job.completed {
                 let missing = imported.missing_fonts();
                 if !missing.is_empty() {
                     if job.font_dialog.is_none() {
@@ -14936,10 +14948,11 @@ impl EditorApp {
             .completed
             .expect("completed fla import must contain its result");
         match result {
-            Ok(imported) => match job.purpose {
+            Ok((imported, vectors)) => match job.purpose {
                 FlaImportPurpose::Open => {
                     let summary = imported.report.summary();
                     let mut workspace = self.workspace_for_project(imported.project, None);
+                    workspace.textures = TextureCache::from(vectors);
                     // Opening FLA/XFL creates an unsaved q1s project; it never
                     // writes a converted project beside the source implicitly.
                     workspace.state.mark_dirty();
@@ -14989,7 +15002,7 @@ impl EditorApp {
         };
         match dialog.show(ctx, true) {
             Some(crate::font_replacement::DialogAction::Apply(choices)) => {
-                if let Some(Ok(imported)) = job.completed.as_mut() {
+                if let Some(Ok((imported, _))) = job.completed.as_mut() {
                     match imported.replace_missing_fonts(&choices) {
                         Ok(()) => {
                             job.font_dialog = None;

@@ -107,6 +107,11 @@ pub struct MissingFont {
 }
 
 impl ImportedProject {
+    /// Outlines which may still change when the editor resolves missing fonts.
+    pub fn pending_text_asset_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.pending_text.iter().map(|text| text.asset_id)
+    }
+
     pub fn missing_fonts(&self) -> Vec<MissingFont> {
         let mut rows = std::collections::BTreeMap::<String, MissingFont>::new();
         for text in &self.pending_text {

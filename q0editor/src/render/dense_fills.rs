@@ -1,0 +1,392 @@
+//! Display meshes for detailed vector sheets. Editing, selection and export
+//! keep their own geometry. A zoom or pan changes only the view transform.
+use super::{
+    build_cached_vector_render_geometry, flatten_path, pos2, tessellate_complex_fill,
+    vector_conservative_local_bounds, Affine, Asset, CachedVectorGroupFill, Color32, HashMap,
+    HashSet, Mesh, Pos2, Rect, StageView, Target, TextureCache, VectorAsset, Vertex,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// At normal zoom most of the little curves of traced art need only one or
+// two chords. Keep the error under a tenth of a logical screen pixel. Beyond
+// that magnification use the editor's regular detailed mesh; keep both warm.
+const LOCAL_TOLERANCE: f32 = 0.008;
+const MAX_SCALE: f32 = 12.0;
+const MIN_ANCHORS: usize = 128;
+const PREPARE_BYTES: usize = 320 * 1024 * 1024;
+
+/// CPU-side vector meshes that can travel from the importer to the UI thread.
+#[derive(Default)]
+pub struct PreparedVectors {
+    dense: HashMap<u16, CachedVectorGroupFill>,
+    fills: HashMap<u16, CachedVectorGroupFill>,
+    strokes: HashMap<u16, CachedVectorGroupFill>,
+    bounds: HashMap<u16, Option<(f32, f32, f32, f32)>>,
+}
+
+impl From<PreparedVectors> for TextureCache {
+    fn from(prepared: PreparedVectors) -> Self {
+        Self {
+            dense_fills: prepared.dense,
+            vector_group_fill_by_asset: prepared.fills,
+            vector_group_stroke_by_asset: prepared.strokes,
+            vector_bounds_by_asset: prepared.bounds,
+            ..Self::default()
+        }
+    }
+}
+
+fn anchor_count(vector: &VectorAsset) -> usize {
+    vector.paths.iter().map(|p| p.anchors.len()).sum()
+}
+
+fn eligible(vector: &VectorAsset) -> bool {
+    vector.fill.is_some() && vector.stroke.is_none()
+}
+
+fn fits_view(transform: Affine, view: &StageView) -> bool {
+    let t = Affine::compose(view.screen_transform(), transform);
+    // Bound the largest singular value, including skew and nonuniform scales.
+    let (a, b, c, d) = (t.a11.abs(), t.a12.abs(), t.a21.abs(), t.a22.abs());
+    (a + b).max(c + d) * (a + c).max(b + d) <= MAX_SCALE * MAX_SCALE
+}
+
+fn build_fill(vector: &VectorAsset) -> Option<CachedVectorGroupFill> {
+    let color = vector.fill?;
+    let dense = anchor_count(vector) >= MIN_ANCHORS;
+    let contours: Vec<Vec<Pos2>> = vector
+        .paths
+        .iter()
+        .filter(|p| p.closed)
+        .map(|path| {
+            // Two curved edges can enclose a lens or a hole. Keep the original
+            // sampling there even if both would round down to straight lines.
+            let points = if !dense || path.anchors.len() < 3 {
+                flatten_path(path)
+            } else {
+                q0s_format::geom::flatten_path_within(path, LOCAL_TOLERANCE, 1024)
+            };
+            points.into_iter().map(|v| pos2(v.x, v.y)).collect()
+        })
+        .collect();
+    let mut triangles = tessellate_complex_fill(&contours)?;
+    if triangles.indices.is_empty() {
+        return None;
+    }
+    // Only the GPU mesh is retained. Don't also keep contours, positions
+    // and another copy of the indices for every frame of the sheet.
+    let mut bounds = Rect::NOTHING;
+    let vertices = triangles
+        .vertices
+        .into_iter()
+        .map(|v| {
+            let pos = pos2(v.x, v.y);
+            bounds.extend_with(pos);
+            Vertex {
+                pos,
+                uv: Pos2::ZERO,
+                color: Color32::WHITE,
+            }
+        })
+        .collect();
+    triangles.indices.shrink_to_fit();
+    let mesh = Mesh {
+        vertices,
+        indices: triangles.indices,
+        ..Default::default()
+    };
+    Some(CachedVectorGroupFill::from_mesh(mesh, bounds, color))
+}
+
+impl TextureCache {
+    pub(super) fn stage_fill(
+        &mut self,
+        vector: &VectorAsset,
+        transform: Affine,
+        view: &StageView,
+    ) -> Option<CachedVectorGroupFill> {
+        if fits_view(transform, view) {
+            if let Some(fill) = self.dense_fills.get(&vector.asset_id) {
+                return Some(fill.clone());
+            }
+            if eligible(vector) && anchor_count(vector) >= MIN_ANCHORS {
+                if let Some(fill) = build_fill(vector) {
+                    self.dense_fills.insert(vector.asset_id, fill.clone());
+                    return Some(fill);
+                }
+            }
+        }
+        self.vector_group_fill(vector)
+    }
+}
+
+impl PreparedVectors {
+    /// Runs on the FLA open worker. Only the entry scene's reachable assets
+    /// are worth preparing. Hidden library spares and pending font replacements
+    /// can always take the on-demand path instead.
+    pub fn prepare(imported: &q0fla::ImportedProject) -> Self {
+        Self::prepare_scene(&imported.project, imported.pending_text_asset_ids())
+    }
+
+    fn prepare_scene(
+        project: &super::ProjectV2,
+        pending_text: impl IntoIterator<Item = u16>,
+    ) -> Self {
+        let mut pending = vec![project.meta.entry_q0rg_id];
+        let mut visited = HashSet::new();
+        let mut visible = HashSet::new();
+        let symbols: HashMap<_, _> = project.q0rgs.iter().map(|q| (q.q0rg_id, q)).collect();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(q) = symbols.get(&id) {
+                for p in q.layers.iter().flat_map(|l| &l.placements) {
+                    match p.target {
+                        Target::Q0rg(child) => pending.push(child),
+                        Target::Asset(asset) => {
+                            visible.insert(asset);
+                        }
+                    }
+                }
+            }
+        }
+        for id in pending_text {
+            visible.remove(&id);
+        }
+        let mut vectors: Vec<_> = project
+            .assets
+            .iter()
+            .filter_map(|asset| match asset {
+                Asset::Vector(v)
+                    if visible.contains(&v.asset_id)
+                        && !project.asset_appearances.contains_key(&v.asset_id)
+                        && (eligible(v)
+                            || (v.fill.is_none() && v.stroke.is_some_and(|s| s.width > 0.0))) =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            })
+            .collect();
+        // For a large sheet also prepare the many small flat shapes, using
+        // their original curves. Ordinary projects stay entirely lazy.
+        if vectors.iter().map(|v| anchor_count(v)).sum::<usize>() < 32_768 {
+            return Self::default();
+        }
+        vectors.sort_by_cached_key(|v| std::cmp::Reverse(anchor_count(v)));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .saturating_sub(1)
+            .clamp(1, 6)
+            .min(vectors.len());
+        let next = AtomicUsize::new(0);
+        let remaining = AtomicUsize::new(PREPARE_BYTES);
+        let worker = || {
+            let mut ready = Vec::new();
+            while remaining.load(Ordering::Relaxed) > 0 {
+                let Some(v) = vectors.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                // For stroke-only art reuse exactly the normal local triangle
+                // builder. Non-uniform transforms still use their own path.
+                let fill = if let Some(stroke) = v.stroke {
+                    CachedVectorGroupFill::from_stroke(
+                        &build_cached_vector_render_geometry(v),
+                        stroke.color,
+                    )
+                } else {
+                    build_fill(v)
+                };
+                let Some(fill) = fill else { continue };
+                let bytes = fill.mesh.vertices.capacity() * size_of::<Vertex>()
+                    + fill.mesh.indices.capacity() * size_of::<u32>();
+                if remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.checked_sub(bytes)
+                    })
+                    .is_ok()
+                {
+                    ready.push((*v, fill, vector_conservative_local_bounds(v)));
+                } else {
+                    break;
+                }
+            }
+            ready
+        };
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (1..workers)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("q0editor-fill".into())
+                        .spawn_scoped(scope, &worker)
+                        .ok()
+                })
+                .collect();
+            let mut prepared = Self::default();
+            let batches =
+                std::iter::once(worker()).chain(threads.into_iter().filter_map(|h| h.join().ok()));
+            for (v, fill, bounds) in batches.flatten() {
+                let cache = if v.stroke.is_some() {
+                    &mut prepared.strokes
+                } else if anchor_count(v) >= MIN_ANCHORS {
+                    &mut prepared.dense
+                } else {
+                    &mut prepared.fills
+                };
+                cache.insert(v.asset_id, fill);
+                prepared.bounds.insert(v.asset_id, bounds);
+            }
+            prepared
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use q0s_format::v2::{Anchor, Path, Placement, Rgba, Transform2D, Tween, Vec2};
+    use std::sync::Arc;
+
+    fn detailed_fill() -> VectorAsset {
+        let mut circle = Vec::new();
+        for i in 0..256 {
+            let (y, x) = (std::f32::consts::TAU * i as f32 / 256.0).sin_cos();
+            let point = Vec2::new(x * 20., y * 20.);
+            circle.push(Anchor {
+                point,
+                in_handle: Some(Vec2::new(point.x + y * 0.16, point.y - x * 0.16)),
+                out_handle: Some(Vec2::new(point.x - y * 0.16, point.y + x * 0.16)),
+            });
+        }
+        let hole = vec![
+            Anchor {
+                point: Vec2::new(-4., 0.),
+                in_handle: Some(Vec2::new(-4., -5.)),
+                out_handle: Some(Vec2::new(-4., 5.)),
+            },
+            Anchor {
+                point: Vec2::new(4., 0.),
+                in_handle: Some(Vec2::new(4., 5.)),
+                out_handle: Some(Vec2::new(4., -5.)),
+            },
+        ];
+        VectorAsset {
+            asset_id: 1,
+            fill: Some(Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            }),
+            stroke: None,
+            paths: vec![
+                Path {
+                    anchors: circle,
+                    closed: true,
+                },
+                Path {
+                    anchors: hole,
+                    closed: true,
+                },
+            ],
+        }
+    }
+
+    fn contains(mesh: &Mesh, point: Pos2) -> bool {
+        mesh.indices.chunks_exact(3).any(|tri| {
+            let side = |i: usize| {
+                let a = mesh.vertices[tri[i] as usize].pos;
+                let b = mesh.vertices[tri[(i + 1) % 3] as usize].pos;
+                (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
+            };
+            let edges = [side(0), side(1), side(2)];
+            edges.iter().all(|&v| v >= 0.) || edges.iter().all(|&v| v <= 0.)
+        })
+    }
+
+    #[test]
+    fn detailed_fill_keeps_holes_and_reuses_both_scales_across_pan_and_zoom() {
+        let mut cache = TextureCache::default();
+        let vector = detailed_fill();
+        let mut view = StageView {
+            origin: Pos2::ZERO,
+            scale: 0.75,
+            stage_rect: Rect::EVERYTHING,
+            edit_transform: Affine::IDENTITY,
+        };
+        let first = cache.stage_fill(&vector, Affine::IDENTITY, &view).unwrap();
+        assert!(cache.vector_render_by_asset.is_empty());
+        view.origin = pos2(231., -52.);
+        view.scale = 2.3;
+        let second = cache.stage_fill(&vector, Affine::IDENTITY, &view).unwrap();
+        assert!(Arc::ptr_eq(&first.mesh, &second.mesh));
+        let stretch = Affine {
+            a11: 19.,
+            a22: 0.1,
+            ..Affine::IDENTITY
+        };
+        let close = cache.stage_fill(&vector, stretch, &view).unwrap();
+        assert!(first.mesh.vertices.len() * 5 < close.mesh.vertices.len());
+        view.scale = 24.;
+        let zoomed = cache.stage_fill(&vector, Affine::IDENTITY, &view).unwrap();
+        assert!(Arc::ptr_eq(&close.mesh, &zoomed.mesh));
+        for mesh in [&first.mesh, &close.mesh] {
+            assert!(!contains(mesh, pos2(0.25, 0.25)));
+            assert!(contains(mesh, pos2(10.25, 0.25)));
+            assert!(!contains(mesh, pos2(21.25, 0.25)));
+        }
+        view.scale = 1.;
+        let back = cache.stage_fill(&vector, Affine::IDENTITY, &view).unwrap();
+        assert!(Arc::ptr_eq(&first.mesh, &back.mesh));
+        cache.invalidate_asset(1);
+        assert!(cache.dense_fills.is_empty());
+        assert!(cache.vector_group_fill_by_asset.is_empty());
+    }
+
+    #[test]
+    fn preparation_skips_unplaced_art_and_pending_fonts_and_survives_frame_changes() {
+        let mut project = crate::state::default_project();
+        let mut v = detailed_fill();
+        for id in 1..=133 {
+            v.asset_id = id;
+            if id == 133 {
+                v.stroke = Some(q0s_format::v2::Stroke {
+                    color: v.fill.take().unwrap(),
+                    width: 2.0,
+                    cap: q0s_format::geom::CapShape::Round,
+                    join: q0s_format::geom::JoinShape::Round,
+                });
+            }
+            project.assets.push(Asset::Vector(v.clone()));
+            if id != 132 {
+                project.q0rgs[0].layers[0].placements.push(Placement {
+                    target: Target::Asset(id),
+                    instance_id: 0,
+                    pivot: None,
+                    frame: id % 2,
+                    tween: Tween::None,
+                    transform: Transform2D::IDENTITY,
+                    fx: Default::default(),
+                });
+            }
+        }
+        let ready = PreparedVectors::prepare_scene(&project, [1]);
+        let mut cache = TextureCache::from(ready);
+        cache.invalidate_timeline_caches();
+        assert_eq!(cache.dense_fills.len(), 130);
+        assert!(!cache.dense_fills.contains_key(&1));
+        assert!(!cache.dense_fills.contains_key(&132));
+        cache.render_index(&project, Some((7, 1)));
+        assert_eq!(cache.vector_bounds_by_asset.len(), 131);
+        let stroke = cache.vector_group_stroke(&v).unwrap();
+        assert!(cache.vector_render_by_asset.is_empty());
+        let mut cold = TextureCache::default();
+        let reference = cold.vector_group_stroke(&v).unwrap();
+        assert_eq!(stroke.mesh, reference.mesh);
+        cache.render_index(&project, Some((7, 2)));
+        assert!(cache.vector_bounds_by_asset.is_empty());
+        cache.invalidate();
+        assert!(cache.dense_fills.is_empty());
+    }
+}

@@ -388,10 +388,57 @@ struct CachedFilteredGroup {
 
 #[cfg(not(target_arch = "wasm32"))]
 const FILTERED_GROUP_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
-/// Gradient meshes kept on the GPU at once. Imported Animate libraries put
-/// thousands of gradient shapes on one stage.
+/// Solid vector runs use this program too. A single imported timeline can
+/// contain more than 8192 distinct meshes even though they fit comfortably.
 #[cfg(not(target_arch = "wasm32"))]
-const GRADIENT_BUFFER_CAPACITY: usize = 8192;
+const GRADIENT_BUFFER_BUDGET: usize = 384 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gradient_index_type(vertices: usize) -> u32 {
+    // Keep 0xffff available for fixed-index primitive restart.
+    if vertices <= u16::MAX as usize {
+        glow::UNSIGNED_SHORT
+    } else {
+        glow::UNSIGNED_INT
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gradient_buffer_cost(vertices: usize, indices: usize) -> usize {
+    let index_bytes = if gradient_index_type(vertices) == glow::UNSIGNED_SHORT {
+        size_of::<u16>()
+    } else {
+        size_of::<u32>()
+    };
+    // Charge a minimum per VBO/EBO pair to bound the number of tiny objects.
+    (vertices * 2 * size_of::<f32>() + indices * index_bytes).max(12 * 1024)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gradient_evictions(
+    resident: usize,
+    incoming: usize,
+    entries: impl Iterator<Item = (usize, bool, u64, usize)>,
+) -> Vec<usize> {
+    if resident + incoming <= GRADIENT_BUFFER_BUDGET {
+        return Vec::new();
+    }
+    // Reclaim a small batch so subsequent uploads need no further scans.
+    // Dead meshes first, then the least recently drawn live ones.
+    let mut candidates: Vec<_> = entries.collect();
+    candidates.sort_unstable_by_key(|&(_, live, last_used, _)| (live, last_used));
+    let goal = GRADIENT_BUFFER_BUDGET - GRADIENT_BUFFER_BUDGET / 32;
+    let mut total = resident + incoming;
+    let mut evict = Vec::new();
+    for (key, _, _, bytes) in candidates {
+        if total <= goal {
+            break;
+        }
+        total -= bytes;
+        evict.push(key);
+    }
+    evict
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 const FILTERED_GROUP_CACHE_MAX_ENTRIES: usize = 512;
@@ -586,6 +633,9 @@ struct GlResources {
     gradient_screen_offset_uniform: Option<glow::UniformLocation>,
     gradient_offscreen_uniform: Option<glow::UniformLocation>,
     gradient_buffers: HashMap<usize, CachedSolidMeshBuffers>,
+    gradient_buffer_bytes: usize,
+    gradient_positions: Vec<[f32; 2]>,
+    gradient_indices: Vec<u16>,
     gradient_stop_data: Vec<f32>,
     /// The stops the stop texture holds now. Shapes imported together often
     /// share a gradient, and re-sending the same stops for each one costs an
@@ -2296,6 +2346,9 @@ impl GlResources {
             gradient_screen_offset_uniform,
             gradient_offscreen_uniform,
             gradient_buffers: HashMap::new(),
+            gradient_buffer_bytes: 0,
+            gradient_positions: Vec::new(),
+            gradient_indices: Vec::new(),
             gradient_stop_data: vec![0.0; 256 * 2 * 4],
             gradient_stops_uploaded: Vec::new(),
             target_framebuffer: None,
@@ -2645,62 +2698,67 @@ impl GlResources {
         gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// GPU buffers for a gradient mesh: uploaded once, kept while the mesh
-    /// lives. A whole stage of gradient shapes stays resident; this used to
-    /// hold 64 and empty itself when full, so a stage with a thousand
-    /// gradients re-created and re-uploaded nearly every mesh each frame.
+    /// Both solid and gradient vector runs keep local positions resident.
+    /// View changes update uniforms without touching the buffers.
     unsafe fn gradient_mesh_buffers(
         &mut self,
         gl: &glow::Context,
         mesh: &Arc<Mesh>,
     ) -> (glow::Buffer, glow::Buffer, i32) {
         let key = Arc::as_ptr(mesh) as usize;
-        if let Some(cached) = self.gradient_buffers.get(&key) {
-            if cached
-                .source
-                .upgrade()
-                .is_some_and(|source| Arc::ptr_eq(&source, mesh))
-            {
-                return (cached.vbo, cached.ebo, cached.index_count);
-            }
+        self.cached_solid_clock = self.cached_solid_clock.wrapping_add(1);
+        let clock = self.cached_solid_clock;
+        if let Some(cached) = self.gradient_buffers.get_mut(&key) {
+            // The weak reference keeps the allocation (and key) unique.
+            debug_assert_eq!(cached.source.as_ptr(), Arc::as_ptr(mesh));
+            cached.last_used = clock;
+            return (cached.vbo, cached.ebo, cached.index_count);
         }
-        if let Some(stale) = self.gradient_buffers.remove(&key) {
-            gl.delete_buffer(stale.vbo);
-            gl.delete_buffer(stale.ebo);
-        }
-        if self.gradient_buffers.len() >= GRADIENT_BUFFER_CAPACITY {
-            // Meshes that are gone first; everything only if all are alive.
-            let mut gone: Vec<usize> = self
-                .gradient_buffers
-                .iter()
-                .filter(|(_, cached)| cached.source.strong_count() == 0)
-                .map(|(key, _)| *key)
-                .collect();
-            if gone.is_empty() {
-                gone = self.gradient_buffers.keys().copied().collect();
-            }
-            for key in gone {
-                if let Some(stale) = self.gradient_buffers.remove(&key) {
-                    gl.delete_buffer(stale.vbo);
-                    gl.delete_buffer(stale.ebo);
-                }
+        let incoming = gradient_buffer_cost(mesh.vertices.len(), mesh.indices.len());
+        let evict = gradient_evictions(
+            self.gradient_buffer_bytes,
+            incoming,
+            self.gradient_buffers.iter().map(|(&key, cached)| {
+                (
+                    key,
+                    cached.source.strong_count() != 0,
+                    cached.last_used,
+                    cached.bytes,
+                )
+            }),
+        );
+        for key in evict {
+            if let Some(stale) = self.gradient_buffers.remove(&key) {
+                self.gradient_buffer_bytes -= stale.bytes;
+                gl.delete_buffer(stale.vbo);
+                gl.delete_buffer(stale.ebo);
             }
         }
         let vbo = gl.create_buffer().expect("create gradient mesh VBO");
         let ebo = gl.create_buffer().expect("create gradient mesh EBO");
-        let mut positions = Vec::with_capacity(mesh.vertices.len() * 2);
-        for vertex in &mesh.vertices {
-            positions.extend_from_slice(&[vertex.pos.x, vertex.pos.y]);
-        }
+        let positions = &mut self.gradient_positions;
+        positions.clear();
+        positions.extend(mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]));
         let vertex_bytes = std::slice::from_raw_parts(
             positions.as_ptr().cast::<u8>(),
-            positions.len() * std::mem::size_of::<f32>(),
+            std::mem::size_of_val(positions.as_slice()),
         );
-        let index_bytes = std::slice::from_raw_parts(
-            mesh.indices.as_ptr().cast::<u8>(),
-            mesh.indices.len() * std::mem::size_of::<u32>(),
-        );
+        // Index width depends on the largest addressable vertex, not how
+        // many triangles reference it. Most sprites fit in sixteen bits.
+        let index_bytes = if gradient_index_type(mesh.vertices.len()) == glow::UNSIGNED_SHORT {
+            let packed = &mut self.gradient_indices;
+            packed.clear();
+            packed.extend(mesh.indices.iter().map(|&index| index as u16));
+            std::slice::from_raw_parts(
+                packed.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(packed.as_slice()),
+            )
+        } else {
+            std::slice::from_raw_parts(
+                mesh.indices.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(mesh.indices.as_slice()),
+            )
+        };
         // The element binding belongs to whichever vertex array is bound;
         // upload through the gradient one, which every draw rebinds anyway.
         gl.bind_vertex_array(Some(self.gradient_vao));
@@ -2716,10 +2774,11 @@ impl GlResources {
                 vbo,
                 ebo,
                 index_count,
-                bytes: vertex_bytes.len() + index_bytes.len(),
-                last_used: 0,
+                bytes: incoming,
+                last_used: clock,
             },
         );
+        self.gradient_buffer_bytes += incoming;
         (vbo, ebo, index_count)
     }
 
@@ -2938,7 +2997,12 @@ impl GlResources {
             paint.color_transform.offset[1],
             paint.color_transform.offset[2],
         );
-        gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
+        gl.draw_elements(
+            glow::TRIANGLES,
+            index_count,
+            gradient_index_type(mesh.vertices.len()),
+            0,
+        );
     }
 
     /// Clear the 1-texel border immediately outside `(w, h)` inside a larger
@@ -5244,6 +5308,22 @@ void main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vector_buffers_keep_a_large_sheet_and_evict_dead_then_cold_meshes() {
+        assert_eq!(gradient_index_type(65_535), glow::UNSIGNED_SHORT);
+        assert_eq!(gradient_index_type(65_536), glow::UNSIGNED_INT);
+        assert_eq!(gradient_buffer_cost(50_000, 150_000), 700_000);
+        let small = gradient_buffer_cost(12, 30);
+        let hot = 9_000 * small;
+        assert!(gradient_evictions(hot, small, std::iter::empty()).is_empty());
+        let large = gradient_buffer_cost(1_000_000, 3_000_000);
+        assert_eq!(large, 20_000_000);
+        let entries = [(1, true, 10, large), (2, true, 1, large), (3, false, 20, large)];
+        let evicted = gradient_evictions(GRADIENT_BUFFER_BUDGET, large, entries.into_iter());
+        assert_eq!(evicted, [3, 2]);
+    }
 
     /// A masked layer grows the filter targets to the screen while the group
     /// target stays small. Each pass has to read its source by that source's
