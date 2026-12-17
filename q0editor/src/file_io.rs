@@ -464,6 +464,25 @@ pub fn pick_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
     dialog.save_file()
 }
 
+pub fn pick_export_fla_path(suggested: &Path) -> Option<PathBuf> {
+    let default_name = suggested.with_extension("fla");
+    let mut dialog = crate::platform::FileDialog::new()
+        .add_filter("Adobe Animate (.fla)", &["fla"])
+        .set_file_name(default_name.file_name()?.to_string_lossy().as_ref());
+    if let Some(parent) = suggested.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dialog = dialog.set_directory(parent);
+    }
+    let mut path = dialog.save_file()?;
+    if path.extension().is_none() {
+        let extended = path.with_extension("fla");
+        // The dialog only confirmed replacement of the path it returned.
+        if !extended.exists() {
+            path = extended;
+        }
+    }
+    Some(path)
+}
+
 /// Save dialog for the player-format export (`.q0s`). Defaults the file
 /// name to whatever the project's currently saved as, with the extension
 /// swapped — keeps "open editor on `foo.q1s` → export to `foo.q0s`" a one

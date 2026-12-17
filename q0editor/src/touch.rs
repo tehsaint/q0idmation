@@ -217,7 +217,7 @@ fn main_menu_items(app: &mut EditorApp, ui: &mut Ui) {
     if crate::panels::menu::tool_button(
         ui,
         Icon::Import,
-        "Import Animate files (q0fla)...",
+        "Import or export Animate files (q0fla)...",
         app.q0fla_open,
         false,
     )

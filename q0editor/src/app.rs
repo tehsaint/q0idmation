@@ -496,6 +496,7 @@ pub struct EditorApp {
     pub q0enc: crate::q0enc::Q0EncState,
     /// FLA/XFL import/conversion workshop. Global because it can create a project from Home.
     pub q0fla_open: bool,
+    pub(crate) fla_export: panels::q0fla::Export,
     /// The model editor, when open: it takes the whole window.
     pub model_studio: Option<Box<crate::model_studio::ModelStudio>>,
     /// Rolling low-overhead performance history copied with Ctrl+Shift+`.
@@ -1029,6 +1030,7 @@ pub enum Action {
     OpenQ0Fla,
     ToggleQ0Fla,
     ImportFlaProject,
+    ExportFlaProject,
     ConvertFlaToQ1s,
     ConvertFlaFromPath(PathBuf),
     LoadThemeFromPath(PathBuf),
@@ -1223,6 +1225,7 @@ pub(crate) const PLUGIN_ACTIONS: &[&str] = &[
     "open-q0fla",
     "toggle-q0fla",
     "import-fla-dialog",
+    "export-fla-dialog",
     "convert-fla-dialog",
     "exit",
     "undo",
@@ -1298,6 +1301,7 @@ impl Action {
             "open-q0fla" => Self::OpenQ0Fla,
             "toggle-q0fla" => Self::ToggleQ0Fla,
             "import-fla-dialog" => Self::ImportFlaProject,
+            "export-fla-dialog" => Self::ExportFlaProject,
             "convert-fla-dialog" => Self::ConvertFlaToQ1s,
             "exit" => Self::Exit,
             "undo" => Self::Undo,
@@ -1393,6 +1397,7 @@ impl Action {
             Self::OpenQ0Fla => "open-q0fla",
             Self::ToggleQ0Fla => "toggle-q0fla",
             Self::ImportFlaProject => "import-fla-dialog",
+            Self::ExportFlaProject => "export-fla-dialog",
             Self::ConvertFlaToQ1s => "convert-fla-dialog",
             Self::ConvertFlaFromPath(_) => "convert-fla-path",
             Self::LoadThemeFromPath(_) => "load-theme-path",
@@ -1744,6 +1749,7 @@ impl Default for EditorApp {
             settings,
             q0enc,
             q0fla_open: false,
+            fla_export: Default::default(),
             model_studio: None,
             perf: crate::perf::PerfLog::default(),
             release_feed: crate::release_feed::ReleaseFeedState::default(),
@@ -3944,6 +3950,21 @@ impl EditorApp {
                 }
                 .to_string();
             }
+            Action::ExportFlaProject => {
+                if let Some(reason) = panels::q0fla::export_blocked(self) {
+                    self.session.status = reason.into();
+                    return;
+                }
+                if !crate::text_tool::finish_edit(self) {
+                    return;
+                }
+                let suggested = self.state.file_path.clone().unwrap_or_else(|| {
+                    PathBuf::from(unsaved_project_file_name(&self.state.project.meta.name))
+                });
+                if let Some(path) = file_io::pick_export_fla_path(&suggested) {
+                    panels::q0fla::start_export(self, ctx, path);
+                }
+            }
             Action::ImportFlaProject => {
                 if let Some(action) = crate::platform::pick_file_then(
                     file_io::fla_import_dialog(),
@@ -3973,7 +3994,7 @@ impl EditorApp {
                 Err(error) => self.session.status = format!("load theme failed: {error}"),
             },
             Action::Exit => {
-                if self.active_workspace_busy() {
+                if self.fla_export.running() || self.active_workspace_busy() {
                     self.session.status =
                         "finish or cancel the active import/export before closing q0editor"
                             .to_string();
@@ -16665,6 +16686,7 @@ impl EditorApp {
         self.poll_media_import();
         crate::fast_preview::poll(self, ctx);
         self.poll_fla_import(ctx);
+        panels::q0fla::poll_export(self, ctx);
         self.process_pending_clipboard_bitmap();
         self.perf
             .record(crate::perf::PerfSpan::AppIngress, ingress_started.elapsed());
@@ -16690,7 +16712,11 @@ impl EditorApp {
             if self.fla_import_job.is_some() {
                 self.fla_import_job = None;
             }
-            if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
+            if self.fla_export.running() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.q0fla_open = true;
+                self.session.status = "Wait for FLA export to finish before closing q0editor".into();
+            } else if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.q0enc.open = true;
                 self.session.status =

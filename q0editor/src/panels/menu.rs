@@ -161,7 +161,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 }
             }
             let q0fla_resp = toolbar(ui, Icon::Import, "q0fla", app.q0fla_open)
-                .on_hover_text("Open or close the FLA/XFL import workshop");
+                .on_hover_text("Import FLA, XFL or SWF and export an editable FLA");
             if q0fla_resp.clicked() {
                 app.queue(Action::ToggleQ0Fla);
             }

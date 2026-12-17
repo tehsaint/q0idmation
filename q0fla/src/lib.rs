@@ -1,5 +1,7 @@
 mod audio;
 mod binary_fla;
+mod export;
+pub use export::{export_fla, export_fla_named, ExportReport};
 pub mod flash;
 pub mod fonts;
 mod masks;
