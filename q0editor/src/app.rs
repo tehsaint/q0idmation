@@ -680,6 +680,53 @@ struct EditorClipboard {
     source_project: Option<Arc<ProjectV2>>,
     source_project_error: Option<String>,
     placement_depths: Vec<usize>,
+    last_paste: Option<PastedTargets>,
+}
+
+/// Only consecutive pastes into this exact document revision can bypass
+/// library matching. Undo, edits, replacing a tab or a new copy invalidate it.
+#[derive(Debug, Clone)]
+struct PastedTargets {
+    tab: u64,
+    revision: u64,
+    targets: Arc<[Target]>,
+}
+
+impl EditorClipboard {
+    fn resolve_paste_targets(
+        &mut self,
+        destination: &ProjectState,
+        tab: Option<u64>,
+    ) -> Result<Option<ProjectV2>, String> {
+        if self.source_document_tab == tab || self.payload.placements.is_empty() {
+            return Ok(None);
+        }
+        let placements = &mut self.payload.placements;
+        if let Some(last) = &self.last_paste {
+            if Some(last.tab) == tab && last.revision == destination.revision() {
+                for (placement, &target) in placements.iter_mut().zip(last.targets.iter()) {
+                    placement.target = target;
+                }
+                return Ok(None);
+            }
+        }
+        let source = self.source_project.as_deref().ok_or_else(|| {
+            self.source_project_error.take().unwrap_or_else(|| {
+                "cross-project artwork is unavailable in this clipboard".to_string()
+            })
+        })?;
+        let candidate = crate::library_transfer::prepare_clipboard_paste(
+            source,
+            &destination.project,
+            placements,
+        )?;
+        self.last_paste = tab.map(|tab| PastedTargets {
+            tab,
+            revision: destination.revision(),
+            targets: placements.iter().map(|p| p.target).collect(),
+        });
+        Ok(candidate)
+    }
 }
 
 #[derive(Debug)]
@@ -1982,6 +2029,7 @@ impl EditorApp {
             source_project,
             source_project_error: source_project_error.clone(),
             placement_depths,
+            last_paste: None,
         });
         source_project_error
     }
@@ -1997,8 +2045,124 @@ impl EditorApp {
                     source_project: None,
                     source_project_error: None,
                     placement_depths: Vec::new(),
+                    last_paste: None,
                 })
         })
+    }
+
+    fn paste_artwork(&mut self, mut clipboard: EditorClipboard, paste_in_place: bool) {
+        if self.current_layer_is_locked() || !self.current_layer_is_visible() {
+            self.session.status =
+                "show and unlock the target layer before pasting artwork".to_string();
+            return;
+        }
+        if self.session.pending_timeline_frame.is_some() {
+            self.session.status =
+                "create the future frame with F5, F6, or F7 before pasting artwork".to_string();
+            return;
+        }
+        if self.current_layer_rejects_artwork() {
+            self.session.status = "choose an artwork layer first".to_string();
+            return;
+        }
+        if clipboard.payload.is_empty() {
+            self.session.status = "clipboard empty".to_string();
+            return;
+        }
+        let candidate = match clipboard.resolve_paste_targets(&self.state, self.active_document_tab)
+        {
+            Ok(project) => project,
+            Err(error) => {
+                self.session.status = format!("cross-project paste failed: {error}");
+                return;
+            }
+        };
+        let payload = clipboard.payload;
+        if let Err(error) = payload.validate_for_q0rg(
+            candidate.as_ref().unwrap_or(&self.state.project),
+            self.session.current_q0rg_id,
+        ) {
+            self.session.status = format!("cannot paste recursive symbol content: {error}");
+            return;
+        }
+        let offset = if paste_in_place {
+            Vec2::new(0.0, 0.0)
+        } else {
+            let target = self.session.stage_cursor.unwrap_or_else(|| {
+                Vec2::new(
+                    self.state.project.meta.stage_width as f32 * 0.5,
+                    self.state.project.meta.stage_height as f32 * 0.5,
+                )
+            });
+            crate::selection_edit::paste_offset_for_target(&payload, target)
+        };
+        let q0rg = self.session.current_q0rg_id;
+        let layer = self.session.current_layer_id;
+        // A plain instance paste changes one layer. Imports and private
+        // drawing groups may create an entire symbol tree as well.
+        let patch = if candidate.is_none() && !payload.placements.iter().any(|p| {
+            matches!(p.target, Target::Q0rg(id) if crate::graphics::is_group_id(&self.state.project, id))
+        }) {
+            crate::state::LayerPatch::capture_layers(&self.state.project, &[(q0rg, layer)])
+        } else {
+            None
+        };
+        if patch.is_none() {
+            self.history
+                .snapshot_with_session(&self.state.project, &self.session);
+        }
+        if let Some(project) = candidate {
+            self.state.project = project;
+        }
+        let asset_count = self.state.project.assets.len();
+        let result = crate::selection_edit::paste_validated_payload_with_depth(
+            &mut self.state.project,
+            q0rg,
+            layer,
+            self.session.current_frame,
+            &payload,
+            offset,
+            &clipboard.placement_depths,
+        );
+        let placements_only = patch.is_some() && asset_count == self.state.project.assets.len();
+        if let Some(mut patch) = patch {
+            // Raw drawings and materializing an in-between shape
+            // key can append vectors even on an instance paste.
+            for asset in &self.state.project.assets[asset_count..] {
+                patch.record_new_asset(asset.id());
+            }
+            self.history
+                .push_layer_patch_with_pivot(patch, Some(self.session.history_pivot_state()));
+        }
+        self.session.selection = crate::selection_edit::selection_from_paste(result);
+        crate::frame_edit::sync_from_current_selection(self);
+
+        let tab = self.active_project_tab_id().unwrap_or(0);
+        let old_revision = (tab, self.state.render_revision());
+        self.state.mark_dirty();
+        if placements_only {
+            // Existing artwork is immutable here. Rebuild frame and placement
+            // state without throwing away meshes, bitmaps or local outlines.
+            self.textures.rekey_placement_bounds_cache(
+                &self.state.project,
+                old_revision,
+                (tab, self.state.render_revision()),
+            );
+            self.textures.invalidate_timeline_caches();
+        } else {
+            self.textures.invalidate();
+        }
+        if let (Some(mut last), Some(stored)) = (clipboard.last_paste, &mut self.editor_clipboard) {
+            if Some(last.tab) == self.active_document_tab {
+                last.revision = self.state.revision();
+                stored.last_paste = Some(last);
+            }
+        }
+        self.session.status = if paste_in_place {
+            "pasted in place".to_string()
+        } else {
+            "pasted at cursor".to_string()
+        };
     }
 
     pub fn copy_performance_snapshot(&mut self, ctx: &Context) {
@@ -6237,27 +6401,27 @@ impl EditorApp {
                     return;
                 }
                 let paste_in_place = matches!(paste_action, Action::PasteInPlace);
-                let Some(clipboard) = self.current_editor_clipboard() else {
+                let Some(mut clipboard) = self.current_editor_clipboard() else {
                     self.session.status = "clipboard empty".to_string();
                     return;
                 };
-                let mut payload = clipboard.payload.clone();
                 let cross_document = clipboard.source_document_tab != self.active_document_tab;
-                if cross_document && payload.timeline.is_some() {
+                if cross_document && clipboard.payload.timeline.is_some() {
                     self.session.status =
                         "timeline clipboard can only be pasted into its source project".to_string();
                     return;
                 }
-                if !cross_document {
-                    if let Err(error) =
-                        payload.validate_for_q0rg(&self.state.project, self.session.current_q0rg_id)
+                if clipboard.payload.timeline.is_some() {
+                    if let Err(error) = clipboard
+                        .payload
+                        .validate_for_q0rg(&self.state.project, self.session.current_q0rg_id)
                     {
                         self.session.status =
                             format!("cannot paste recursive symbol content: {error}");
                         return;
                     }
                 }
-                match payload.timeline.clone() {
+                match clipboard.payload.timeline.take() {
                     Some(TimelineClipboard::Frames(frames)) => {
                         if self.layer_refuses_timeline_edits(
                             self.session.current_q0rg_id,
@@ -6336,129 +6500,7 @@ impl EditorApp {
                             self.session.status = "could not paste layers".to_string();
                         }
                     }
-                    None => {
-                        if self.current_layer_is_locked() || !self.current_layer_is_visible() {
-                            self.session.status =
-                                "show and unlock the target layer before pasting artwork"
-                                    .to_string();
-                            return;
-                        }
-                        if self.session.pending_timeline_frame.is_some() {
-                            self.session.status =
-                                "create the future frame with F5, F6, or F7 before pasting artwork"
-                                    .to_string();
-                            return;
-                        }
-                        if self.current_layer_rejects_artwork() {
-                            self.session.status = "choose an artwork layer first".to_string();
-                            return;
-                        }
-                        if payload.is_empty() {
-                            self.session.status = "clipboard empty".to_string();
-                            return;
-                        }
-                        let offset = if paste_in_place {
-                            q0s_format::v2::Vec2::new(0.0, 0.0)
-                        } else {
-                            let target = self.session.stage_cursor.unwrap_or_else(|| {
-                                q0s_format::v2::Vec2::new(
-                                    self.state.project.meta.stage_width as f32 * 0.5,
-                                    self.state.project.meta.stage_height as f32 * 0.5,
-                                )
-                            });
-                            crate::selection_edit::paste_offset_for_target(&payload, target)
-                        };
-                        let result = if cross_document {
-                            let mut candidate = self.state.project.clone();
-                            if !payload.placements.is_empty() {
-                                let Some(source_project) = clipboard.source_project.as_deref()
-                                else {
-                                    self.session.status =
-                                        clipboard.source_project_error.unwrap_or_else(|| {
-                                            "cross-project artwork is unavailable in this clipboard"
-                                                .to_string()
-                                        });
-                                    return;
-                                };
-                                let mut imported_targets =
-                                    std::collections::BTreeMap::<(u8, u16), Target>::new();
-                                for placement in &mut payload.placements {
-                                    let (key, item) = match placement.target {
-                                        Target::Asset(id) => ((0, id), LibraryItem::Asset(id)),
-                                        Target::Q0rg(id) => ((1, id), LibraryItem::Q0rg(id)),
-                                    };
-                                    let target = if let Some(target) = imported_targets.get(&key) {
-                                        *target
-                                    } else {
-                                        let (updated, root) =
-                                            match crate::library_transfer::import_library_item(
-                                                source_project,
-                                                &candidate,
-                                                item,
-                                            ) {
-                                                Ok(imported) => imported,
-                                                Err(error) => {
-                                                    self.session.status = format!(
-                                                        "cross-project paste failed: {error}"
-                                                    );
-                                                    return;
-                                                }
-                                            };
-                                        candidate = updated;
-                                        let target = match root {
-                                            LibraryItem::Asset(id) => Target::Asset(id),
-                                            LibraryItem::Q0rg(id) => Target::Q0rg(id),
-                                        };
-                                        imported_targets.insert(key, target);
-                                        target
-                                    };
-                                    placement.target = target;
-                                }
-                            }
-                            if let Err(error) =
-                                payload.validate_for_q0rg(&candidate, self.session.current_q0rg_id)
-                            {
-                                self.session.status =
-                                    format!("cannot paste recursive symbol content: {error}");
-                                return;
-                            }
-                            let result = crate::selection_edit::paste_payload_with_depth(
-                                &mut candidate,
-                                self.session.current_q0rg_id,
-                                self.session.current_layer_id,
-                                self.session.current_frame,
-                                &payload,
-                                offset,
-                                &clipboard.placement_depths,
-                            );
-                            self.history
-                                .snapshot_with_session(&self.state.project, &self.session);
-                            self.state.project = candidate;
-                            result
-                        } else {
-                            self.history
-                                .snapshot_with_session(&self.state.project, &self.session);
-                            crate::selection_edit::paste_payload_with_depth(
-                                &mut self.state.project,
-                                self.session.current_q0rg_id,
-                                self.session.current_layer_id,
-                                self.session.current_frame,
-                                &payload,
-                                offset,
-                                &clipboard.placement_depths,
-                            )
-                        };
-                        self.session.selection =
-                            crate::selection_edit::selection_from_paste(result);
-                        crate::frame_edit::sync_from_current_selection(self);
-                        self.state.mark_dirty();
-                        self.textures.invalidate();
-                        self.session.status = if paste_in_place {
-                            "pasted in place".to_string()
-                        } else {
-                            "pasted at cursor".to_string()
-                        };
-                    }
+                    None => self.paste_artwork(clipboard, paste_in_place),
                 }
             }
             Action::DuplicateSelection => {
@@ -17840,6 +17882,169 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(labels, vec!["All libraries.q1s", "Other.q1s"]);
         assert!(!labels.contains(&"All libraries"));
+    }
+
+    fn copy_symbol_from_another_tab(app: &mut EditorApp, ctx: &Context) {
+        let mut source = default_project();
+        let mut symbol = source.q0rgs[0].clone();
+        symbol.q0rg_id = 17;
+        symbol.name = "Symbol 2".into();
+        source.assets.push(Asset::Vector(VectorAsset {
+            asset_id: 77,
+            paths: vec![test_square(0.0, 20.0)],
+            fill: Some(q0s_format::v2::Rgba {
+                r: 20,
+                g: 45,
+                b: 90,
+                a: 255,
+            }),
+            stroke: None,
+        }));
+        let artwork = Placement {
+            frame: 0,
+            instance_id: 0,
+            target: Target::Asset(77),
+            transform: Transform2D::IDENTITY,
+            pivot: None,
+            tween: Tween::None,
+            fx: Default::default(),
+        };
+        symbol.layers[0].placements.push(artwork.clone());
+        source.q0rgs.push(symbol);
+        source.q0rgs[0].layers[0].placements.push(Placement {
+            target: Target::Q0rg(17),
+            instance_id: 88,
+            ..artwork
+        });
+        app.open_unsaved_project(source).unwrap();
+        app.session.selection = Selection::Placement {
+            q0rg_id: 1,
+            layer_id: 1,
+            placement_idx: 0,
+        };
+        app.handle(ctx, Action::CopySelection);
+        app.open_unsaved_project(default_project()).unwrap();
+    }
+
+    #[test]
+    fn repeated_cross_project_paste_places_instances_of_one_symbol() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        copy_symbol_from_another_tab(&mut app, &ctx);
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::COMMAND,
+                events: vec![egui::Event::Paste("q0editor artwork".into()); 128],
+                ..Default::default()
+            },
+            |ctx| panels::menu::handle_global_shortcuts(&mut app, ctx),
+        );
+        app.flush_pending_actions();
+        app.handle(&ctx, Action::PasteInPlace);
+        let project = &app.state.project;
+        assert_eq!(project.q0rgs.len(), 2);
+        assert_eq!(project.assets.len(), 1);
+        let placed = &project.q0rgs[0].layers[0].placements;
+        assert_eq!(placed.len(), 129);
+        let target = Target::Q0rg(project.q0rgs[1].q0rg_id);
+        assert!(placed.iter().all(|p| p.target == target));
+        let ids: std::collections::HashSet<_> = placed.iter().map(|p| p.instance_id).collect();
+        assert_eq!(ids.len(), placed.len());
+        assert_eq!(placed[0].transform, Transform2D::IDENTITY);
+        assert_ne!(placed[1].transform, placed[0].transform);
+        let before_undo = project.clone();
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project.q0rgs[0].layers[0].placements.len(), 128);
+        app.handle(&ctx, Action::Redo);
+        assert_eq!(app.state.project, before_undo);
+        app.handle(&ctx, Action::Paste);
+        assert_eq!(app.state.project.q0rgs.len(), 2);
+        assert_eq!(app.state.project.q0rgs[0].layers[0].placements.len(), 130);
+        q0s_format::v2::validate(&app.state.project).unwrap();
+    }
+
+    #[test]
+    fn cross_project_paste_checks_undo_id_reuse_tab_and_recursion() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        copy_symbol_from_another_tab(&mut app, &ctx);
+        let empty = app.state.project.clone();
+        app.handle(&ctx, Action::Paste);
+        let mut other = app.state.project.clone();
+        let symbol = other.q0rgs[1].q0rg_id;
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, empty);
+        app.handle(&ctx, Action::Paste);
+        assert_eq!(app.state.project, other);
+
+        app.session.current_q0rg_id = symbol;
+        app.handle(&ctx, Action::Paste);
+        assert!(app.session.status.contains("recursive"));
+        assert_eq!(app.state.project, other);
+
+        // Another tab can have the same ids and symbol name but different art.
+        let Asset::Vector(art) = &mut other.assets[0] else {
+            unreachable!()
+        };
+        art.paths = vec![test_square(10.0, 70.0)];
+        app.open_unsaved_project(other.clone()).unwrap();
+        app.handle(&ctx, Action::Paste);
+        app.handle(&ctx, Action::Paste);
+        let project = &app.state.project;
+        assert_eq!(project.q0rgs.len(), 3);
+        assert_eq!(project.assets.len(), 2);
+        assert_eq!(project.assets[0], other.assets[0]);
+        let placed = &project.q0rgs[0].layers[0].placements;
+        assert_eq!(placed[0].target, placed[1].target);
+        assert_ne!(placed[0].target, placed[2].target);
+        assert_eq!(placed[2].target, Target::Q0rg(symbol));
+    }
+
+    #[test]
+    fn pasting_a_private_drawing_still_creates_independent_artwork() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        copy_symbol_from_another_tab(&mut app, &ctx);
+        let clipboard = app.editor_clipboard.as_mut().unwrap();
+        let snapshot = Arc::make_mut(clipboard.source_project.as_mut().unwrap());
+        snapshot.q0rgs[0].name = crate::graphics::drawing_object_name(17);
+        app.handle(&ctx, Action::Paste);
+        let first = app.state.project.clone();
+        app.handle(&ctx, Action::Paste);
+        let project = &app.state.project;
+        let placements = &project.q0rgs[0].layers[0].placements;
+        assert_ne!(placements[0].target, placements[1].target);
+        assert_eq!(project.assets.len(), 2);
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, first);
+    }
+
+    #[test]
+    fn mixed_artwork_paste_undo_keeps_shared_symbol_and_removes_new_vectors() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        copy_symbol_from_another_tab(&mut app, &ctx);
+        let clipboard = app.editor_clipboard.as_mut().unwrap();
+        let Asset::Vector(art) = &clipboard.source_project.as_ref().unwrap().assets[0] else {
+            unreachable!()
+        };
+        clipboard
+            .payload
+            .raw_vectors
+            .push(crate::state::RawVectorClipboard {
+                vector: art.clone(),
+                appearance: None,
+            });
+        app.handle(&ctx, Action::Paste);
+        let first = app.state.project.clone();
+        app.handle(&ctx, Action::Paste);
+        let second = app.state.project.clone();
+        assert_eq!(second.q0rgs.len(), 2);
+        assert_eq!(second.assets.len(), 3);
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, first);
+        app.handle(&ctx, Action::Redo);
+        assert_eq!(app.state.project, second);
     }
 
     #[test]

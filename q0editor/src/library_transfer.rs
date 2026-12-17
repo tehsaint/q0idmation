@@ -1,34 +1,49 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use q0s_format::v2::{Asset, FrameLabelKey, InstanceKey, LayerKey, ProjectV2, RigDeformer, Target};
+use q0s_format::v2::{
+    Asset, FrameLabelKey, InstanceKey, LayerKey, Placement, ProjectV2, RigDeformer, Target,
+};
 
 use crate::state::LibraryItem;
 
 #[derive(Debug, Clone)]
 struct TransferClosure {
-    q0rgs: BTreeSet<u16>,
-    assets: BTreeSet<u16>,
+    // First-use order is stable across id remapping. Two otherwise identical
+    // symbols need not have been created in the same order in their projects.
+    q0rgs: Vec<u16>,
+    assets: Vec<u16>,
+}
+
+#[derive(Default)]
+struct TransferIds {
+    q0rgs: HashMap<u16, u16>,
+    assets: HashMap<u16, u16>,
 }
 
 fn collect_transfer_closure(
     source: &ProjectV2,
-    root: LibraryItem,
+    roots: impl IntoIterator<Item = LibraryItem>,
 ) -> Result<TransferClosure, String> {
-    let mut q0rgs = BTreeSet::new();
-    let mut assets = BTreeSet::new();
+    let mut seen_q0rgs = HashSet::new();
+    let mut seen_assets = HashSet::new();
+    let mut q0rgs = Vec::new();
+    let mut assets = Vec::new();
     let mut q0rg_queue = VecDeque::new();
     let mut asset_queue = VecDeque::new();
 
-    match root {
-        LibraryItem::Q0rg(id) => q0rg_queue.push_back(id),
-        LibraryItem::Asset(id) => asset_queue.push_back(id),
+    for root in roots {
+        match root {
+            LibraryItem::Q0rg(id) => q0rg_queue.push_back(id),
+            LibraryItem::Asset(id) => asset_queue.push_back(id),
+        }
     }
 
     loop {
         while let Some(q0rg_id) = q0rg_queue.pop_front() {
-            if !q0rgs.insert(q0rg_id) {
+            if !seen_q0rgs.insert(q0rg_id) {
                 continue;
             }
+            q0rgs.push(q0rg_id);
             let q0rg = source
                 .q0rgs
                 .iter()
@@ -62,9 +77,10 @@ fn collect_transfer_closure(
             }
             continue;
         };
-        if !assets.insert(asset_id) {
+        if !seen_assets.insert(asset_id) {
             continue;
         }
+        assets.push(asset_id);
         let asset = source
             .assets
             .iter()
@@ -96,81 +112,47 @@ pub fn snapshot_library_items(
     source: &ProjectV2,
     roots: &[LibraryItem],
 ) -> Result<ProjectV2, String> {
-    let mut q0rg_ids = BTreeSet::new();
-    let mut asset_ids = BTreeSet::new();
-    for &root in roots {
-        let closure = collect_transfer_closure(source, root)?;
-        q0rg_ids.extend(closure.q0rgs);
-        asset_ids.extend(closure.assets);
+    let closure = collect_transfer_closure(source, roots.iter().copied())?;
+    closure.snapshot(source, &closure.ids_in(&closure))
+}
+
+impl TransferClosure {
+    fn ids_in(&self, other: &Self) -> TransferIds {
+        TransferIds {
+            q0rgs: self
+                .q0rgs
+                .iter()
+                .copied()
+                .zip(other.q0rgs.iter().copied())
+                .collect(),
+            assets: self
+                .assets
+                .iter()
+                .copied()
+                .zip(other.assets.iter().copied())
+                .collect(),
+        }
     }
 
-    let mut snapshot = ProjectV2 {
-        meta: source.meta.clone(),
-        assets: source
-            .assets
-            .iter()
-            .filter(|asset| asset_ids.contains(&asset.id()))
-            .cloned()
-            .collect(),
-        asset_names: source
-            .asset_names
-            .iter()
-            .filter(|(id, _)| asset_ids.contains(id))
-            .map(|(id, name)| (*id, name.clone()))
-            .collect(),
-        asset_appearances: source
-            .asset_appearances
-            .iter()
-            .filter(|(id, _)| asset_ids.contains(id))
-            .map(|(id, appearance)| (*id, appearance.clone()))
-            .collect(),
-        layer_metadata: source
-            .layer_metadata
-            .iter()
-            .filter(|(key, _)| q0rg_ids.contains(&key.q0rg_id))
-            .map(|(key, metadata)| (*key, *metadata))
-            .collect(),
-        audio_clips: source
-            .audio_clips
-            .iter()
-            .filter(|clip| q0rg_ids.contains(&clip.q0rg_id))
-            .copied()
-            .collect(),
-        runtime: Default::default(),
-        q0rgs: source
-            .q0rgs
-            .iter()
-            .filter(|q0rg| q0rg_ids.contains(&q0rg.q0rg_id))
-            .cloned()
-            .collect(),
-    };
-    snapshot.runtime.frame_scripts = source
-        .runtime
-        .frame_scripts
-        .iter()
-        .filter(|script| q0rg_ids.contains(&script.q0rg_id))
-        .cloned()
-        .collect();
-    snapshot.runtime.instance_names = source
-        .runtime
-        .instance_names
-        .iter()
-        .filter(|(key, _)| q0rg_ids.contains(&key.q0rg_id))
-        .map(|(key, name)| (*key, name.clone()))
-        .collect();
-    snapshot.runtime.frame_labels = source
-        .runtime
-        .frame_labels
-        .iter()
-        .filter(|(key, _)| q0rg_ids.contains(&key.q0rg_id))
-        .map(|(key, name)| (*key, name.clone()))
-        .collect();
-    Ok(snapshot)
+    fn snapshot(&self, source: &ProjectV2, ids: &TransferIds) -> Result<ProjectV2, String> {
+        let mut out = ProjectV2 {
+            meta: source.meta.clone(),
+            assets: Vec::with_capacity(self.assets.len()),
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: Vec::with_capacity(self.q0rgs.len()),
+        };
+        copy_items(source, &mut out, self, ids)?;
+        Ok(out)
+    }
 }
 
 fn allocate_ids(
     used: impl Iterator<Item = u16>,
-    source_ids: &BTreeSet<u16>,
+    source_ids: &[u16],
 ) -> Result<HashMap<u16, u16>, String> {
     let mut used: HashSet<u16> = used.collect();
     let mut next = 1_u32;
@@ -225,6 +207,130 @@ fn remap_deformer_asset(
     Ok(())
 }
 
+// Scene roots and project-specific setups aren't part of a library snapshot.
+// Don't link to a symbol that would silently add one of those to pasted art.
+fn has_project_setup(project: &ProjectV2, id: u16) -> bool {
+    let runtime = &project.runtime;
+    project.is_scene_root(id)
+        || runtime.lighting.setup(id).is_some()
+        || runtime.scene3d.setup(id).is_some()
+        || runtime.scene3d.poses.iter().any(|p| p.q0rg_id == id)
+        || runtime.particles.emitters.iter().any(|e| e.q0rg_id == id)
+        || runtime.physics.scene(id).is_some()
+        || runtime.physics.bodies.iter().any(|b| b.q0rg_id == id)
+        || runtime.physics.liquids.iter().any(|l| l.q0rg_id == id)
+        || runtime.physics.links.iter().any(|l| l.q0rg_id == id)
+}
+
+/// Match whole symbols, never just a name or a project-local numeric id.
+/// Walking both graphs in first-use order gives a *possible* correspondence.
+/// Rewriting the source under those ids and checking equality also verifies
+/// sharing, artwork, rig bindings, audio, layer metadata and scripts.
+fn matching_symbols(source: &ProjectV2, destination: &ProjectV2) -> Result<TransferIds, String> {
+    if source.q0rgs.is_empty() {
+        return Ok(TransferIds::default());
+    }
+    let mut by_name = HashMap::<_, Vec<_>>::new();
+    for q in &destination.q0rgs {
+        if !destination.is_scene_root(q.q0rg_id) && !crate::graphics::is_group_q0rg(q) {
+            by_name.entry(q.name.as_str()).or_default().push(q.q0rg_id);
+        }
+    }
+    let mut ids = TransferIds::default();
+    let mut used_q0rgs = HashSet::new();
+    let mut used_assets = HashSet::new();
+    for q in &source.q0rgs {
+        if ids.q0rgs.contains_key(&q.q0rg_id) {
+            continue;
+        }
+        let Some(candidates) = by_name.get(q.name.as_str()) else {
+            continue;
+        };
+        let original = collect_transfer_closure(source, [LibraryItem::Q0rg(q.q0rg_id)])?;
+        for &candidate in candidates {
+            if used_q0rgs.contains(&candidate) {
+                continue;
+            }
+            let existing = collect_transfer_closure(destination, [LibraryItem::Q0rg(candidate)])?;
+            if original.q0rgs.len() != existing.q0rgs.len()
+                || original.assets.len() != existing.assets.len()
+                || existing
+                    .q0rgs
+                    .iter()
+                    .any(|&id| has_project_setup(destination, id))
+            {
+                continue;
+            }
+            // Distinct symbols in one selection must remain distinct. A child
+            // shared by two parents must map to the same child in both.
+            let links = original.ids_in(&existing);
+            let compatible =
+                |pairs: &HashMap<u16, u16>, known: &HashMap<u16, u16>, used: &HashSet<u16>| {
+                    pairs.iter().all(|(from, to)| match known.get(from) {
+                        Some(id) => id == to,
+                        None => !used.contains(to),
+                    })
+                };
+            if !compatible(&links.q0rgs, &ids.q0rgs, &used_q0rgs)
+                || !compatible(&links.assets, &ids.assets, &used_assets)
+            {
+                continue;
+            }
+            let mut expected = original.snapshot(source, &links)?;
+            expected.meta = destination.meta.clone();
+            if expected == existing.snapshot(destination, &existing.ids_in(&existing))? {
+                used_q0rgs.extend(existing.q0rgs);
+                used_assets.extend(existing.assets);
+                ids.q0rgs.extend(links.q0rgs);
+                ids.assets.extend(links.assets);
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// The clipboard snapshot already contains precisely the dependencies of all
+/// copied placements. Import missing items once for the whole selection. A
+/// complete match can paste into the live project with no project clone.
+pub(crate) fn prepare_clipboard_paste(
+    snapshot: &ProjectV2,
+    destination: &ProjectV2,
+    placements: &mut [Placement],
+) -> Result<Option<ProjectV2>, String> {
+    let mut ids = matching_symbols(snapshot, destination)?;
+    let missing = TransferClosure {
+        q0rgs: snapshot
+            .q0rgs
+            .iter()
+            .map(|q| q.q0rg_id)
+            .filter(|id| !ids.q0rgs.contains_key(id))
+            .collect(),
+        assets: snapshot
+            .assets
+            .iter()
+            .map(Asset::id)
+            .filter(|id| !ids.assets.contains_key(id))
+            .collect(),
+    };
+    let mut candidate = None;
+    if !missing.q0rgs.is_empty() || !missing.assets.is_empty() {
+        let mut out = destination.clone();
+        import_missing(snapshot, &mut out, &missing, &mut ids)?;
+        let merged = merged_duplicate_media(&mut out);
+        for id in ids.assets.values_mut() {
+            if let Some(&kept) = merged.get(id) {
+                *id = kept;
+            }
+        }
+        candidate = Some(out);
+    }
+    for placement in placements {
+        placement.target = remap_target(placement.target, &ids.q0rgs, &ids.assets)?;
+    }
+    Ok(candidate)
+}
+
 /// Clone one library item from another open project into `destination`.
 ///
 /// Q0rg roots pull their full reachable symbol/asset graph. IDs are always
@@ -253,12 +359,46 @@ fn import_library_item_copied(
     destination: &ProjectV2,
     root: LibraryItem,
 ) -> Result<(ProjectV2, LibraryItem), String> {
-    let closure = collect_transfer_closure(source, root)?;
-    let q0rg_ids = allocate_ids(destination.q0rgs.iter().map(|q| q.q0rg_id), &closure.q0rgs)?;
-    let asset_ids = allocate_ids(destination.assets.iter().map(Asset::id), &closure.assets)?;
-
+    let closure = collect_transfer_closure(source, [root])?;
     let mut out = destination.clone();
+    let mut ids = TransferIds::default();
+    import_missing(source, &mut out, &closure, &mut ids)?;
+    let imported_root = match root {
+        LibraryItem::Q0rg(id) => LibraryItem::Q0rg(ids.q0rgs[&id]),
+        LibraryItem::Asset(id) => LibraryItem::Asset(ids.assets[&id]),
+    };
+    Ok((out, imported_root))
+}
 
+fn import_missing(
+    source: &ProjectV2,
+    out: &mut ProjectV2,
+    missing: &TransferClosure,
+    ids: &mut TransferIds,
+) -> Result<(), String> {
+    ids.q0rgs.extend(allocate_ids(
+        out.q0rgs.iter().map(|q| q.q0rg_id),
+        &missing.q0rgs,
+    )?);
+    ids.assets.extend(allocate_ids(
+        out.assets.iter().map(Asset::id),
+        &missing.assets,
+    )?);
+    copy_items(source, out, missing, ids)?;
+    q0s_format::v2::validate(out)
+        .map_err(|error| format!("imported library item is invalid: {error}"))
+}
+
+/// Only materialize new items. References inside them may point at items
+/// already in the destination, whose metadata and scripts must stay untouched.
+fn copy_items(
+    source: &ProjectV2,
+    out: &mut ProjectV2,
+    closure: &TransferClosure,
+    ids: &TransferIds,
+) -> Result<(), String> {
+    let q0rg_ids = &ids.q0rgs;
+    let asset_ids = &ids.assets;
     for &source_asset_id in &closure.assets {
         let mut asset = source
             .assets
@@ -293,11 +433,11 @@ fn import_library_item_copied(
                     "rig owner q0rg was not included in library transfer".to_string()
                 })?;
                 for deformer in &mut rig.deformers {
-                    remap_deformer_asset(deformer, &asset_ids)?;
+                    remap_deformer_asset(deformer, asset_ids)?;
                 }
                 for variant in &mut rig.variants {
                     for choice in &mut variant.choices {
-                        choice.target = remap_target(choice.target, &q0rg_ids, &asset_ids)?;
+                        choice.target = remap_target(choice.target, q0rg_ids, asset_ids)?;
                     }
                 }
             }
@@ -325,19 +465,28 @@ fn import_library_item_copied(
             .iter_mut()
             .flat_map(|layer| &mut layer.placements)
         {
-            placement.target = remap_target(placement.target, &q0rg_ids, &asset_ids)?;
+            placement.target = remap_target(placement.target, q0rg_ids, asset_ids)?;
         }
         out.q0rgs.push(q0rg);
     }
 
+    let copied: HashSet<_> = closure.q0rgs.iter().copied().collect();
+    let copied_id = |id: u16| copied.contains(&id).then(|| q0rg_ids[&id]);
+    for (key, parent) in &source.runtime.layer_parents {
+        if let Some(new_id) = copied_id(key.q0rg_id) {
+            out.runtime
+                .layer_parents
+                .insert(LayerKey::new(new_id, key.layer_id), *parent);
+        }
+    }
     for (key, metadata) in &source.layer_metadata {
-        if let Some(&new_q0rg_id) = q0rg_ids.get(&key.q0rg_id) {
+        if let Some(new_q0rg_id) = copied_id(key.q0rg_id) {
             out.layer_metadata
                 .insert(LayerKey::new(new_q0rg_id, key.layer_id), *metadata);
         }
     }
     for clip in &source.audio_clips {
-        let Some(&new_q0rg_id) = q0rg_ids.get(&clip.q0rg_id) else {
+        let Some(new_q0rg_id) = copied_id(clip.q0rg_id) else {
             continue;
         };
         let Some(&new_asset_id) = asset_ids.get(&clip.asset_id) else {
@@ -353,43 +502,30 @@ fn import_library_item_copied(
     }
 
     for script in &source.runtime.frame_scripts {
-        if let Some(&new_q0rg_id) = q0rg_ids.get(&script.q0rg_id) {
+        if let Some(new_q0rg_id) = copied_id(script.q0rg_id) {
             let mut script = script.clone();
             script.q0rg_id = new_q0rg_id;
             out.runtime.frame_scripts.push(script);
         }
     }
     for (key, name) in &source.runtime.instance_names {
-        if let Some(&new_q0rg_id) = q0rg_ids.get(&key.q0rg_id) {
+        if let Some(new_q0rg_id) = copied_id(key.q0rg_id) {
             out.runtime
                 .instance_names
                 .insert(InstanceKey::new(new_q0rg_id, key.instance_id), name.clone());
         }
     }
     for (key, name) in &source.runtime.frame_labels {
-        if let Some(&new_q0rg_id) = q0rg_ids.get(&key.q0rg_id) {
+        if let Some(new_q0rg_id) = copied_id(key.q0rg_id) {
             out.runtime
                 .frame_labels
                 .insert(FrameLabelKey::new(new_q0rg_id, key.frame), name.clone());
         }
     }
 
-    // Imported symbols retain their source instance identities internally. They
-    // live under fresh q0rg ids, so their runtime/rig keys remain disjoint from
-    // the destination project's existing symbols.
-    q0s_format::v2::validate(&out)
-        .map_err(|error| format!("imported library item is invalid: {error}"))?;
-
-    let imported_root = match root {
-        LibraryItem::Q0rg(id) => LibraryItem::Q0rg(q0rg_ids[&id]),
-        LibraryItem::Asset(id) => LibraryItem::Asset(asset_ids[&id]),
-    };
-    Ok((out, imported_root))
+    Ok(())
 }
 
-/// Give a symbol its own complete editable dependency graph. Shared references
-/// inside the copy stay shared, but none of its assets or nested symbols alias
-/// the original. Keep the copies in their source library folders.
 /// Collapse video and sound assets whose bytes are the same into one: the
 /// one with the lowest id stays and everything that used another now uses
 /// it. Media never changes once imported, so a symbol duplicated ninety
@@ -486,10 +622,13 @@ fn merged_duplicate_media(project: &mut ProjectV2) -> HashMap<u16, u16> {
     replace
 }
 
+/// Give a symbol its own complete editable dependency graph. Shared references
+/// inside the copy stay shared, but none of its assets or nested symbols alias
+/// the original. Keep the copies in their source library folders.
 pub fn duplicate_symbol(project: &ProjectV2, root_id: u16) -> Result<(ProjectV2, u16), String> {
     use q0s_format::v2::LibraryItemReference;
 
-    let closure = collect_transfer_closure(project, LibraryItem::Q0rg(root_id))?;
+    let closure = collect_transfer_closure(project, [LibraryItem::Q0rg(root_id)])?;
     let (mut out, imported) =
         import_library_item_copied(project, project, LibraryItem::Q0rg(root_id))?;
     let LibraryItem::Q0rg(new_root_id) = imported else {
@@ -586,8 +725,7 @@ mod tests {
         })
     }
 
-    #[test]
-    fn q0rg_transfer_recursively_remaps_nested_symbols_and_assets() {
+    fn nested_symbols() -> ProjectV2 {
         let mut source = crate::state::default_project();
         source.assets.push(vector(50, 0.0));
         source.assets.push(vector(51, 20.0));
@@ -677,6 +815,76 @@ mod tests {
             .runtime
             .frame_labels
             .insert(FrameLabelKey::new(21, 0), "idle".into());
+        source
+    }
+
+    #[test]
+    fn clipboard_shares_nested_symbols_across_roots_and_imports_only_what_is_missing() {
+        let source = nested_symbols();
+        let mut parent = source.q0rgs[2].layers[0].placements[1].clone();
+        let child = parent.clone();
+        parent.target = Target::Q0rg(21);
+        let snapshot =
+            snapshot_library_items(&source, &[LibraryItem::Q0rg(21), LibraryItem::Q0rg(20)])
+                .unwrap();
+        let mut placements = [parent.clone(), child.clone(), parent.clone()];
+        let destination = crate::state::default_project();
+        let first = prepare_clipboard_paste(&snapshot, &destination, &mut placements)
+            .unwrap()
+            .unwrap();
+        assert_eq!((first.q0rgs.len(), first.assets.len()), (3, 2));
+        assert_eq!(placements[0].target, placements[2].target);
+        assert_eq!(
+            first.q0rgs[1].layers[0].placements[1].target,
+            placements[1].target
+        );
+        let mut again = [parent.clone(), child.clone(), parent.clone()];
+        assert!(prepare_clipboard_paste(&snapshot, &first, &mut again)
+            .unwrap()
+            .is_none());
+        assert_eq!(placements, again);
+
+        // The destination already has the child under a different id.
+        let (partial, LibraryItem::Q0rg(existing)) =
+            import_library_item(&source, &destination, LibraryItem::Q0rg(20)).unwrap()
+        else {
+            panic!("child symbol")
+        };
+        let mut both = [parent.clone(), child.clone()];
+        let mut completed = prepare_clipboard_paste(&snapshot, &partial, &mut both)
+            .unwrap()
+            .unwrap();
+        assert_eq!((completed.q0rgs.len(), completed.assets.len()), (3, 2));
+        assert_eq!(both[1].target, Target::Q0rg(existing));
+        assert_eq!(
+            completed.q0rgs[2].layers[0].placements[1].target,
+            both[1].target
+        );
+        assert!(prepare_clipboard_paste(
+            &snapshot,
+            &completed,
+            &mut [parent.clone(), child.clone()]
+        )
+        .unwrap()
+        .is_none());
+
+        // A different script on an otherwise identical parent is meaningful.
+        completed.runtime.frame_scripts[0].source = "play();".into();
+        let next = prepare_clipboard_paste(&snapshot, &completed, &mut [parent, child])
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.q0rgs.len(), 4);
+        assert_eq!(next.runtime.frame_scripts.len(), 2);
+        assert_eq!(
+            next.q0rgs[3].layers[0].placements[1].target,
+            Target::Q0rg(existing)
+        );
+        q0s_format::v2::validate(&next).unwrap();
+    }
+
+    #[test]
+    fn q0rg_transfer_recursively_remaps_nested_symbols_and_assets() {
+        let source = nested_symbols();
 
         let mut destination = crate::state::default_project();
         destination.assets.push(vector(50, 100.0)); // Deliberate numeric collision.

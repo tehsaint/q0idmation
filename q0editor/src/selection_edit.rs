@@ -581,18 +581,66 @@ pub fn paste_payload_with_depth(
     offset: Vec2,
     source_depths: &[usize],
 ) -> PasteResult {
-    let mut result = PasteResult::default();
     if payload.validate_for_q0rg(project, q0rg_id).is_err() {
-        return result;
+        return PasteResult::default();
     }
-    let Some(materialized) =
-        crate::tools::materialize_layer_keyframe_for_edit(project, q0rg_id, layer_id, frame)
+    paste_validated_payload_with_depth(
+        project,
+        q0rg_id,
+        layer_id,
+        frame,
+        payload,
+        offset,
+        source_depths,
+    )
+}
+
+/// The command handler already checked the remapped targets before committing
+/// an import. Don't walk the entire symbol graph a second time.
+pub(crate) fn paste_validated_payload_with_depth(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    payload: &ClipboardPayload,
+    offset: Vec2,
+    source_depths: &[usize],
+) -> PasteResult {
+    let mut result = PasteResult::default();
+    let preserve_depth =
+        source_depths.len() == payload.placements.len() && !source_depths.is_empty();
+    let Some(layer) = project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
     else {
         return result;
     };
-    let preserve_depth =
-        source_depths.len() == payload.placements.len() && !source_depths.is_empty();
-    let mut active_indices: Vec<usize> = materialized.values().copied().collect();
+    if project.layer_is_folder(q0rg_id, layer_id) {
+        return result;
+    }
+    // Repeated pastes land on a real key. Its indices are already in depth
+    // order, with no tween sampling, playback resolution or index map needed.
+    let mut active_indices: Vec<usize> = if layer.has_keyframe(frame) {
+        if preserve_depth {
+            layer
+                .placements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p.frame == frame).then_some(i))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        let Some(materialized) =
+            crate::tools::materialize_layer_keyframe_for_edit(project, q0rg_id, layer_id, frame)
+        else {
+            return result;
+        };
+        materialized.into_values().collect()
+    };
     // Pasted objects come in stage space; on a parented layer they are kept
     // in the parent's. (Ones without an id are moved there as they take
     // one.)
@@ -667,13 +715,17 @@ pub fn paste_payload_with_depth(
         }
     }
 
-    let mut used_instance_ids = project
-        .q0rgs
-        .iter()
-        .flat_map(|q0rg| &q0rg.layers)
-        .flat_map(|layer| &layer.placements)
-        .filter_map(|placement| (placement.instance_id != 0).then_some(placement.instance_id))
-        .collect::<HashSet<_>>();
+    let mut used_instance_ids = if payload.placements.iter().any(|p| p.instance_id != 0) {
+        project
+            .q0rgs
+            .iter()
+            .flat_map(|q0rg| &q0rg.layers)
+            .flat_map(|layer| &layer.placements)
+            .filter_map(|placement| (placement.instance_id != 0).then_some(placement.instance_id))
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
     let mut next_instance_id = 1_u32;
     let mut instance_remap = HashMap::<u32, u32>::new();
     let mut pasted_objects = Vec::with_capacity(payload.placements.len());
