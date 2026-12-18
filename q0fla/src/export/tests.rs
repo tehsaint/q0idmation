@@ -93,6 +93,232 @@ fn pixels(p: &ProjectV2, f: u16) -> Vec<u8> {
 }
 
 #[test]
+fn stacked_fills_and_outline_remain_independent_inside_a_symbol() {
+    let mut p = project();
+    let Asset::Vector(v) = &mut p.assets[0] else {
+        unreachable!()
+    };
+    v.paths.truncate(1);
+    p.assets.push(Asset::Vector(VectorAsset {
+        asset_id: 2,
+        paths: vec![rect(12., 28.)],
+        fill: Some(Rgba {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 175,
+        }),
+        stroke: None,
+    }));
+    p.assets.push(Asset::Vector(VectorAsset {
+        asset_id: 3,
+        paths: vec![rect(4., 36.)],
+        fill: None,
+        stroke: Some(Stroke {
+            color: Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            width: 1.,
+            cap: q0s_format::geom::CapShape::Round,
+            join: q0s_format::geom::JoinShape::Round,
+        }),
+    }));
+    p.q0rgs.push(Q0rg {
+        q0rg_id: 2,
+        name: "Artwork".into(),
+        frame_count: 1,
+        script: String::new(),
+        layers: vec![layer(
+            1,
+            (1..=3).map(|id| placed(Target::Asset(id), 0)).collect(),
+        )],
+    });
+    p.q0rgs[0].layers[0].placements = vec![placed(Target::Q0rg(2), 0)];
+    let (bytes, report) = export_fla(&p).unwrap();
+    assert_eq!((report.bitmaps, report.symbols), (0, 1));
+    let xml = contents(&bytes, "LIBRARY/Artwork.xml");
+    // Our importer also accepts several loose DOMShapes. Animate only keeps
+    // the last one, so a round trip through our own reader alone is insufficient.
+    assert_eq!(
+        xml.matches(r#"<DOMShape isDrawingObject="true">"#).count(),
+        3
+    );
+    assert_eq!(xml.matches("<DOMShape>").count(), 0);
+    assert!(xml.find("#FF1428").unwrap() < xml.find("#00FF00").unwrap());
+    assert!(xml.find("#00FF00").unwrap() < xml.find("<SolidStroke").unwrap());
+    assert!(xml.contains(r#"<SolidStroke scaleMode="normal" weight="1""#));
+    let got = read(&bytes);
+    assert!(pixels(&got, 0) == pixels(&p, 0));
+}
+
+#[test]
+fn a_shape_tween_can_split_into_separate_drawings_on_one_inbetween() {
+    let mut p = project();
+    let Asset::Vector(v) = &mut p.assets[0] else {
+        unreachable!()
+    };
+    v.paths.truncate(1);
+    p.assets.push(Asset::Vector(VectorAsset {
+        asset_id: 2,
+        paths: vec![rect(40., 56.)],
+        fill: Some(RED),
+        stroke: None,
+    }));
+    let mut start = placed(Target::Asset(1), 0);
+    start.tween = Tween::Shape {
+        to_frame: 2,
+        easing: Easing::Linear,
+    };
+    p.q0rgs[0].layers[0].placements = vec![
+        start,
+        placed(Target::Asset(1), 2),
+        placed(Target::Asset(2), 2),
+    ];
+    let (bytes, _) = export_fla(&p).unwrap();
+    let xml = contents(&bytes, "DOMDocument.xml");
+    let frames: Vec<_> = xml
+        .split("<elements>")
+        .skip(1)
+        .map(|s| s.split_once("</elements>").unwrap().0)
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].starts_with("<DOMShape>"));
+    for frame in &frames[1..] {
+        assert_eq!(
+            frame
+                .matches(r#"<DOMShape isDrawingObject="true">"#)
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn filtered_sprites_use_movie_clips_without_retiming_animated_graphics() {
+    let mut p = project();
+    for (q0rg_id, name, frame_count) in [(2, "Spark", 1), (3, "Burst", 5)] {
+        p.q0rgs.push(Q0rg {
+            q0rg_id,
+            name: name.into(),
+            frame_count,
+            script: String::new(),
+            layers: vec![layer(1, vec![placed(Target::Asset(1), 0)])],
+        });
+    }
+    let mut spark = placed(Target::Q0rg(2), 0);
+    spark.fx.glow = Some(GlowFx {
+        color: RED,
+        radius_x: 3.,
+        radius_y: 3.,
+        strength: 1.25,
+        quality: 1,
+    });
+    let mut burst = placed(Target::Q0rg(3), 0);
+    burst.fx.blend_mode = BlendMode::Add;
+    burst.fx.q0rg_playback.mode = Q0rgPlaybackMode::PlayOnce;
+    burst.fx.q0rg_playback.first_frame = 2;
+    p.q0rgs[0].layers[0].placements = vec![spark, placed(Target::Asset(1), 0), burst];
+    let (bytes, _) = export_fla(&p).unwrap();
+    let xml = contents(&bytes, "DOMDocument.xml");
+    let spark = xml
+        .find(r#"libraryItemName="Spark" symbolType="movie clip">"#)
+        .unwrap();
+    let drawing = xml.find(r#"<DOMShape isDrawingObject="true">"#).unwrap();
+    let burst = xml
+        .find(r#"libraryItemName="Burst" symbolType="graphic" loop="play once" firstFrame="2""#)
+        .unwrap();
+    assert!(spark < drawing && drawing < burst);
+    assert!(xml[spark..drawing].contains("<GlowFilter"));
+    assert!(xml[burst..].contains(r#"blendMode="add""#));
+}
+
+#[test]
+fn layer_blend_is_applied_once_after_overlapping_drawings() {
+    let mut p = project();
+    let mut front = placed(Target::Asset(1), 3);
+    front.transform.tx = 6.;
+    p.q0rgs[0]
+        .layers
+        .push(layer(2, vec![placed(Target::Asset(1), 3), front]));
+    p.layer_metadata
+        .entry(LayerKey::new(1, 2))
+        .or_default()
+        .fx
+        .filters
+        .blend_mode = BlendMode::Add;
+    let (bytes, report) = export_fla(&p).unwrap();
+    assert!(report.warnings.is_empty());
+    let xml = contents(&bytes, "DOMDocument.xml");
+    assert!(xml.contains(r#"layerDepthEnabled="true""#));
+    assert_eq!(xml.matches(r#"blendMode="add""#).count(), 1);
+    assert!(xml.contains(r#"<DOMFrame index="3" duration="9" keyMode="9728" blendMode="add">"#));
+    let got = read(&bytes);
+    let entry = got.meta.entry_q0rg_id;
+    let root = got.q0rgs.iter().find(|q| q.q0rg_id == entry).unwrap();
+    let blended = root.layers.iter().find(|l| l.name == "Layer 2").unwrap();
+    assert_eq!(
+        got.layer_metadata(entry, blended.layer_id)
+            .fx
+            .filters
+            .blend_mode,
+        BlendMode::Add
+    );
+    assert!(blended
+        .placements
+        .iter()
+        .all(|p| p.fx.blend_mode == BlendMode::Normal));
+    for f in [0, 3, 11] {
+        assert!(
+            pixels(&p, f) == pixels(&got, f),
+            "layer blend changed at {f}"
+        );
+    }
+}
+
+#[test]
+fn isolated_layer_filters_use_one_reusable_symbol_but_never_split_a_composite() {
+    let mut p = project();
+    let fx = &mut p
+        .layer_metadata
+        .entry(LayerKey::new(1, 1))
+        .or_default()
+        .fx
+        .filters;
+    fx.blend_mode = BlendMode::Screen;
+    fx.blur = Some(BlurFx {
+        radius_x: 4.,
+        radius_y: 1.5,
+        quality: 3,
+    });
+    p.q0rgs[0].layers[0]
+        .placements
+        .push(placed(Target::Asset(1), 6));
+    let (bytes, report) = export_fla(&p).unwrap();
+    assert!(report.warnings.is_empty());
+    assert_eq!((report.bitmaps, report.symbols), (0, 1));
+    let xml = contents(&bytes, "DOMDocument.xml");
+    assert_eq!(
+        xml.matches(r#"symbolType="movie clip" blendMode="screen""#)
+            .count(),
+        2
+    );
+    assert_eq!(xml.matches("<BlurFilter").count(), 2);
+    assert!(pixels(&p, 6) == pixels(&read(&bytes), 6));
+
+    p.q0rgs[0].layers[0]
+        .placements
+        .push(placed(Target::Asset(1), 0));
+    let (bytes, report) = export_fla(&p).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("layer effects")));
+    let xml = contents(&bytes, "DOMDocument.xml");
+    assert!(!xml.contains("<BlurFilter"));
+    assert_eq!(xml.matches(r#"blendMode="screen""#).count(), 2);
+}
+
+#[test]
 fn archive_has_proxy_and_editable_curves_holes_gradients_and_blank_keys() {
     let mut p = project();
     let Asset::Vector(v) = &mut p.assets[0] else {
@@ -147,6 +373,13 @@ fn archive_has_proxy_and_editable_curves_holes_gradients_and_blank_keys() {
         "<LinearGradient>",
     ] {
         assert!(xml.contains(part), "{part} {xml}");
+    }
+    for edge in xml.split(r#" edges=""#).skip(1) {
+        let edges = edge.split_once('"').unwrap().0;
+        assert_eq!(
+            edges.matches('!').count(),
+            edges.matches(['[', '|']).count()
+        );
     }
     let got = read(&bytes);
     assert_eq!(got.meta.fps, 25);
@@ -462,4 +695,10 @@ fn text_source_and_stroke_styles_stay_editable() {
     assert!(dom.contains(r#"face="Arial" size="26""#));
     assert!(dom.contains(r#"weight="3" caps="square" joints="bevel""#));
     assert!(!dom.contains("q0text"));
+    let Asset::Vector(line) = &mut p.assets[1] else {
+        unreachable!()
+    };
+    line.stroke.as_mut().unwrap().width = 0.;
+    let (bytes, _) = export_fla(&p).unwrap();
+    assert!(contents(&bytes, "DOMDocument.xml").contains(r#"scaleMode="none" weight="0""#));
 }

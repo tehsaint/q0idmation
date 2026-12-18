@@ -116,6 +116,13 @@ fn point(out: &mut String, p: Vec2) {
     .unwrap();
 }
 
+// Animate starts each edge with its own move, even when two consecutive
+// segments share an endpoint. This also applies to subdivided cubics.
+fn start_segment(out: &mut String, p: Vec2) {
+    out.push('!');
+    point(out, p);
+}
+
 fn mid(a: Vec2, b: Vec2) -> Vec2 {
     Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
 }
@@ -127,6 +134,7 @@ fn curve(out: &mut String, a: Vec2, b: Vec2, c: Vec2, d: Vec2, depth: u8) {
     let q = Vec2::new(1.5 * b.x - 0.5 * a.x, 1.5 * b.y - 0.5 * a.y);
     let r = Vec2::new(1.5 * c.x - 0.5 * d.x, 1.5 * c.y - 0.5 * d.y);
     if depth >= 10 || (q.x - r.x).hypot(q.y - r.y) <= 0.1 {
+        start_segment(out, a);
         out.push('[');
         point(out, mid(q, r));
         out.push(' ');
@@ -178,7 +186,10 @@ pub(super) fn write(
             JoinShape::Miter => "miter",
             JoinShape::Bevel => "bevel",
         };
-        write!(out,r#"<strokes><StrokeStyle index="1"><SolidStroke weight="{}" caps="{caps}" joints="{joints}"><fill>"#,stroke.width).unwrap();
+        // The XFL default is "none", which makes even enlarged symbols
+        // render with a fixed-width outline. Only hairlines should do that.
+        let scale = if stroke.width == 0. { "none" } else { "normal" };
+        write!(out,r#"<strokes><StrokeStyle index="1"><SolidStroke scaleMode="{scale}" weight="{}" caps="{caps}" joints="{joints}"><fill>"#,stroke.width).unwrap();
         solid(out, stroke.color);
         out.push_str("</fill></SolidStroke></StrokeStyle></strokes>");
     }
@@ -202,13 +213,13 @@ pub(super) fn write(
         if v.stroke.is_some() {
             out.push_str(r#" strokeStyle="1""#)
         }
-        out.push_str(r#" edges="!"#);
-        point(out, anchors[0].point);
+        out.push_str(r#" edges=""#);
         let count = anchors.len() - 1 + usize::from(path.closed);
         for j in 0..count {
             let a = &anchors[j];
             let b = &anchors[(j + 1) % anchors.len()];
             if a.out_handle.is_none() && b.in_handle.is_none() {
+                start_segment(out, a.point);
                 out.push('|');
                 point(out, b.point);
             } else {

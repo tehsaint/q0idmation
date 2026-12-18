@@ -254,6 +254,9 @@ struct Library<'a> {
     symbols: HashMap<u16, String>,
     wrapped: HashMap<u16, String>,
     drawing_objects: HashMap<u16, u16>,
+    // Effects that can be moved to the sole drawing on each key without
+    // changing the result of compositing the layer.
+    isolated_fx: HashMap<LayerKey, PlacementFx>,
     bitmaps: HashMap<u16, (String, Affine)>,
     sounds: HashMap<u16, String>,
     folders: BTreeSet<String>,
@@ -269,6 +272,7 @@ impl<'a> Library<'a> {
             symbols: HashMap::new(),
             wrapped: HashMap::new(),
             drawing_objects: HashMap::new(),
+            isolated_fx: HashMap::new(),
             bitmaps: HashMap::new(),
             sounds: HashMap::new(),
             folders: BTreeSet::new(),
@@ -281,19 +285,27 @@ impl<'a> Library<'a> {
         // artwork that needs a symbol, leaving ordinary paths directly editable.
         let mut wrap = HashSet::new();
         for q in &project.q0rgs {
-            for p in q.layers.iter().flat_map(|l| &l.placements) {
-                if p.tween.is_motion()
-                    || !p.fx.is_identity()
-                    || p.fx.three.is_some()
-                    || project
-                        .runtime
-                        .instance_names
-                        .contains_key(&InstanceKey::new(q.q0rg_id, p.instance_id))
-                {
-                    wrap.insert(match p.target {
-                        Target::Asset(id) => LibraryItemReference::Asset(id),
-                        Target::Q0rg(id) => LibraryItemReference::Q0rg(id),
-                    });
+            for layer in &q.layers {
+                let isolated = lib.isolated_layer_fx(q.q0rg_id, layer);
+                if let Some(fx) = isolated {
+                    lib.isolated_fx
+                        .insert(LayerKey::new(q.q0rg_id, layer.layer_id), fx);
+                }
+                for p in &layer.placements {
+                    if isolated.is_some()
+                        || p.tween.is_motion()
+                        || !p.fx.is_identity()
+                        || p.fx.three.is_some()
+                        || project
+                            .runtime
+                            .instance_names
+                            .contains_key(&InstanceKey::new(q.q0rg_id, p.instance_id))
+                    {
+                        wrap.insert(match p.target {
+                            Target::Asset(id) => LibraryItemReference::Asset(id),
+                            Target::Q0rg(id) => LibraryItemReference::Q0rg(id),
+                        });
+                    }
                 }
             }
         }
@@ -345,6 +357,37 @@ impl<'a> Library<'a> {
             lib.symbols.insert(q.q0rg_id, name);
         }
         lib
+    }
+
+    fn isolated_layer_fx(&self, owner: u16, layer: &Layer) -> Option<PlacementFx> {
+        let meta = self.project.layer_metadata(owner, layer.layer_id);
+        let fx = meta.fx.visual();
+        if meta.kind != LayerKind::Normal
+            || meta.mask_layer_id.is_some()
+            || fx.outline.is_some()
+            || (fx.blur.is_none() && fx.glow.is_none() && fx.shadow.is_none())
+            || layer.placements.is_empty()
+        {
+            return None;
+        }
+        // Filtering individual pieces of overlapping artwork gives a
+        // different image. Never distribute a layer filter over siblings.
+        let mut keys = HashSet::new();
+        for p in &layer.placements {
+            if !keys.insert(p.frame) || p.tween != Tween::None || p.fx != PlacementFx::default() {
+                return None;
+            }
+            match p.target {
+                Target::Asset(id)
+                    if matches!(
+                        self.assets.get(&id),
+                        Some(Asset::Vector(_) | Asset::Bitmap(_) | Asset::Raster(_))
+                    ) => {}
+                Target::Q0rg(id) if self.timelines.get(&id)?.frame_count == 1 => {}
+                _ => return None,
+            }
+        }
+        Some(fx)
     }
 
     fn symbol(&self, target: Target) -> Option<&String> {

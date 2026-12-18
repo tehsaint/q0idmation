@@ -17,7 +17,21 @@ pub(super) fn write(
     report: &mut ExportReport,
 ) -> io::Result<()> {
     let project = lib.project;
-    write!(out, r#"<DOMTimeline name="{}"><layers>"#, xml(name)).unwrap();
+    write!(out, r#"<DOMTimeline name="{}""#, xml(name)).unwrap();
+    if q.layers.iter().any(|l| {
+        project
+            .layer_metadata(q.q0rg_id, l.layer_id)
+            .fx
+            .filters
+            .blend_mode
+            != BlendMode::Normal
+            && !lib
+                .isolated_fx
+                .contains_key(&LayerKey::new(q.q0rg_id, l.layer_id))
+    }) {
+        out.push_str(r#" layerDepthEnabled="true""#);
+    }
+    out.push_str("><layers>");
     // Adobe numbers layers from the top. q0s stores them in painting order.
     let layers: Vec<_> = q
         .layers
@@ -70,10 +84,6 @@ pub(super) fn write(
         }
         if meta.collapsed {
             out.push_str(r#" open="false""#)
-        }
-        if !meta.fx.is_identity() {
-            report
-                .warn("Layer-wide effects are omitted. Instance effects are exported separately.");
         }
         out.push_str("><frames>");
         if meta.kind != LayerKind::Folder {
@@ -158,6 +168,22 @@ fn frames(
     keys.push(length);
     let index = LayerTimeline::new(layer);
     let project = lib.project;
+    let instance_fx = lib
+        .isolated_fx
+        .get(&LayerKey::new(q.q0rg_id, layer.layer_id))
+        .copied();
+    // Animate's advanced-layer blend applies after the complete frame has
+    // been composited. Applying it to each child changes overlaps and glows.
+    let mut frame_fx = project
+        .layer_metadata(q.q0rg_id, layer.layer_id)
+        .fx
+        .visual();
+    let blend = frame_fx.blend_mode;
+    frame_fx.blend_mode = BlendMode::Normal;
+    if instance_fx.is_none() && !frame_fx.is_identity() {
+        report
+            .warn("Some layer effects cannot be applied to individual drawings and were omitted.");
+    }
     let rig = q0s_format::rig::rig_for_q0rg(project, q.q0rg_id);
     let parent = q0s_format::parenting::parent_of(project, q.q0rg_id, layer.layer_id).is_some();
     let camera = project.camera_on(q.q0rg_id);
@@ -214,6 +240,9 @@ fn frames(
                 r#"<DOMFrame index="{frame}" duration="{duration}" keyMode="{key_mode}""#
             )
             .unwrap();
+            if instance_fx.is_none() {
+                blend_mode(out, blend);
+            }
             if let Some(e) = tween {
                 ease(out, e)
             } else {
@@ -239,6 +268,11 @@ fn frames(
                 world
             };
             let pose = rig.map(|r| q0s_format::rig::evaluate_rig(r, f32::from(frame), &[]));
+            // Animate has one merge-drawing surface per layer/keyframe. Loose
+            // DOMShape siblings overwrite each other and sit behind instances.
+            // Keep a lone path raw, but give stacked artwork independent depth
+            // without adding library symbols or flattening translucent fills.
+            let stacked = active.len() > 1;
             for state in active {
                 let p = &layer.placements[state.index];
                 let m = pose
@@ -248,7 +282,7 @@ fn frames(
                 let m = Affine::compose(world, m);
                 if let Some(shapes) = morph.as_ref().and_then(|m| m.for_placement(state.index)) {
                     for v in shapes {
-                        shape::write(out, v, None, m, false);
+                        shape::write(out, v, None, m, stacked || shapes.len() > 1);
                     }
                     continue;
                 }
@@ -261,11 +295,15 @@ fn frames(
                         Target::Q0rg(id) => lib.timelines[&id].frame_count,
                         _ => 1,
                     };
+                    let mut placed = *state;
+                    if let Some(fx) = instance_fx {
+                        placed.fx = fx;
+                    }
                     symbol(
-                        out, name, instance, p.pivot, m, state, frame, frames, report,
+                        out, name, instance, p.pivot, m, &placed, frame, frames, report,
                     );
                 } else if let Target::Asset(id) = p.target {
-                    asset(out, lib, id, m, false, report)?;
+                    asset(out, lib, id, m, stacked, report)?;
                 } else if let Target::Q0rg(id) = p.target {
                     if let Some(asset_id) = lib.drawing_objects.get(&id) {
                         asset(out, lib, *asset_id, m, true, report)?;
@@ -284,6 +322,17 @@ fn frames(
         blank(out, length, q.frame_count - length);
     }
     Ok(())
+}
+
+fn blend_mode(out: &mut String, mode: BlendMode) {
+    let name = match mode {
+        BlendMode::Normal => return,
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Add => "add",
+        BlendMode::Overlay => "overlay",
+    };
+    write!(out, r#" blendMode="{name}""#).unwrap();
 }
 
 fn ease(out: &mut String, e: Easing) {
@@ -325,7 +374,8 @@ pub(super) fn asset(
             if v.stroke.is_some() {
                 let mut outline = (*v).clone();
                 outline.fill = None;
-                shape::write(out, &outline, None, m, object);
+                // The outline must remain above the embedded bitmap.
+                shape::write(out, &outline, None, m, true);
             }
         }
     } else if let Asset::Vector(v) = a {
@@ -360,30 +410,40 @@ fn symbol(
     report: &mut ExportReport,
 ) {
     let fx = state.fx;
-    let playback = fx.q0rg_playback;
-    let first = playback.resolve(frame, state.playback_start_frame, frames);
-    let mode = if playback.speed_percent != 100 || frames == 1 {
-        "single frame"
+    let filtered = fx.blur.is_some() || fx.glow.is_some() || fx.shadow.is_some();
+    write!(out, r#"<DOMSymbolInstance libraryItemName="{}""#, xml(name)).unwrap();
+    // Animate ignores filters on graphic instances. A one-frame drawing can
+    // use a movie clip without acquiring an independent animation clock.
+    // Keep animated graphics synchronized to their parent's playhead.
+    if frames == 1 && (filtered || fx.blend_mode != BlendMode::Normal) {
+        out.push_str(r#" symbolType="movie clip""#);
     } else {
-        match playback.mode {
-            Q0rgPlaybackMode::Loop => "loop",
-            Q0rgPlaybackMode::PlayOnce => "play once",
-            Q0rgPlaybackMode::LoopReversed => "loop reverse",
-            Q0rgPlaybackMode::PlayReversedOnce => "play once reverse",
-            Q0rgPlaybackMode::SingleFrame | Q0rgPlaybackMode::Manual => "single frame",
+        let playback = fx.q0rg_playback;
+        let first = playback.resolve(frame, state.playback_start_frame, frames);
+        let mode = if playback.speed_percent != 100 || frames == 1 {
+            "single frame"
+        } else {
+            match playback.mode {
+                Q0rgPlaybackMode::Loop => "loop",
+                Q0rgPlaybackMode::PlayOnce => "play once",
+                Q0rgPlaybackMode::LoopReversed => "loop reverse",
+                Q0rgPlaybackMode::PlayReversedOnce => "play once reverse",
+                Q0rgPlaybackMode::SingleFrame | Q0rgPlaybackMode::Manual => "single frame",
+            }
+        };
+        write!(
+            out,
+            r#" symbolType="graphic" loop="{mode}" firstFrame="{first}""#
+        )
+        .unwrap();
+        if let Some(last) = playback.last_frame {
+            write!(out, r#" lastFrame="{last}""#).unwrap();
         }
-    };
-    write!(out,r#"<DOMSymbolInstance libraryItemName="{}" symbolType="graphic" loop="{mode}" firstFrame="{first}""#,xml(name)).unwrap();
-    if let Some(last) = playback.last_frame {
-        write!(out, r#" lastFrame="{last}""#).unwrap();
     }
     if let Some(instance) = instance {
         write!(out, r#" name="{}""#, xml(instance)).unwrap();
     }
-    if fx.blend_mode != BlendMode::Normal {
-        let blend = format!("{:?}", fx.blend_mode).to_lowercase();
-        write!(out, r#" blendMode="{blend}""#).unwrap();
-    }
+    blend_mode(out, fx.blend_mode);
     out.push('>');
     matrix(out, m);
     if let Some(p) = pivot {
@@ -407,7 +467,7 @@ fn symbol(
         }
         out.push_str("/></color>");
     }
-    if fx.blur.is_some() || fx.glow.is_some() || fx.shadow.is_some() {
+    if filtered {
         out.push_str("<filters>");
         if let Some(b) = fx.blur {
             write!(

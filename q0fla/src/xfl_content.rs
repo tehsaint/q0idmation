@@ -1253,7 +1253,7 @@ fn build_q0rg(
                 explicit_keyframes.push(0);
             }
         }
-        apply_frame_colors(
+        let layer_fx = apply_frame_effects(
             raw_layer,
             timeline.frame_count,
             &mut placements,
@@ -1339,7 +1339,7 @@ fn build_q0rg(
             mask_preview: raw_layer.kind == LayerKind::Mask && raw_layer.locked,
             raster: false,
             smooth_bitmaps: false,
-            fx: Default::default(),
+            fx: layer_fx,
         };
         if layer_metadata != LayerMetadata::default() {
             metadata.insert(LayerKey::new(q0rg_id, layer_id), layer_metadata);
@@ -1374,7 +1374,7 @@ fn build_q0rg(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_frame_colors(
+fn apply_frame_effects(
     layer: &RawLayer,
     frame_count: u16,
     placements: &mut Vec<Placement>,
@@ -1382,17 +1382,39 @@ fn apply_frame_colors(
     project: &mut ProjectV2,
     next_q0rg_id: &mut u16,
     warnings: &mut Vec<String>,
-) -> Result<(), ImportError> {
+) -> Result<q0s_format::v2::LayerFx, ImportError> {
     let neutral = PlacementFx::default();
     if layer.frames.iter().all(|frame| frame.color_fx == neutral) {
-        return Ok(());
+        return Ok(Default::default());
+    }
+    // A constant frame blend belongs to the whole composed layer, not to
+    // its individual placements. Blank keys don't affect the result.
+    let mut painted = layer
+        .frames
+        .iter()
+        .filter(|frame| !frame.elements.is_empty());
+    if let Some(first) = painted.next() {
+        let blend = PlacementFx {
+            blend_mode: first.color_fx.blend_mode,
+            ..neutral
+        };
+        if blend.blend_mode != BlendMode::Normal
+            && first.color_fx == blend
+            && painted.all(|frame| frame.color_fx == first.color_fx)
+        {
+            return Ok(q0s_format::v2::LayerFx {
+                filters: blend,
+                outline: None,
+            });
+        }
     }
     let direct = layer.frames.iter().all(|frame| {
         let elements: Vec<_> = placements
             .iter()
             .filter(|placement| placement.frame == frame.index)
             .collect();
-        (elements.len() <= 1 || frame.color_fx.opacity == 1.0)
+        (elements.len() <= 1
+            || (frame.color_fx.opacity == 1.0 && frame.color_fx.blend_mode == BlendMode::Normal))
             && elements.iter().all(|placement| {
                 PlacementFx {
                     q0rg_playback: neutral.q0rg_playback,
@@ -1411,6 +1433,7 @@ fn apply_frame_colors(
                 if frame.color_fx != neutral {
                     placement.fx.opacity = frame.color_fx.opacity;
                     placement.fx.tint = frame.color_fx.tint;
+                    placement.fx.blend_mode = frame.color_fx.blend_mode;
                 }
             }
         }
@@ -1453,7 +1476,7 @@ fn apply_frame_colors(
             });
         }
     }
-    Ok(())
+    Ok(Default::default())
 }
 
 pub(crate) fn shape_assets(
@@ -2835,7 +2858,10 @@ fn raw_frame(reader: &Reader<&[u8]>, element: &BytesStart<'_>) -> Result<RawFram
         ease_intensity: parse_f32_attr(reader, element, b"tweenEasing", 0.0)?,
         custom_ease_points: Vec::new(),
         sound: crate::audio::RawSound::read(reader, element)?,
-        color_fx: PlacementFx::default(),
+        color_fx: PlacementFx {
+            blend_mode: read_blend_mode(reader, element)?.0,
+            ..PlacementFx::default()
+        },
         elements: Vec::new(),
     })
 }
@@ -3093,6 +3119,23 @@ pub(crate) fn decode_jpeg(bytes: &[u8]) -> Result<(u16, u16, Vec<u8>), ImportErr
     Ok((width, height, rgba))
 }
 
+fn read_blend_mode(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+) -> Result<(BlendMode, Option<String>), ImportError> {
+    let Some(mode) = attr(reader, element, b"blendMode")? else {
+        return Ok((BlendMode::Normal, None));
+    };
+    Ok(match mode.to_ascii_lowercase().as_str() {
+        "normal" | "layer" => (BlendMode::Normal, None),
+        "multiply" => (BlendMode::Multiply, None),
+        "screen" => (BlendMode::Screen, None),
+        "add" => (BlendMode::Add, None),
+        "overlay" => (BlendMode::Overlay, None),
+        other => (BlendMode::Normal, Some(other.to_string())),
+    })
+}
+
 fn raw_instance(
     reader: &Reader<&[u8]>,
     element: &BytesStart<'_>,
@@ -3117,17 +3160,7 @@ fn raw_instance(
         }
         _ => Q0rgPlaybackMode::Loop,
     };
-    let blend_name = attr(reader, element, b"blendMode")?
-        .unwrap_or_else(|| "normal".to_string())
-        .to_ascii_lowercase();
-    let (blend_mode, unsupported_blend_mode) = match blend_name.as_str() {
-        "normal" | "layer" => (BlendMode::Normal, None),
-        "multiply" => (BlendMode::Multiply, None),
-        "screen" => (BlendMode::Screen, None),
-        "add" => (BlendMode::Add, None),
-        "overlay" => (BlendMode::Overlay, None),
-        other => (BlendMode::Normal, Some(other.to_string())),
-    };
+    let (blend_mode, unsupported_blend_mode) = read_blend_mode(reader, element)?;
     Ok(RawSymbolInstance {
         library_item_name,
         affine: Affine::IDENTITY,
