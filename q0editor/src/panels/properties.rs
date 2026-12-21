@@ -10,6 +10,8 @@ use q0s_format::v2::{
 use crate::app::{Action, EditorApp};
 use crate::color_picker::PaintChange;
 
+mod brush_preview;
+
 /// The paint box for a tool's fill: its colour and gradient.
 fn tool_paint_box(
     ui: &mut Ui,
@@ -1790,86 +1792,8 @@ fn advanced_brush_library_card(ui: &mut Ui, entry: &BrushLibraryEntry, selected:
         rect.left_top() + egui::vec2(8.0, 25.0),
         rect.right_bottom() - egui::vec2(8.0, 6.0),
     );
-    paint_advanced_brush_preview(ui, preview_rect, entry.settings);
+    brush_preview::paint(ui, response.id, preview_rect, entry.settings);
     response.clicked()
-}
-
-fn paint_advanced_brush_preview(
-    ui: &Ui,
-    rect: egui::Rect,
-    settings: crate::advanced_brush::AdvancedBrushSettings,
-) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-
-    let mut preview_settings = settings;
-    preview_settings.size = (4.5 + settings.size.sqrt()).clamp(5.0, 12.0);
-    let mut time = 0.0f64;
-    let sample_count = 34usize;
-    let samples = (0..sample_count)
-        .map(|index| {
-            let t = index as f32 / (sample_count - 1) as f32;
-            let x = egui::lerp(rect.left()..=rect.right(), t);
-            let wave = (t * std::f32::consts::TAU * 1.15).sin() * rect.height() * 0.10;
-            let wobble = (t * std::f32::consts::TAU * 6.0).sin() * rect.height() * 0.035;
-            let y = rect.center().y + wave + wobble;
-            if index > 0 {
-                time += if t < 0.58 { 0.032 } else { 0.008 };
-            }
-            let pressure = 0.28 + 0.72 * (std::f32::consts::PI * t).sin().sqrt();
-            crate::advanced_brush::AdvancedBrushSample {
-                position: q0s_format::v2::Vec2::new(x, y),
-                pressure: Some(pressure),
-                time_seconds: time,
-            }
-        })
-        .collect::<Vec<_>>();
-    let stroke = crate::advanced_brush::AdvancedBrushStroke {
-        samples,
-        settings: preview_settings,
-    };
-    let dabs = crate::advanced_brush::advanced_dabs(&stroke);
-    let base = ui.visuals().strong_text_color();
-    let alpha = settings.color.a.max(96);
-    let ink = Color32::from_rgba_premultiplied(base.r(), base.g(), base.b(), alpha);
-
-    if settings.glow {
-        let halo = Color32::from_rgba_premultiplied(base.r(), base.g(), base.b(), 34);
-        let halo_scale = (1.4 + settings.glow_radius / settings.size.max(1.0) * 0.22).min(3.0);
-        for dab in &dabs {
-            paint_preview_dab(ui.painter(), *dab, halo, halo_scale);
-        }
-    }
-    for dab in dabs {
-        paint_preview_dab(ui.painter(), dab, ink, 1.0);
-    }
-}
-
-fn paint_preview_dab(
-    painter: &egui::Painter,
-    dab: crate::advanced_brush::AdvancedDab,
-    fill: Color32,
-    scale: f32,
-) {
-    let cos_a = dab.angle_radians.cos();
-    let sin_a = dab.angle_radians.sin();
-    let points = (0..12)
-        .map(|index| {
-            let phase = std::f32::consts::TAU * index as f32 / 12.0;
-            let local_x = phase.cos() * dab.major_radius * scale;
-            let local_y = phase.sin() * dab.minor_radius * scale;
-            egui::pos2(
-                dab.center.x + local_x * cos_a - local_y * sin_a,
-                dab.center.y + local_x * sin_a + local_y * cos_a,
-            )
-        })
-        .collect();
-    painter.add(egui::Shape::convex_polygon(
-        points,
-        fill,
-        egui::Stroke::NONE,
-    ));
 }
 
 fn update_brush_size_preview(

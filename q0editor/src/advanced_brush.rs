@@ -538,12 +538,14 @@ fn balanced_multi_union(mut parts: Vec<MultiPolygon<f64>>) -> MultiPolygon<f64> 
     parts.pop().unwrap_or_else(|| MultiPolygon(Vec::new()))
 }
 
-fn dabs_to_coverage(dabs: &[AdvancedDab]) -> MultiPolygon<f64> {
+/// The brush library uses the same swept nibs as the finished stroke, but
+/// only needs their outline, so it can skip the vector boolean union.
+pub(crate) fn dab_surfaces(dabs: &[AdvancedDab]) -> Vec<Polygon<f64>> {
     let Some(first) = dabs.first().copied() else {
-        return MultiPolygon(Vec::new());
+        return Vec::new();
     };
     if dabs.len() == 1 {
-        return MultiPolygon(vec![ellipse_polygon(first, 64)]);
+        return vec![ellipse_polygon(first, 64)];
     }
 
     let segments = if dabs.len() <= 8 { 48 } else { 28 };
@@ -563,6 +565,14 @@ fn dabs_to_coverage(dabs: &[AdvancedDab]) -> MultiPolygon<f64> {
             .convex_hull(),
         );
         previous_points = points;
+    }
+    surfaces
+}
+
+fn dabs_to_coverage(dabs: &[AdvancedDab]) -> MultiPolygon<f64> {
+    let surfaces = dab_surfaces(dabs);
+    if dabs.len() <= 1 {
+        return MultiPolygon(surfaces);
     }
     // Chunk heavily overlapping scribble bridges before merging in a balanced
     // tree so scribbling in place for thousands of samples collapses early
