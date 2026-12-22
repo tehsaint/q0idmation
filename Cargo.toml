@@ -4,11 +4,11 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-beta.7.2"
+version = "0.1.0-beta.7.3"
 edition = "2021"
-authors = ["q0s"]
+authors = ["tehhsaint, q0s, azenolite"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/q0s0id/q0idmation"
+repository = "https://github.com/tehhsaint/q0idmation"
 homepage = "https://q0id.com"
 
 [patch.crates-io]
