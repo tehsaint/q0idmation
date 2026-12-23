@@ -2973,6 +2973,16 @@ fn q0rg_playback_mode_name(mode: Q0rgPlaybackMode) -> &'static str {
     }
 }
 
+/// Legacy loops store zero even when the instance entered mid-cycle. Show
+/// the frame at the start of its track, not the one under the playhead.
+fn q0rg_first_frame(playback: Q0rgPlayback, start: u16, frame_count: u16) -> u16 {
+    if playback.uses_parent_clock() {
+        playback.resolve(start, start, frame_count)
+    } else {
+        playback.first_frame
+    }
+}
+
 fn set_q0rg_first_frame(playback: &mut Q0rgPlayback, first: u16, frame_count: u16) {
     let last = playback
         .last_frame
@@ -3083,7 +3093,13 @@ pub(crate) fn render_frame_picker(app: &mut EditorApp, ui: &mut Ui) {
     let (caption, selected_frame) = if single {
         ("Frame", fx.q0rg_playback.single_frame)
     } else {
-        ("First frame", fx.q0rg_playback.first_frame)
+        let first = q0rg_first_frame(fx.q0rg_playback, active.playback_start_frame, child_frames);
+        let caption = if fx.q0rg_playback.uses_parent_clock() && first != 0 {
+            "First frame (parent sync)"
+        } else {
+            "First frame"
+        };
+        (caption, first)
     };
     let selected_frame = selected_frame.min(child_frames - 1);
     crate::ui::section_header(ui, crate::graphics::display_q0rg_name(symbol));
@@ -3578,8 +3594,25 @@ fn placement_properties(
                     }
                     ui.end_row();
                 } else if fx.q0rg_playback.mode != Q0rgPlaybackMode::Manual {
+                    let mut first = q0rg_first_frame(
+                        fx.q0rg_playback, playback_start_frame, child_frames,
+                    ).saturating_add(1);
+                    if fx.q0rg_playback.uses_parent_clock() && first != 1 {
+                        ui.label("Parent sync").on_hover_text(
+                            "This symbol follows the parent timeline. Pick a first frame to give it its own timing.",
+                        );
+                        if ui.add_enabled(unlocked, egui::Button::new("Start at 1").small())
+                            .on_hover_text("Play from frame 1 starting here")
+                            .clicked()
+                        {
+                            set_q0rg_first_frame(&mut fx.q0rg_playback, 0, child_frames);
+                            first = 1;
+                            fx_dirty = true;
+                            wants_snapshot = true;
+                        }
+                        ui.end_row();
+                    }
                     ui.label("First frame");
-                    let mut first = fx.q0rg_playback.first_frame.saturating_add(1);
                     let response = ui.add(
                         egui::DragValue::new(&mut first)
                             .clamp_range(1..=u16::MAX)
@@ -3763,7 +3796,11 @@ fn placement_properties(
             .find(|q| q.q0rg_id == q0rg_id)
             .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
             .map(|l| l.placements.len());
-        let topology_changed = new_idx != placement_idx || placements_before != placements_after;
+        // Playback settings also split/join continuous tracks. Rebuild their
+        // cached origins even when the edit landed on an existing key.
+        let topology_changed = new_idx != placement_idx
+            || placements_before != placements_after
+            || active.fx.q0rg_playback != fx.q0rg_playback;
         store_rotation_pivot(
             app,
             PlacementRef {
@@ -4804,6 +4841,84 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn legacy_loop_reports_its_actual_start_and_can_restart_from_one() {
+        let mut app = EditorApp::default();
+        app.state.project.q0rgs[0].frame_count = 618;
+        let mut child = app.state.project.q0rgs[0].clone();
+        child.q0rg_id = 24;
+        child.name = "Symbol 24".into();
+        child.frame_count = 31;
+        app.state.project.q0rgs.push(child);
+        app.session.current_tool = Tool::Select;
+        app.session.current_frame = 603;
+        app.place_library_item_at(
+            crate::state::LibraryItem::Q0rg(24),
+            q0s_format::v2::Vec2::new(10.0, 10.0),
+        );
+        // Reproduce a placement saved before new drops had their own clock.
+        let placement = &mut app.state.project.q0rgs[0].layers[0].placements[0];
+        placement.fx.q0rg_playback = Q0rgPlayback::default();
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.settings.theme.apply(&ctx);
+        let draw = |app: &mut EditorApp, events, picker: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 1300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if picker {
+                        render_frame_picker(app, ui);
+                    } else {
+                        render(app, ui);
+                    }
+                });
+            })
+        };
+        let label = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains(text) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let original = app.state.project.clone();
+        // Scrubbing a held frame must not change which first frame is selected.
+        app.session.current_frame = 606;
+        let picker = draw(&mut app, vec![], true);
+        assert!(label(&picker, "First frame (parent sync) 15 / 31").is_some());
+        app.session.current_frame = 603;
+        draw(&mut app, vec![], false);
+        let panel = draw(&mut app, vec![], false);
+        assert!(label(&panel, "15 / 31").is_some());
+        let pos = label(&panel, "Start at 1").unwrap();
+        assert!(app.state.project == original);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), click], false);
+        }
+        let panel = draw(&mut app, vec![], false);
+        assert!(label(&panel, "Start at 1").is_none());
+        assert!(label(&panel, "1 / 31").is_some());
+        let picker = draw(&mut app, vec![], true);
+        assert!(label(&picker, "First frame 1 / 31").is_some());
+        app.handle(&ctx, Action::Undo);
+        assert!(app.state.project == original);
     }
 
     #[test]

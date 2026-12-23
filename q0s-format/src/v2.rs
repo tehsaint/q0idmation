@@ -1270,6 +1270,12 @@ impl Q0rgPlayback {
         self.first_frame == 0 && self.last_frame.is_none()
     }
 
+    /// Only a completely unconfigured legacy loop follows the parent clock.
+    /// Older files can also have authored ranges without the clock flag.
+    pub fn uses_parent_clock(self) -> bool {
+        self == Self::default()
+    }
+
     pub fn resolve(self, parent_frame: u16, placement_frame: u16, frame_count: u16) -> u16 {
         if frame_count == 0 {
             return 0;
@@ -1279,7 +1285,7 @@ impl Q0rgPlayback {
         // behavior for the all-default value so loading an old project cannot
         // silently retime its existing symbols. Any authored playback/range
         // setting switches to placement-relative time below.
-        if self == Self::default() {
+        if self.uses_parent_clock() {
             return parent_frame % frame_count;
         }
         let max_frame = frame_count - 1;
@@ -1498,6 +1504,14 @@ impl Default for PlacementFx {
 }
 
 impl PlacementFx {
+    /// New symbol instances start when placed, even if the symbol only has
+    /// one frame today. The serialized default keeps old projects in sync.
+    pub fn for_new_placement(target: Target) -> Self {
+        let mut fx = Self::default();
+        fx.q0rg_playback.placement_relative = matches!(target, Target::Q0rg(_));
+        fx
+    }
+
     pub fn is_identity(self) -> bool {
         let blur_identity = self
             .blur
@@ -9761,7 +9775,12 @@ mod compatibility_tests {
 
     #[test]
     fn q0rg_playback_modes_resolve_ranges_and_keep_legacy_default_clock() {
+        assert!(Q0rgPlayback::default().uses_parent_clock());
         assert_eq!(Q0rgPlayback::default().resolve(7, 5, 4), 3);
+        let fresh = PlacementFx::for_new_placement(Target::Q0rg(2)).q0rg_playback;
+        assert!(!fresh.uses_parent_clock());
+        assert_eq!(fresh.resolve(7, 5, 4), 2);
+        assert_eq!(PlacementFx::for_new_placement(Target::Asset(2)), PlacementFx::default());
 
         let looped = Q0rgPlayback {
             mode: Q0rgPlaybackMode::Loop,
@@ -9771,6 +9790,7 @@ mod compatibility_tests {
             last_frame: Some(3),
             single_frame: 0,
         };
+        assert!(!looped.uses_parent_clock());
         assert_eq!(looped.resolve(5, 5, 5), 1);
         assert_eq!(looped.resolve(6, 5, 5), 2);
         assert_eq!(looped.resolve(7, 5, 5), 3);

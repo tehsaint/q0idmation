@@ -2811,7 +2811,7 @@ pub fn q0rgify_frames(
     last_frame: u16,
     new_q0rg_name: String,
 ) -> Result<Q0rgifyResult, &'static str> {
-    use q0s_format::v2::{Placement, PlacementFx, Q0rg, Q0rgPlayback, Target, Transform2D, Vec2};
+    use q0s_format::v2::{Placement, PlacementFx, Q0rg, Target, Transform2D, Vec2};
 
     if layer_ids_bottom_to_top.is_empty() {
         return Err("select at least one non-folder layer");
@@ -3174,26 +3174,20 @@ pub fn q0rgify_frames(
             clear_frame_range(layer, first_frame, last_frame, false);
             if layer_id == anchor_layer_id {
                 layer.extend_timeline_through(last_frame);
-                let fx = PlacementFx {
-                    q0rg_playback: Q0rgPlayback {
-                        placement_relative: true,
-                        ..Q0rgPlayback::default()
-                    },
-                    ..PlacementFx::default()
-                };
+                let target = Target::Q0rg(new_q0rg_id);
                 placed_idx = layer.placements.len();
                 layer.push_placement(Placement {
                     pivot: None,
                     instance_id: 0,
                     frame: first_frame,
-                    target: Target::Q0rg(new_q0rg_id),
+                    target,
                     transform: Transform2D {
                         tx: registration.0,
                         ty: registration.1,
                         ..Transform2D::IDENTITY
                     },
                     tween: Tween::None,
-                    fx,
+                    fx: PlacementFx::for_new_placement(target),
                 });
                 if let Some(pf) = post_frame {
                     let eff_len = layer

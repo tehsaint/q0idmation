@@ -9250,6 +9250,7 @@ impl EditorApp {
             .find(|layer| layer.layer_id == anchor.layer_id)
             .unwrap();
         let placement_idx = layer.placements.len().saturating_sub(trailing_placements);
+        let target = Target::Q0rg(new_q0rg_id);
         layer.extend_timeline_through(frame);
         layer.placements.insert(
             placement_idx,
@@ -9257,14 +9258,14 @@ impl EditorApp {
                 pivot: None,
                 instance_id: 0,
                 frame,
-                target: Target::Q0rg(new_q0rg_id),
+                target,
                 transform: Transform2D {
                     tx: registration.0,
                     ty: registration.1,
                     ..Transform2D::IDENTITY
                 },
                 tween: Tween::None,
-                fx: Default::default(),
+                fx: q0s_format::v2::PlacementFx::for_new_placement(target),
             },
         );
         crate::selection_edit::move_symbol_content(
@@ -11864,7 +11865,7 @@ impl EditorApp {
                 target,
                 transform,
                 tween: Tween::None,
-                fx: Default::default(),
+                fx: q0s_format::v2::PlacementFx::for_new_placement(target),
             });
             self.state.mark_dirty();
             self.session.selection = Selection::Placement {
@@ -17961,6 +17962,7 @@ mod tests {
         assert_eq!(placed.len(), 129);
         let target = Target::Q0rg(project.q0rgs[1].q0rg_id);
         assert!(placed.iter().all(|p| p.target == target));
+        assert!(placed.iter().all(|p| p.fx.q0rg_playback.placement_relative));
         let ids: std::collections::HashSet<_> = placed.iter().map(|p| p.instance_id).collect();
         assert_eq!(ids.len(), placed.len());
         assert_eq!(placed[0].transform, Transform2D::IDENTITY);
@@ -22937,6 +22939,41 @@ mod tests {
         // Single undo restores both deleted library items and their stage placements.
         app.handle(&Context::default(), Action::Undo);
         assert_eq!(app.state.project, before);
+    }
+
+    #[test]
+    fn late_library_drop_starts_at_one_and_keeps_playing_across_transform_keys() {
+        let mut app = EditorApp::default();
+        app.state.project.q0rgs[0].frame_count = 618;
+        let mut child = app.state.project.q0rgs[0].clone();
+        child.q0rg_id = 24;
+        child.name = "Symbol 24".into();
+        child.frame_count = 31;
+        app.state.project.q0rgs.push(child);
+
+        app.place_library_item_on_timeline(LibraryItem::Q0rg(24), 1, 603);
+        let keys =
+            crate::tools::materialize_layer_keyframe_for_edit(&mut app.state.project, 1, 1, 610)
+                .unwrap();
+        app.state.project.q0rgs[0].layers[0].placements[keys[&0]].transform.tx += 5.0;
+        let bytes = q0s_format::v2::write_packed(&app.state.project).unwrap();
+        let project = q0s_format::v2::parse(&bytes).unwrap();
+        let layer = &project.q0rgs[0].layers[0];
+        for frame in 603..618 {
+            let active = q0s_format::raster::active_placement_states_at(layer, frame);
+            assert_eq!(active.len(), 1);
+            let start = active[0].playback_start_frame;
+            assert_eq!(start, 603);
+            assert_eq!(
+                active[0].fx.q0rg_playback.resolve(frame, start, 31),
+                frame - 603
+            );
+        }
+
+        app.session.current_frame = 617;
+        app.enter_q0rg_in_place(24, 1, keys[&0]);
+        assert_eq!(app.session.current_q0rg_id, 24);
+        assert_eq!(app.session.current_frame, 14);
     }
 
     #[test]

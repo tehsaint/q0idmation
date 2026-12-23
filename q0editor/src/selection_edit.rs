@@ -734,6 +734,11 @@ pub(crate) fn paste_validated_payload_with_depth(
     for (index, source) in payload.placements.iter().enumerate() {
         let mut placement = source.clone();
         if let Target::Q0rg(target_q0rg_id) = placement.target {
+            // Pasting artwork creates a new instance. Only upgrade the old
+            // implicit parent clock, preserving any authored playback range.
+            if placement.fx.q0rg_playback.uses_parent_clock() {
+                placement.fx.q0rg_playback.placement_relative = true;
+            }
             if crate::graphics::is_group_id(project, target_q0rg_id) {
                 let fresh_id = if let Some(&mapped) = cloned_groups.get(&target_q0rg_id) {
                     mapped
@@ -1992,6 +1997,7 @@ mod tests {
             let Target::Q0rg(sym_id) = outer.target else {
                 panic!("{label}: expected Q0rg target");
             };
+            assert!(outer.fx.q0rg_playback.placement_relative);
             let sym = app
                 .state
                 .project
