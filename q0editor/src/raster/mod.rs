@@ -200,6 +200,7 @@ struct ActiveStroke {
 pub struct RasterSession {
     pub tool: Option<RasterTool>,
     stroke: Option<ActiveStroke>,
+    hover_direction: engine::NibDirection,
     /// Where the last stroke ended, for Shift-click lines.
     last_end: Option<(u16, u16, u16, f32, f32)>,
     pub selection: select::SelectionState,
@@ -215,6 +216,7 @@ impl RasterSession {
     pub fn leave(&mut self) {
         self.tool = None;
         self.stroke = None;
+        self.hover_direction = Default::default();
     }
 
     pub fn active(&self) -> bool {
@@ -290,6 +292,7 @@ pub fn pick_tool(app: &mut EditorApp, tool: RasterTool) {
     }
     if app.session.raster.tool != Some(tool) {
         select::let_go(app);
+        app.session.raster.hover_direction = Default::default();
     }
     app.plugins.active_tool = None;
     app.session.tools3d.leave();
@@ -745,17 +748,38 @@ fn paint(
     let Some(family) = tool.family() else {
         return;
     };
-    let (pressed, released, shift, time, moves) = ctx.input(|input| {
-        let moves: Vec<Pos2> = input
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                Event::PointerMoved(pos) => Some(*pos),
-                _ => None,
-            })
-            .collect();
+    let starting = app.session.raster.stroke.is_none();
+    let (pressed, origin, released, shift, time, moves) = ctx.input(|input| {
+        // One frame may contain hover, press and the first bend. Only the
+        // positions between press and release belong to the stroke.
+        let mut origin = input.pointer.press_origin();
+        let mut moves = Vec::new();
+        for event in &input.events {
+            match *event {
+                Event::PointerMoved(pos) => moves.push(pos),
+                Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pos,
+                    pressed,
+                    ..
+                } => {
+                    if !pressed {
+                        if moves.last() != Some(&pos) {
+                            moves.push(pos);
+                        }
+                        break;
+                    }
+                    if starting {
+                        origin = Some(pos);
+                        moves.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
         (
             input.pointer.primary_pressed(),
+            origin,
             input.pointer.primary_released() || !input.pointer.primary_down(),
             input.modifiers.shift,
             input.time,
@@ -763,7 +787,7 @@ fn paint(
         )
     });
     let force = pressure(ctx);
-    if app.session.raster.stroke.is_none() {
+    if starting {
         let panning = app.session.viewport.panning || app.session.viewport.hand_active;
         let pressed_on_stage = (pressed
             && (response.hovered() || response.is_pointer_button_down_on()))
@@ -771,8 +795,7 @@ fn paint(
         if !pressed_on_stage || panning {
             return;
         }
-        let Some(pointer) = ctx
-            .input(|input| input.pointer.press_origin())
+        let Some(pointer) = origin
             .or_else(|| response.interact_pointer_pos())
             .or_else(|| response.hover_pos())
         else {
@@ -826,12 +849,13 @@ fn paint(
             return;
         };
         let first = line_from.unwrap_or(start);
-        let mut stroke = engine::Stroke::begin(
+        let mut stroke = engine::Stroke::begin_at_angle(
             settings,
             rgb(color),
             pixels_per_screen,
             drawing,
             engine::Sample::new(first.0, first.1, force, time),
+            app.session.raster.hover_direction.angle(),
         );
         if line_from.is_some() {
             stroke.add(drawing, engine::Sample::new(start.0, start.1, force, time));
@@ -843,7 +867,7 @@ fn paint(
         });
         app.state.mark_artwork_dirty();
         ctx.request_repaint();
-        if !released {
+        if !released && moves.is_empty() {
             return;
         }
     }
@@ -870,6 +894,7 @@ fn paint(
     }
     if released {
         let end = active.stroke.nib();
+        app.session.raster.hover_direction = active.stroke.direction();
         let changed = active.stroke.finish(drawing);
         if let Some((x, y)) = end {
             app.session.raster.last_end =

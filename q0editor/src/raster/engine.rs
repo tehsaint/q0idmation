@@ -172,6 +172,10 @@ impl Default for BrushSettings {
 pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=600.0;
 
 impl BrushSettings {
+    pub(super) fn bristle_count(&self) -> usize {
+        5 + (self.density * 27.0) as usize
+    }
+
     /// The same brush with every number brought into range.
     pub fn sanitized(mut self) -> Self {
         let unit = |v: f32| {
@@ -265,9 +269,91 @@ struct Dab {
     seed: u64,
 }
 
+/// A nib has an axis, not a front and back. Retracing the line should
+/// keep that axis instead of swinging the tip through half a revolution.
+#[derive(Clone, Copy, Default)]
+pub(super) struct NibDirection {
+    last: Option<(f32, f32)>,
+    tangent: (f32, f32),
+    angle: Option<f32>,
+    initial: f32,
+}
+
+impl NibDirection {
+    pub(super) fn angle(&self) -> f32 {
+        self.angle.unwrap_or(self.initial)
+    }
+
+    pub(super) fn follow(&mut self, at: (f32, f32), diameter: f32, pixels_per_screen: f32) {
+        let Some((x, y)) = self.last else {
+            self.last = Some(at);
+            return;
+        };
+        let (dx, dy) = (at.0 - x, at.1 - y);
+        let distance = dx.hypot(dy);
+        // Read the first direction from a short chord, not one noisy event.
+        if distance < 1e-5
+            || (self.angle.is_none() && distance < (diameter * 0.15).min(3.0 * pixels_per_screen))
+        {
+            return;
+        }
+        self.last = Some(at);
+        // Filter the local tangent over distance travelled. Slow subpixel
+        // moves still contribute, and a pause never rotates the brush.
+        let reach = (diameter * 0.10).max(1.5 * pixels_per_screen);
+        let weight = -(-distance / reach).exp_m1();
+        let previous = self.angle();
+        let (tx, ty) = &mut self.tangent;
+        *tx += (dx / distance - *tx) * weight;
+        *ty += (dy / distance - *ty) * weight;
+        if self.angle.is_some() && tx.hypot(*ty) < 0.08 {
+            return;
+        }
+        let turn = ty.atan2(*tx) - previous;
+        let shortest = (turn + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::PI)
+            - std::f32::consts::FRAC_PI_2;
+        let gain = if self.angle.is_none() { 1.0 } else { weight };
+        self.angle = Some(previous + shortest * gain);
+    }
+}
+
+/// The inside of a continuous stroke needs the nib's width across the path.
+/// Using its entire length there makes the ends of a flat tip fan out around
+/// corners. Keep the same projected width with a shorter overlapping ellipse.
+/// Taps, end caps, fixed tips and deliberately separated stamps stay full size.
+#[derive(Clone, Copy)]
+struct Sweep {
+    radius_scale: f32,
+    roundness: f32,
+}
+
+impl Sweep {
+    fn for_brush(s: BrushSettings) -> Option<Self> {
+        if !s.follow
+            || s.tip != Tip::Round
+            || s.scatter > 0.0
+            || s.angle_jitter > 0.0
+            || matches!(s.blend, Blend::Smudge | Blend::Blur)
+        {
+            return None;
+        }
+        let roundness = 0.75 * (1.0 - smooth_range(0.18, 0.35, s.spacing));
+        if s.roundness >= roundness {
+            return None;
+        }
+        let (sin, cos) = s.angle.to_radians().sin_cos();
+        let width = |aspect| sin.hypot(aspect * cos);
+        Some(Self {
+            radius_scale: width(s.roundness) / width(roundness),
+            roundness,
+        })
+    }
+}
+
 /// One stroke in progress.
 pub struct Stroke {
     settings: BrushSettings,
+    sweep: Option<Sweep>,
     /// Straight colour, 0..=255.
     color: [f32; 3],
     /// Drawing pixels per screen pixel: the stabilizer's reach is in screen
@@ -285,7 +371,7 @@ pub struct Stroke {
     /// Distance left to the next dab.
     gap: f32,
     length: f32,
-    heading: f32,
+    direction: NibDirection,
     rng: u64,
     /// Hairs across a bristle nib: offset across (-1..=1), thickness, ink.
     hairs: Vec<(f32, f32, f32)>,
@@ -325,11 +411,24 @@ impl Stroke {
         drawing: &mut RasterAsset,
         sample: Sample,
     ) -> Self {
+        Self::begin_at_angle(settings, color, pixels_per_screen, drawing, sample, 0.0)
+    }
+
+    /// Start a tap in the orientation shown under the pointer. The stroke
+    /// gets its own tangent as soon as there is enough motion to measure it.
+    pub(super) fn begin_at_angle(
+        settings: BrushSettings,
+        color: [u8; 3],
+        pixels_per_screen: f32,
+        drawing: &mut RasterAsset,
+        sample: Sample,
+        initial: f32,
+    ) -> Self {
         let settings = settings.sanitized();
         let seed = (sample.time.to_bits() ^ 0x9e37_79b9_7f4a_7c15) | 1;
         let mut rng = seed;
         let hairs = if settings.tip == Tip::Bristles {
-            let count = 5 + (settings.density * 27.0) as usize;
+            let count = settings.bristle_count();
             (0..count)
                 .map(|i| {
                     let across = (i as f32 + 0.5) / count as f32 * 2.0 - 1.0;
@@ -344,6 +443,7 @@ impl Stroke {
         };
         let mut stroke = Self {
             settings,
+            sweep: Sweep::for_brush(settings),
             color: color.map(f32::from),
             pixels_per_screen: if pixels_per_screen.is_finite() && pixels_per_screen > 0.0 {
                 pixels_per_screen
@@ -362,7 +462,10 @@ impl Stroke {
             pressure: pressure_of(&sample),
             gap: 0.0,
             length: 0.0,
-            heading: 0.0,
+            direction: NibDirection {
+                initial: if settings.follow { initial } else { 0.0 },
+                ..Default::default()
+            },
             rng,
             hairs,
             carry: Vec::new(),
@@ -396,6 +499,10 @@ impl Stroke {
     /// Where the nib is now.
     pub fn nib(&self) -> Option<(f32, f32)> {
         self.nib
+    }
+
+    pub(super) fn direction(&self) -> NibDirection {
+        self.direction
     }
 
     /// The pointer moved to `sample`.
@@ -432,6 +539,15 @@ impl Stroke {
     /// empty tiles are dropped.
     pub fn finish(mut self, drawing: &mut RasterAsset) -> bool {
         self.follow_pointer(drawing, true);
+        if self.settings.follow && self.direction.angle.is_none() && self.length > 0.0 {
+            // A very short stroke may end before we have a full initial chord.
+            self.turn_nib(self.pointer, 0.0);
+        }
+        if self.sweep.is_some() && self.settings.taper == 0.0 {
+            if let Some(&last) = self.dabs.last().filter(|dab| dab.along > 0.0) {
+                self.stamp_nib(last.x, last.y, last, last.radius, last.alpha, None);
+            }
+        }
         self.taper_end(drawing);
         self.flush(drawing);
         let touched: Vec<(i16, i16)> = self.mask.keys().copied().collect();
@@ -472,18 +588,6 @@ impl Stroke {
         if distance < 1e-4 {
             return;
         }
-        if distance > 0.5 {
-            let heading = dy.atan2(dx);
-            // Turn the nib smoothly, not dab by dab.
-            let mut turn = heading - self.heading;
-            while turn > std::f32::consts::PI {
-                turn -= std::f32::consts::TAU;
-            }
-            while turn < -std::f32::consts::PI {
-                turn += std::f32::consts::TAU;
-            }
-            self.heading += turn * if self.dabs.len() <= 1 { 1.0 } else { 0.5 };
-        }
         // `gap` is how far along the next dab still is.
         let start = self.length;
         let mut travelled = 0.0;
@@ -506,7 +610,8 @@ impl Stroke {
             Blend::Smudge | Blend::Blur => self.settings.spacing.min(0.15),
             _ => self.settings.spacing,
         };
-        (diameter * spacing).max(0.35)
+        let scale = self.sweep.map_or(1.0, |sweep| sweep.radius_scale);
+        (diameter * spacing * scale).max(0.35)
     }
 
     fn current_radius(&self) -> f32 {
@@ -520,9 +625,36 @@ impl Stroke {
         radius.max(0.25)
     }
 
+    fn turn_nib(&mut self, at: (f32, f32), diameter: f32) {
+        let initial = self.direction.angle.is_none();
+        self.direction.follow(at, diameter, self.pixels_per_screen);
+        if !initial || self.direction.angle.is_none() || self.dabs.is_empty() {
+            return;
+        }
+        // A tap is visible immediately. Replace it when we know which way
+        // the stroke starts, retaining the original pressure and random seed.
+        let turn = self.direction.angle() - self.direction.initial;
+        if turn.sin().abs() < 1e-4
+            || (self.settings.roundness == 1.0 && self.settings.tip != Tip::Bristles)
+        {
+            return;
+        }
+        for (&key, mask) in &mut self.mask {
+            mask.fill(0.0);
+            self.dirty.insert(key);
+        }
+        for i in 0..self.dabs.len() {
+            self.dabs[i].angle += turn;
+            self.stamp(self.dabs[i], None);
+        }
+    }
+
     fn place_dab(&mut self, drawing: &mut RasterAsset, x: f32, y: f32) {
         let s = self.settings;
         let mut radius = self.current_radius();
+        if s.follow {
+            self.turn_nib((x, y), radius * 2.0);
+        }
         if s.size_jitter > 0.0 {
             radius *= 1.0 - s.size_jitter * next_random(&mut self.rng) * 0.8;
         }
@@ -537,10 +669,7 @@ impl Stroke {
         if s.flow_jitter > 0.0 {
             alpha *= 1.0 - s.flow_jitter * next_random(&mut self.rng);
         }
-        let mut angle = s.angle.to_radians();
-        if s.follow {
-            angle += self.heading;
-        }
+        let mut angle = s.angle.to_radians() + self.direction.angle();
         if s.angle_jitter > 0.0 {
             angle += (next_random(&mut self.rng) - 0.5) * s.angle_jitter * std::f32::consts::PI;
         }
@@ -558,9 +687,37 @@ impl Stroke {
             Blend::Smudge => self.smudge_dab(drawing, dab),
             Blend::Blur => self.blur_dab(drawing, dab),
             _ => {
+                if s.tip == Tip::Bristles && s.follow && s.angle_jitter == 0.0 && s.scatter == 0.0 {
+                    self.bridge_bristles(dab);
+                }
                 self.stamp(dab, None);
                 self.dabs.push(dab);
             }
+        }
+    }
+
+    /// At a bend the outer hairs travel farther than the centre of the tip.
+    /// Sample that arc at the chosen spacing and keep it for taper replay.
+    fn bridge_bristles(&mut self, dab: Dab) {
+        let Some(previous) = self.dabs.last().copied() else {
+            return;
+        };
+        let turn = dab.angle - previous.angle;
+        let steps = ((turn.abs() * dab.radius / self.step()).ceil() as usize).min(16);
+        for i in 1..steps {
+            let t = i as f32 / steps as f32;
+            let lerp = |a: f32, b: f32| a + (b - a) * t;
+            let between = Dab {
+                x: lerp(previous.x, dab.x),
+                y: lerp(previous.y, dab.y),
+                angle: previous.angle + turn * t,
+                radius: lerp(previous.radius, dab.radius),
+                alpha: lerp(previous.alpha, dab.alpha),
+                along: lerp(previous.along, dab.along),
+                ..dab
+            };
+            self.stamp(between, None);
+            self.dabs.push(between);
         }
     }
 
@@ -568,7 +725,14 @@ impl Stroke {
     fn stamp(&mut self, dab: Dab, only: Option<&HashSet<(i16, i16)>>) {
         let s = self.settings;
         match s.tip {
-            Tip::Round => self.stamp_nib(dab.x, dab.y, dab, dab.radius, dab.alpha, only),
+            Tip::Round => {
+                let mut dab = dab;
+                if let Some(sweep) = self.sweep.filter(|_| dab.along > 0.0) {
+                    dab.radius *= sweep.radius_scale;
+                    dab.roundness = sweep.roundness;
+                }
+                self.stamp_nib(dab.x, dab.y, dab, dab.radius, dab.alpha, only);
+            }
             Tip::Bristles => {
                 let (sin, cos) = (dab.angle + std::f32::consts::FRAC_PI_2).sin_cos();
                 let hairs = std::mem::take(&mut self.hairs);
@@ -591,6 +755,7 @@ impl Stroke {
             }
             Tip::Spray => {
                 let mut rng = dab.seed;
+                let (sin, cos) = dab.angle.sin_cos();
                 let drops = 4 + (dab.radius * dab.radius * 0.05 * (0.2 + s.density * 1.8)) as usize;
                 let drop = (s.size * 0.012).clamp(0.45, 3.0);
                 for _ in 0..drops.min(600) {
@@ -598,9 +763,11 @@ impl Stroke {
                     // Thicker toward the middle, as a can sprays.
                     let reach = next_random(&mut rng).powf(0.8) * dab.radius;
                     let size = drop * (0.5 + next_random(&mut rng));
+                    let dx = angle.cos() * reach;
+                    let dy = angle.sin() * reach * dab.roundness;
                     self.stamp_nib(
-                        dab.x + angle.cos() * reach,
-                        dab.y + angle.sin() * reach * dab.roundness,
+                        dab.x + dx * cos - dy * sin,
+                        dab.y + dx * sin + dy * cos,
                         Dab {
                             roundness: 1.0,
                             ..dab
@@ -844,10 +1011,12 @@ impl Stroke {
         (x0, y0, (r * 2 + 1) as usize)
     }
 
-    fn coverage(&self, dab: &Dab, px: i32, py: i32) -> f32 {
+    fn coverage(&self, dab: &Dab, (sin, cos): (f32, f32), px: i32, py: i32) -> f32 {
         let dx = px as f32 + 0.5 - dab.x;
         let dy = py as f32 + 0.5 - dab.y;
-        let d = (dx * dx + dy * dy).sqrt() / dab.radius.max(0.5);
+        let u = dx * cos + dy * sin;
+        let v = (-dx * sin + dy * cos) / dab.roundness;
+        let d = (u * u + v * v).sqrt() / dab.radius.max(0.5);
         if d >= 1.0 {
             return 0.0;
         }
@@ -857,6 +1026,7 @@ impl Stroke {
 
     fn smudge_dab(&mut self, drawing: &mut RasterAsset, dab: Dab) {
         let (x0, y0, side) = Self::nib_box(&dab);
+        let rotation = dab.angle.sin_cos();
         let strength = self.settings.strength * dab.alpha.max(0.05);
         if self.carry_side != side || self.carry.is_empty() {
             // Pick up what is under the first dab.
@@ -872,7 +1042,7 @@ impl Stroke {
         for j in 0..side {
             for i in 0..side {
                 let (px, py) = (x0 + i as i32, y0 + j as i32);
-                let f = self.coverage(&dab, px, py) * strength;
+                let f = self.coverage(&dab, rotation, px, py) * strength;
                 if f <= 0.0 {
                     continue;
                 }
@@ -891,6 +1061,7 @@ impl Stroke {
 
     fn blur_dab(&mut self, drawing: &mut RasterAsset, dab: Dab) {
         let (x0, y0, side) = Self::nib_box(&dab);
+        let rotation = dab.angle.sin_cos();
         let strength = self.settings.strength * dab.alpha.max(0.05);
         // Read the box with a margin first, so the blur reads the old pixels.
         let margin = 2;
@@ -906,7 +1077,7 @@ impl Stroke {
         for j in 0..side {
             for i in 0..side {
                 let (px, py) = (x0 + i as i32, y0 + j as i32);
-                let f = self.coverage(&dab, px, py) * strength;
+                let f = self.coverage(&dab, rotation, px, py) * strength;
                 if f <= 0.0 {
                     continue;
                 }
@@ -1140,6 +1311,123 @@ mod tests {
             pressure_size: 0.0,
             ..BrushSettings::default()
         }
+    }
+
+    #[test]
+    fn a_flat_following_nib_turns_the_same_on_long_and_subpixel_moves() {
+        let settings = BrushSettings {
+            follow: true,
+            roundness: 0.25,
+            spacing: 0.09375,
+            ..hard(32.0)
+        };
+        let corner = |steps: usize| {
+            let mut drawing = RasterAsset::new(1);
+            let mut stroke = Stroke::begin(
+                settings,
+                [0; 3],
+                1.0,
+                &mut drawing,
+                Sample::new(32.0, 20.0, None, 0.0),
+            );
+            for i in 1..=steps {
+                let distance = 80.0 * i as f32 / steps as f32;
+                stroke.add(&mut drawing, Sample::new(32.0, 20.0 + distance, None, 0.0));
+            }
+            for i in 1..=steps {
+                let distance = 80.0 * i as f32 / steps as f32;
+                stroke.add(&mut drawing, Sample::new(32.0 + distance, 100.0, None, 0.0));
+            }
+            assert!(stroke
+                .dabs
+                .windows(2)
+                .all(|pair| (pair[1].angle - pair[0].angle).abs() < 0.4));
+            assert!(stroke.direction().angle().sin().abs() < 0.01);
+            stroke.finish(&mut drawing);
+            drawing
+        };
+        let fast = corner(1);
+        let slow = corner(320);
+        for y in 0..120 {
+            for x in 0..132 {
+                assert_eq!(fast.pixel(x, y), slow.pixel(x, y), "at ({x}, {y})");
+            }
+        }
+        assert_eq!(slow.pixel(42, 20)[3], 0, "first dab stuck out sideways");
+        assert_eq!(slow.pixel(32, 60)[3], 255);
+        assert_eq!(slow.pixel(65, 100)[3], 255);
+        assert_eq!(slow.pixel(32, 110)[3], 0, "a spike below the bend");
+        assert_eq!(slow.pixel(22, 100)[3], 0, "a spike outside the bend");
+    }
+
+    #[test]
+    fn retracing_a_stroke_keeps_the_nib_axis_and_its_angle_offset() {
+        let mut drawing = RasterAsset::new(1);
+        for follow in [false, true] {
+            let settings = BrushSettings {
+                follow,
+                angle: 25.0,
+                roundness: 0.2,
+                ..hard(24.0)
+            };
+            let point = |y| Sample::new(50.0, y, None, 0.0);
+            let mut stroke = Stroke::begin(settings, [0; 3], 1.0, &mut drawing, point(20.0));
+            stroke.add(&mut drawing, point(90.0));
+            stroke.add(&mut drawing, point(20.0));
+            let expected = (if follow { 115.0_f32 } else { 25.0_f32 }).to_radians();
+            assert!(stroke
+                .dabs
+                .iter()
+                .all(|dab| (dab.angle - expected).sin().abs() < 0.001));
+        }
+    }
+
+    #[test]
+    fn outer_bristles_keep_their_spacing_around_a_corner() {
+        let mut drawing = RasterAsset::new(1);
+        let settings = BrushSettings {
+            tip: Tip::Bristles,
+            follow: true,
+            spacing: 0.04,
+            ..hard(32.0)
+        };
+        let mut stroke = Stroke::begin(
+            settings,
+            [0; 3],
+            1.0,
+            &mut drawing,
+            Sample::new(20.0, 20.0, None, 0.0),
+        );
+        stroke.add(&mut drawing, Sample::new(100.0, 20.0, None, 0.0));
+        stroke.add(&mut drawing, Sample::new(100.0, 100.0, None, 0.0));
+        for pair in stroke.dabs.windows(2) {
+            let arc = pair[1].radius * (pair[1].angle - pair[0].angle).abs();
+            assert!(arc <= stroke.step() + 1e-4);
+        }
+    }
+
+    #[test]
+    fn flat_spray_and_filter_tips_respect_the_angle() {
+        let mut drawing = RasterAsset::new(1);
+        let settings = BrushSettings {
+            tip: Tip::Spray,
+            roundness: 0.12,
+            angle: 90.0,
+            ..hard(80.0)
+        };
+        let stroke = Stroke::begin(
+            settings,
+            [0; 3],
+            1.0,
+            &mut drawing,
+            Sample::new(50.0, 50.0, None, 0.0),
+        );
+        let dab = &stroke.dabs[0];
+        let rotation = dab.angle.sin_cos();
+        assert_eq!(stroke.coverage(dab, rotation, 70, 50), 0.0);
+        assert_eq!(stroke.coverage(dab, rotation, 50, 70), 1.0);
+        assert!((10..30).any(|y| (44..56).any(|x| drawing.pixel(x, y)[3] > 0)));
+        assert!((10..90).all(|y| (10..40).all(|x| drawing.pixel(x, y)[3] == 0)));
     }
 
     #[test]

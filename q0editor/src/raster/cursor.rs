@@ -4,9 +4,10 @@
 //! colour it paints. While a stabilized stroke lags behind, a rope runs
 //! from the pointer to the nib.
 
-use egui::{Color32, Context, Painter, Pos2, Shape, Stroke};
+use egui::{Color32, Context, Painter, Pos2, Shape, Stroke, Vec2};
+use q0s_format::transform::Affine;
 
-use super::engine::{Blend, BrushSettings};
+use super::engine::{Blend, BrushSettings, Tip};
 use super::RasterTool;
 use crate::cursors::CursorKind;
 
@@ -14,13 +15,49 @@ use crate::cursors::CursorKind;
 /// tip says where a fine nib is.
 const SMALLEST_RING: f32 = 3.0;
 
+/// Project both local axes so mirrored, rotated and stretched drawings
+/// show the same tip as the pixels being painted.
+pub(super) struct Nib {
+    center: Pos2,
+    major: Vec2,
+    minor: Vec2,
+}
+
+impl Nib {
+    pub(super) fn new(
+        center: Pos2,
+        settings: &BrushSettings,
+        direction: f32,
+        to_screen: Affine,
+    ) -> Self {
+        let mut angle = settings.angle.to_radians() + direction;
+        let mut aspect = settings.roundness;
+        if settings.tip == Tip::Bristles {
+            // The row of hairs runs across the stroke.
+            angle += std::f32::consts::FRAC_PI_2;
+            aspect = 1.6 / settings.bristle_count() as f32;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let axis = |x, y| {
+            egui::vec2(
+                to_screen.a11 * x + to_screen.a12 * y,
+                to_screen.a21 * x + to_screen.a22 * y,
+            ) * (settings.size * 0.5)
+        };
+        Self {
+            center,
+            major: axis(cos, sin),
+            minor: axis(-sin, cos) * aspect,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn nib(
+pub(super) fn nib(
     ctx: &Context,
     painter: &Painter,
-    nib: Pos2,
+    outline: Nib,
     pointer: Pos2,
-    radius: f32,
     settings: &BrushSettings,
     tool: RasterTool,
     paintable: bool,
@@ -36,6 +73,8 @@ pub(crate) fn nib(
         _ => CursorKind::RasterBrush,
     };
     crate::cursors::request(ctx, kind);
+    let nib = outline.center;
+    let radius = outline.major.length().max(outline.minor.length());
     if nib.distance(pointer) > 1.0 {
         // The stabilizer's rope.
         painter.line_segment(
@@ -51,13 +90,10 @@ pub(crate) fn nib(
         Blend::Erase => Color32::from_rgb(230, 80, 80),
         _ => color.unwrap_or(Color32::WHITE),
     };
-    let angle = settings.angle.to_radians();
     let points: Vec<Pos2> = (0..48)
         .map(|i| {
             let t = i as f32 / 48.0 * std::f32::consts::TAU;
-            let (x, y) = (t.cos() * radius, t.sin() * radius * settings.roundness);
-            let (sin, cos) = angle.sin_cos();
-            nib + egui::vec2(x * cos - y * sin, x * sin + y * cos)
+            nib + outline.major * t.cos() + outline.minor * t.sin()
         })
         .collect();
     // Dark under light: shows on any colour.

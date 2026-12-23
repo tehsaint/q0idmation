@@ -78,6 +78,78 @@ fn a_raster_layer_turns_the_raster_tools_on() {
 }
 
 #[test]
+fn nib_ring_follows_hover_and_the_painted_path_even_when_press_and_turn_share_a_frame() {
+    use egui::{pos2, Event::PointerMoved, Rect};
+    let (mut app, ctx) = raster_app();
+    app.session.stroke_none = false;
+    app.settings.raster.set_settings(
+        Family::Paint,
+        BrushSettings {
+            size: 24.0,
+            roundness: 0.25,
+            follow: true,
+            ..Default::default()
+        },
+    );
+    let rect = Rect::from_min_max(Pos2::ZERO, pos2(320.0, 240.0));
+    let view = StageView {
+        origin: Pos2::ZERO,
+        scale: 1.0,
+        stage_rect: rect,
+        edit_transform: Affine::IDENTITY,
+    };
+    let frame = |app: &mut EditorApp, events| {
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response =
+                        ui.interact(rect, ui.id().with("canvas"), egui::Sense::click_and_drag());
+                    handle(app, &response, &view, ctx);
+                    stage::draw_overlay(app, &response, ui.painter(), &view);
+                });
+            },
+        );
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.closed && path.points.len() == 48 => {
+                Some(path.points[0] - path.points[24])
+            }
+            _ => None,
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    let start = pos2(60.0, 70.0);
+    let bend = pos2(170.0, 70.0);
+    let end = pos2(170.0, 170.0);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![PointerMoved(pos2(60.0, 25.0))]);
+    let hover = frame(&mut app, vec![PointerMoved(start)]).unwrap();
+    assert!(hover.y.abs() > 23.9);
+    let vertical = frame(
+        &mut app,
+        vec![button(start, true), PointerMoved(bend), PointerMoved(end)],
+    )
+    .unwrap();
+    assert!(vertical.y.abs() > 23.9);
+    let horizontal = frame(&mut app, vec![PointerMoved(pos2(255.0, 170.0))]).unwrap();
+    assert!(horizontal.x.abs() > 23.9);
+    frame(&mut app, vec![button(pos2(255.0, 170.0), false)]);
+    let canvas = find_canvas(&app).unwrap().unwrap();
+    let drawing = raster_ref(&app.state.project, canvas.asset_id).unwrap();
+    assert!(drawing.pixel(110, 70)[3] > 0 && drawing.pixel(170, 120)[3] > 0);
+    assert_eq!(drawing.pixel(110, 115)[3], 0);
+}
+
+#[test]
 fn picking_a_2d_tool_leaves_the_raster_tools() {
     let (mut app, ctx) = raster_app();
     app.handle(&ctx, Action::SelectTool(crate::state::Tool::Select));
