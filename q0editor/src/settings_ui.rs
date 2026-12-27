@@ -896,7 +896,7 @@ fn cursors(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
         changed |= toggle_row(
             ui,
             "Animation",
-            "Pointers play when they appear, when you press and as you move, then rest, so an idle editor draws nothing extra. Off, they hold still.",
+            "Pointers react to clicks and movement. Critters and Retro also animate at rest. Turn this off for still pointers.",
             &mut prefs.animated,
         );
         ui.add_enabled_ui(prefs.animated, |ui| {
@@ -976,9 +976,10 @@ fn cursor_rows(
     let mut changed = false;
     for &kind in kinds {
         let mut on = prefs.state_on(kind);
-        let (_, flipped) = row(ui, kind.label(), kind.hint(), |ui| {
-            let switch = crate::ui::toggle_switch(ui, &mut on).on_hover_text(kind.hint());
-            crate::cursors::preview(ui, kind, prefs, theme).on_hover_text(kind.hint());
+        let hint = prefs.pointer_hint(kind);
+        let (_, flipped) = row(ui, kind.label(), hint, |ui| {
+            let switch = crate::ui::toggle_switch(ui, &mut on).on_hover_text(hint);
+            crate::cursors::preview(ui, kind, prefs, theme).on_hover_text(hint);
             switch.changed()
         });
         if flipped {

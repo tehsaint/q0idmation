@@ -6,9 +6,8 @@
 //! - **Retro**: every pointer is pixel art, hard edged and outlined, in a
 //!   ramp of the accent colour. It moves in steps, a few frames a second,
 //!   and the main arrow's edge glows in a cycle.
-//! - **Critters**: the pointers are alive. The arrow is a round little
-//!   thing with a face, tools wear googly eyes that jiggle behind every
-//!   move, everyone blinks, and left alone for a while they doze off.
+//! - **Critters**: springy little creatures with their own silhouettes,
+//!   gestures and naps, drawn in `critters/`.
 //! - **Your own**: pixel pointers drawn in the cursor maker (`own.rs`);
 //!   the ones not drawn yet are the standard ones.
 
@@ -54,7 +53,7 @@ impl CursorPack {
             Self::Standard => "The editor's own pointers: springy, they lean into moves and settle.",
             Self::Studio => "Calm and precise, like a painting program: fine crosshairs with the tool beside them, thin outlines, no sway.",
             Self::Retro => "Old-school pixel art: hard edges, a heavy outline, a few frames a second, and a glowing arrow.",
-            Self::Critters => "Alive: a round little pointer with a face, googly eyes on the tools, blinks and naps. Keeps moving while you rest, a few redraws a second.",
+            Self::Critters => "A tiny crew of animals for your tools. They wobble, play and take naps when you stop moving.",
             Self::Own => "The pixel pointers you draw below. The ones you have not drawn are the standard ones.",
         }
     }
@@ -104,31 +103,6 @@ pub(super) fn pixels_per_point() -> f32 {
 pub(super) fn snap(point: Pos2) -> Pos2 {
     let ppp = pixels_per_point();
     pos2((point.x * ppp).round() / ppp, (point.y * ppp).round() / ppp)
-}
-
-/// One drawing pass with its shadow, at `line` points of outline per unit
-/// of scale.
-fn canvas_pass(
-    shapes: &mut Vec<Shape>,
-    at: Pos2,
-    scale: f32,
-    xf: Xf,
-    pal: Palette,
-    line: f32,
-    draw: impl Fn(&mut Canvas),
-) {
-    if pal.shadow.a() > 0 {
-        let mut shadow = Canvas::new(at + vec2(0.5, 1.4) * scale, scale, pal, true);
-        shadow.xf = xf;
-        shadow.line = (line * scale).max(0.75);
-        draw(&mut shadow);
-        shapes.extend(shadow.shapes);
-    }
-    let mut canvas = Canvas::new(at, scale, pal, false);
-    canvas.xf = xf;
-    canvas.line = (line * scale).max(0.75);
-    draw(&mut canvas);
-    shapes.extend(canvas.shapes);
 }
 
 // ---------------------------------------------------------------------------
@@ -596,263 +570,6 @@ pub(super) fn paint_cells(
     shapes.push(Shape::mesh(mesh));
 }
 
-// ---------------------------------------------------------------------------
-// Critters
-
-/// A gentle hash of a number into 0..1, for blink times.
-fn jitter(n: u32) -> f32 {
-    let x = n.wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
-    (x >> 8) as f32 / (1u32 << 24) as f32
-}
-
-/// How shut the eyes are now, 0 open to 1 shut: a blink every few seconds,
-/// asleep after a long rest.
-fn lids(m: &Motion, seed: u32) -> f32 {
-    if m.still > 9.0 {
-        return 1.0;
-    }
-    let period = 3.4 + jitter(seed) * 1.6;
-    let t = (m.now + jitter(seed + 7) * period).rem_euclid(period);
-    let blink = if t < 0.14 { (PI * t / 0.14).sin() } else { 0.0 };
-    // Droopy just before nodding off.
-    let drowsy = ((m.still - 6.5) / 2.5).clamp(0.0, 1.0) * 0.6;
-    blink.max(drowsy)
-}
-
-/// Where the pupils look: behind fast moves (they lag, as googly eyes
-/// do), and around when idle.
-fn gaze(m: &Motion, seed: u32) -> Vec2 {
-    let trail = -m.lean * 0.0016;
-    let wander = if m.still > 1.5 {
-        let t = m.now * 0.6 + jitter(seed) * 10.0;
-        vec2((t * 1.3).sin(), (t * 0.9).cos() * 0.6) * 0.6
-    } else {
-        Vec2::ZERO
-    };
-    let look = trail + wander;
-    if look.length() > 1.0 {
-        look.normalized()
-    } else {
-        look
-    }
-}
-
-/// A pair of eyes, centred on `centre`, `size` across each.
-fn eyes(c: &mut Canvas, centre: Vec2, size: f32, m: &Motion, seed: u32, googly: bool, bias: Vec2) {
-    let lids = lids(m, seed);
-    let mut look = gaze(m, seed) + bias;
-    if look.length() > 1.0 {
-        look = look.normalized();
-    }
-    let happy = m.held && m.pressed < 0.6;
-    let fill = c.pal.fill;
-    let outline = c.pal.outline;
-    for side in [-1.0, 1.0] {
-        let at = centre + vec2(side * size * 0.62, 0.0);
-        let r = size * 0.5;
-        if happy {
-            // ^ ^
-            c.lines(&[(
-                &[
-                    at + vec2(-r * 0.7, r * 0.2),
-                    at + vec2(0.0, -r * 0.5),
-                    at + vec2(r * 0.7, r * 0.2),
-                ],
-                size * 0.22,
-                outline,
-            )]);
-            continue;
-        }
-        if lids > 0.85 {
-            c.lines(&[(
-                &[at + vec2(-r * 0.7, 0.0), at + vec2(r * 0.7, 0.0)],
-                size * 0.2,
-                outline,
-            )]);
-            continue;
-        }
-        if googly {
-            c.dot(at, r, fill);
-        } else {
-            c.spot(at, r * 0.95, fill);
-        }
-        let pupil = at + look * r * 0.45;
-        c.spot(pupil, r * 0.48, outline);
-        c.spot(pupil + vec2(-r * 0.16, -r * 0.16), r * 0.14, fill);
-        if lids > 0.05 {
-            // The lid comes down over the top of the eye.
-            let lid = arc(at, r * 1.02, r * 1.02 * lids * 2.0, PI, TAU, 10);
-            c.flat(&lid, c.pal.accent);
-        }
-    }
-}
-
-/// Zs drifting up from a sleeping critter.
-fn snooze(c: &mut Canvas, from: Vec2, m: &Motion) {
-    if m.still <= 9.0 {
-        return;
-    }
-    let outline = c.pal.outline;
-    for i in 0..2 {
-        let t = (m.now * 0.55 + i as f32 * 0.5).rem_euclid(1.0);
-        let size = 2.0 + 1.6 * t;
-        let at = from + vec2(3.0 * t + i as f32 * 2.5, -7.0 * t);
-        let colour = outline.gamma_multiply(1.0 - t);
-        c.hairline(
-            &[
-                at,
-                at + vec2(size, 0.0),
-                at + vec2(0.0, size),
-                at + vec2(size, size),
-            ],
-            0.9,
-            colour,
-        );
-    }
-}
-
-pub(super) fn critters(
-    shapes: &mut Vec<Shape>,
-    kind: CursorKind,
-    at: Pos2,
-    (scale, deform): (f32, Xf),
-    pal: Palette,
-    m: &Motion,
-) {
-    let seed = u32::from(kind_index(kind));
-    match kind {
-        CursorKind::Arrow | CursorKind::Subselect | CursorKind::Link => {
-            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {
-                blob(c, kind, m, seed)
-            });
-        }
-        CursorKind::Crosshair | CursorKind::Snap => {
-            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| peeper(c, m, seed));
-        }
-        CursorKind::Grab | CursorKind::Grabbing => {
-            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {
-                paw(c, kind == CursorKind::Grabbing, m)
-            });
-        }
-        CursorKind::ScreenPick => {
-            // Keep the sampling centre completely clear so reading the pixel at
-            // the hotspot never hits the critter's own eyes; perch them on the
-            // loupe handle instead.
-            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {
-                draw(c, kind, m);
-                let centre = vec2(12.2, 12.2);
-                eyes(c, centre, 2.6, m, seed, true, vec2(-0.5, -0.5));
-                snooze(c, centre + vec2(3.5, -2.5), m);
-            });
-        }
-        _ => {
-            // The standard drawing, alive: googly eyes stuck on it.
-            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {
-                draw(c, kind, m);
-                let centre = kind.preview_center() + vec2(0.0, -1.0);
-                eyes(c, centre, 3.4, m, seed, true, Vec2::ZERO);
-                snooze(c, centre + vec2(4.0, -4.0), m);
-            });
-        }
-    }
-}
-
-/// The arrow as a soft teardrop. Its sharp tip is the hotspot, so it
-/// points as precisely as an arrow; its round end holds the eyes. The round
-/// end trails moves like jelly, swells as it breathes, squashes toward the
-/// tip on a press, hops over buttons and dozes when left alone.
-fn blob(c: &mut Canvas, kind: CursorKind, m: &Motion, seed: u32) {
-    let breathe = 1.0 + 0.05 * (m.now * 2.1).sin() * if m.still > 9.0 { 1.5 } else { 1.0 };
-    let press = m.press().max(0.0);
-    let hop = if kind == CursorKind::Link {
-        -(m.now * 7.0).sin().abs() * 1.4
-    } else {
-        0.0
-    };
-    // Jelly: the round end lags behind the pointer's moves.
-    let mut trail = -m.lean * 0.0035;
-    if trail.length() > 3.2 {
-        trail = trail.normalized() * 3.2;
-    }
-    let centre = v(6.4, 7.6) * (1.0 - 0.16 * press) + trail + v(0.0, hop);
-    let radius = 5.4 * breathe * (1.0 + 0.1 * press);
-    let distance = centre.length().max(radius + 0.5);
-    // Round the far side of the end, from one tangent to the tip to the
-    // other.
-    let toward_tip = (-centre.y).atan2(-centre.x);
-    let spread = (radius / distance).clamp(-1.0, 1.0).acos();
-    let mut body = vec![Vec2::ZERO];
-    body.extend(arc(
-        centre,
-        radius,
-        radius,
-        toward_tip + spread,
-        toward_tip + TAU - spread,
-        26,
-    ));
-    let fill = c.pal.fill;
-    let accent = c.pal.accent;
-    let colour = if kind == CursorKind::Subselect {
-        fill
-    } else {
-        accent
-    };
-    c.body(&body, colour);
-    // A sheen along the upper rim.
-    let sheen = arc(centre, radius * 0.7, radius * 0.7, PI * 1.08, PI * 1.42, 6);
-    c.hairline(&sheen, 1.0, mix(colour, Color32::WHITE, 0.55));
-    // The eyes watch what it points at, and look about when it rests.
-    let size = if kind == CursorKind::Link { 2.7 } else { 2.35 };
-    let at_tip = -centre / distance * 0.55;
-    eyes(c, centre + v(0.0, -0.4), size, m, seed, false, at_tip);
-    snooze(c, centre + v(radius * 0.5, -radius), m);
-}
-
-/// A crosshair that is one big eye, its pupil on the hotspot's side of
-/// things: it peers about when idle and blinks.
-fn peeper(c: &mut Canvas, m: &Motion, seed: u32) {
-    let fill = c.pal.fill;
-    let accent = c.pal.accent;
-    let outline = c.pal.outline;
-    let r = 5.4;
-    for direction in [v(1.0, 0.0), v(-1.0, 0.0), v(0.0, 1.0), v(0.0, -1.0)] {
-        c.line(&[direction * (r + 1.0), direction * (r + 3.6)], 1.0, fill);
-    }
-    let sclera = arc(
-        Vec2::ZERO,
-        r,
-        r * (1.0 - lids(m, seed) * 0.92),
-        0.0,
-        TAU,
-        24,
-    );
-    c.body(&sclera, fill);
-    if lids(m, seed) < 0.85 {
-        let look = gaze(m, seed) * 1.8;
-        c.spot(look, 2.4, accent);
-        c.spot(look, 1.2, outline);
-        c.spot(look + v(-0.6, -0.6), 0.45, fill);
-    }
-    snooze(c, v(5.0, -6.0), m);
-}
-
-/// A paw: a pad and four beans; it curls when it holds something.
-fn paw(c: &mut Canvas, holding: bool, m: &Motion) {
-    let fill = c.pal.fill;
-    let accent = c.pal.accent;
-    let curl = if holding { 0.55 } else { 0.0 } + 0.1 * m.press().max(0.0);
-    let pad = arc(v(0.0, 2.2), 4.6, 3.8 * (1.0 - curl * 0.3), 0.0, TAU, 20);
-    c.body(&pad, fill);
-    c.spot(v(0.0, 2.6), 2.2, mix(accent, fill, 0.35));
-    for (i, x) in [-4.6, -1.6, 1.6, 4.6].into_iter().enumerate() {
-        let lift = if i == 0 || i == 3 { 1.6 } else { 0.0 };
-        let wiggle = (m.now * 3.0 + i as f32).sin() * 0.3 * if m.still > 1.0 { 1.0 } else { 0.0 };
-        let toe = v(x * (1.0 - curl * 0.35), -3.6 + lift + curl * 3.0 + wiggle);
-        c.dot(toe, 1.5, fill);
-        c.spot(toe + v(0.0, 0.2), 0.8, mix(accent, fill, 0.35));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,30 +604,6 @@ mod tests {
             assert_eq!(cell.a(), 255);
             assert!(colours.contains(cell), "{cell:?}");
         }
-    }
-
-    #[test]
-    fn critters_blink_and_sleep() {
-        let awake = Motion {
-            still: 0.0,
-            now: 10.0,
-            ..Motion::REST
-        };
-        let asleep = Motion {
-            still: 20.0,
-            ..awake
-        };
-        assert!(lids(&awake, 3) < 1.0);
-        assert_eq!(lids(&asleep, 3), 1.0);
-        // Over a few seconds, every critter blinks at least once.
-        let blinked = (0..400).any(|i| {
-            let m = Motion {
-                now: i as f32 * 0.02,
-                ..awake
-            };
-            lids(&m, 3) > 0.5
-        });
-        assert!(blinked);
     }
 
     #[test]

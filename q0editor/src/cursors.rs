@@ -7,9 +7,9 @@
 //!
 //! Motion is driven by events: a pointer plays when it appears, when the
 //! button goes down or comes up, and while the mouse moves, then rests. An
-//! idle editor draws no extra frames for its cursor. Each state moves in its
-//! own way (the pen dips, the bucket pours, the crosshair locks on); a few
-//! hold still because precision reads better that way.
+//! idle editor needs extra frames only for Retro and Critters. Each state
+//! moves in its own way (the pen dips, the bucket pours, the crosshair locks
+//! on). A few hold still because precision reads better that way.
 //!
 //! Also here: a number field dragged into the window's edge carries on from
 //! the opposite edge, as in Blender. That moves the system cursor, which only
@@ -25,6 +25,7 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
+mod critters;
 pub mod own;
 pub mod packs;
 mod studio;
@@ -432,6 +433,14 @@ impl Default for CursorSettings {
 impl CursorSettings {
     pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.75..=1.75;
 
+    pub(crate) fn pointer_hint(&self, kind: CursorKind) -> &'static str {
+        if self.pack == CursorPack::Critters {
+            critters::preview::hint(kind)
+        } else {
+            kind.hint()
+        }
+    }
+
     /// Whether `kind` is drawn by the editor.
     pub(crate) fn shows(&self, kind: CursorKind) -> bool {
         self.custom && self.state_on(kind)
@@ -559,7 +568,7 @@ struct Motion {
     sample: Option<Color32>,
     /// Seconds on a clock that keeps going: blinks and idle loops.
     now: f32,
-    /// Since the pointer last moved.
+    /// Since the pointer last moved, appeared or received a click.
     still: f32,
 }
 
@@ -575,7 +584,8 @@ impl Motion {
         drift: 0.0,
         sample: None,
         now: 0.0,
-        still: 100.0,
+        // Turning animation off leaves a neutral, awake pointer.
+        still: 0.0,
     };
 
     /// 0 at rest, 1 while the button is down; after release it springs back
@@ -1149,7 +1159,7 @@ fn paint(
         CursorPack::Studio => return studio::paint(shapes, kind, at, scale, pal, m),
         CursorPack::Retro => return packs::retro(shapes, kind, at, scale, pal, m),
         CursorPack::Critters => {
-            return packs::critters(shapes, kind, at, (scale, deform), pal, m);
+            return critters::paint(shapes, kind, at, (scale, deform), pal, m);
         }
         CursorPack::Own => {
             if let Some(cursor) = prefs.own.get(&own::key(kind)).filter(|c| c.is_valid()) {
@@ -2655,8 +2665,14 @@ impl CursorRuntime {
             request
         });
         let now = ctx.input(|i| i.time);
-        let (hover, primary_down) =
-            ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_down()));
+        let (hover, primary_down, left, right) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.primary_down(),
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+            )
+        });
 
         // Number fields keep their full-precision value in egui's memory
         // while they are dragged. That is how a drag is told to be one.
@@ -2679,12 +2695,18 @@ impl CursorRuntime {
             }
         }
 
-        if primary_down && !self.held {
+        if primary_down != self.held || left || right {
+            self.moved_at = now;
+        }
+        // A quick tap can arrive as a down/up pair in one frame. Critters
+        // still play both their click and release reactions in that case.
+        if (primary_down && !self.held) || (prefs.pack == CursorPack::Critters && left) {
             self.pressed_at = now;
             self.held = true;
             self.travel = 0.0;
             self.sweep = 0.0;
-        } else if !primary_down && self.held {
+        }
+        if !primary_down && self.held {
             self.released_at = now;
             self.held = false;
         }
@@ -2710,11 +2732,12 @@ impl CursorRuntime {
             self.previous = self.shown.map(|old| (old, now));
             self.shown = Some(kind);
             self.shown_since = now;
+            self.moved_at = now;
         }
         // Velocity from the position egui saw, which stays continuous
         // through a wrap.
         let seen = hover.unwrap_or(at);
-        self.follow(seen, now);
+        self.follow(seen, now, prefs.pack);
         // Running into the screen's edge: the system cursor stops dead there.
         // A wrapping number drag jumps away from it instead.
         match edge_normal(at, ctx.screen_rect()).filter(|_| !scrubbing) {
@@ -2767,12 +2790,6 @@ impl CursorRuntime {
         let mut shapes = Vec::new();
         let palette = Palette::from_theme(theme);
         if prefs.animated && prefs.pack.ripples() && ripples_on(kind) {
-            let (left, right) = ctx.input(|i| {
-                (
-                    i.pointer.button_pressed(egui::PointerButton::Primary),
-                    i.pointer.button_pressed(egui::PointerButton::Secondary),
-                )
-            });
             for (pressed, context) in [(left, false), (right, true)] {
                 if pressed {
                     self.ripples.push(Ripple {
@@ -2888,7 +2905,7 @@ impl CursorRuntime {
     }
 
     /// Track the pointer's velocity and the spring that follows it.
-    fn follow(&mut self, pos: Pos2, now: f64) {
+    fn follow(&mut self, pos: Pos2, now: f64, pack: CursorPack) {
         let Some((last, then)) = self.last.replace((pos, now)) else {
             return;
         };
@@ -2897,14 +2914,28 @@ impl CursorRuntime {
             return;
         }
         let moved = pos - last;
-        if moved.length() > 0.5 {
+        let distance = moved.length();
+        if distance > 0.5 {
             self.moved_at = now;
         }
+        // Large mouse deltas can advance a foot, wing or wheel several
+        // cycles in one frame. Limit only the animation stride. The spring
+        // below, edge impacts and the actual pointer see the full delta.
+        let stride = if pack == CursorPack::Critters {
+            distance.min(165.0 * dt).min(4.0)
+        } else {
+            distance
+        };
         if self.held {
-            self.travel = (self.travel + moved.length()) % 10_000.0;
-            self.sweep = (self.sweep + moved.x) % 10_000.0;
+            let dx = if stride < distance {
+                moved.x * (stride / distance)
+            } else {
+                moved.x
+            };
+            self.travel = (self.travel + stride) % 10_000.0;
+            self.sweep = (self.sweep + dx) % 10_000.0;
         }
-        self.drift = (self.drift + moved.length()) % 10_000.0;
+        self.drift = (self.drift + stride) % 10_000.0;
         let instant = moved / dt.max(1.0 / 240.0);
         self.velocity = lerp(self.velocity, instant, (dt * 20.0).min(1.0));
         if self.velocity.length() < 0.5 {
@@ -3094,13 +3125,20 @@ pub(crate) fn preview(
     let pal = Palette::from_theme(theme);
     let pal = if on { pal } else { pal.faded(0.35) };
     let time = ui.input(|i| i.time);
-    let motion = if prefs.animated && on {
-        Motion::demo(time)
+    let (kind, motion) = if prefs.pack == CursorPack::Critters {
+        critters::preview::stage(ui, &response, kind, time, prefs.animated && on)
+    } else if prefs.animated && on {
+        (kind, Motion::demo(time))
     } else {
-        Motion::REST
+        (kind, Motion::REST)
     };
     let scale = 1.05;
-    let at = rect.center() - kind.preview_center() * scale;
+    let center = if prefs.pack == CursorPack::Critters {
+        critters::preview_center(kind)
+    } else {
+        kind.preview_center()
+    };
+    let at = rect.center() - center * scale;
     let mut shapes = Vec::new();
     if ripples_on(kind) && motion.pressed < RIPPLE_SECS {
         let ripple = Ripple {
