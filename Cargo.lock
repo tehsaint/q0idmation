@@ -3745,6 +3745,7 @@ dependencies = [
  "flate2",
  "image",
  "rusty_h264",
+ "rusty_h264-encoder",
  "symphonia",
  "windows 0.58.0",
 ]

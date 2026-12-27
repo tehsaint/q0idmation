@@ -1565,7 +1565,8 @@ pub const fn h264_encoded_dimension(value: u32) -> u32 {
     } else {
         value.saturating_add(1)
     };
-    if even < 64 {
+    // The Windows MP4 path can encode small YUV 4:2:0 frames directly.
+    if !cfg!(windows) && even < 64 {
         64
     } else {
         even
@@ -1582,12 +1583,21 @@ fn pad_rgba_to_even(
     if width == encoded_width && height == encoded_height {
         return std::borrow::Cow::Borrowed(rgba);
     }
-    let mut output = vec![255_u8; encoded_width as usize * encoded_height as usize * 4];
+    let stride = encoded_width as usize * 4;
+    let mut output = vec![0_u8; stride * encoded_height as usize];
     for y in 0..height as usize {
         let source_start = y * width as usize * 4;
-        let target_start = y * encoded_width as usize * 4;
-        output[target_start..target_start + width as usize * 4]
-            .copy_from_slice(&rgba[source_start..source_start + width as usize * 4]);
+        let row = &mut output[y * stride..(y + 1) * stride];
+        let (image, padding) = row.split_at_mut(width as usize * 4);
+        image.copy_from_slice(&rgba[source_start..source_start + image.len()]);
+        // Replicate the edge so chroma subsampling doesn't bleed white
+        // into the last row or column of the artwork.
+        for pixel in padding.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&image[image.len() - 4..]);
+        }
+    }
+    for y in height as usize..encoded_height as usize {
+        output.copy_within((y - 1) * stride..y * stride, y * stride);
     }
     std::borrow::Cow::Owned(output)
 }
@@ -2557,6 +2567,42 @@ mod tests {
         );
         assert_eq!(parsed.decode_frame_rgba(1).unwrap().len(), 2 * 2 * 4);
         std::fs::remove_file(output).expect("cleanup q0v");
+    }
+
+    #[test]
+    fn mp4_padding_extends_the_edge_instead_of_adding_white_pixels() {
+        let pixels = [30, 60, 90, 255, 12, 24, 48, 255, 25, 50, 75, 255];
+        let padded = pad_rgba_to_even(&pixels, 3, 1, 4, 2);
+        assert_eq!(&padded[..12], &pixels);
+        assert_eq!(&padded[12..16], &pixels[8..]);
+        assert_eq!(&padded[16..], &padded[..16]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp4_tiny_stage_at_240_fps_keeps_the_requested_scale() {
+        let mut project = visual_project(12);
+        project.meta.stage_width = 17;
+        project.meta.stage_height = 10;
+        project.meta.fps = 240;
+        for (scale, width, height) in [(1.0, 18, 10), (6.6, 112, 66)] {
+            let output = unique_output("tiny-240").with_extension("mp4");
+            let mut state = Q0EncState::default();
+            state.open_for_project(&project, None);
+            state.select_format(ExportFormat::Mp4, None);
+            state.set_render_scale(&project, scale);
+            assert_eq!(h264_encoded_dimension(state.width), width);
+            assert_eq!(h264_encoded_dimension(state.height), height);
+            state.output_text = output.display().to_string();
+            state.enqueue(&project).unwrap();
+            state.start_queue();
+            wait_for_queue(&mut state);
+            let job = &state.queue[0];
+            assert!(matches!(job.state, JobState::Completed), "{:?}", job.state);
+            assert_eq!(job.completed_units, 12);
+            verify_mp4(&output).unwrap();
+            std::fs::remove_file(output).unwrap();
+        }
     }
 
     #[cfg(windows)]

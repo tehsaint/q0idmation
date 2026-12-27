@@ -113,7 +113,78 @@ impl Drop for MediaFoundationSession {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoBackend {
+    HardwarePreferred,
+    SystemSoftware,
+    BuiltIn,
+}
+
+// The Windows H.264 transforms can reject small frames at high frame rates
+// (e.g. 112x66 at 240 fps). In that case encode the original NV12 samples
+// ourselves and keep the same MP4 sink, AAC track and presentation clock.
+#[cfg(windows)]
+struct BuiltInAvc {
+    encoder: rusty_h264::Encoder,
+    image: rusty_h264::YuvFrame,
+}
+
+#[cfg(windows)]
+impl BuiltInAvc {
+    fn new(spec: Mp4Spec, media_type: &IMFMediaType) -> Result<Self, String> {
+        let (width, height) = (spec.width as usize, spec.height as usize);
+        // No B frames or lookahead: exactly one access unit per input frame.
+        let mut cfg = rusty_h264::EncoderConfig::baseline(width, height);
+        cfg.framerate = spec.fps as f32;
+        cfg.bitrate = spec.bitrate;
+        cfg.level_idc = eAVEncH264VLevel4_2.0 as u8;
+        let encoder = rusty_h264::Encoder::new(cfg)
+            .map_err(|e| format!("initialize built-in h.264 encoder: {e:?}"))?;
+
+        // Give the sink the same Annex B parameter sets as the encoder
+        // before BeginWriting, including cropping for non-macroblock sizes.
+        let mut header = Vec::new();
+        rusty_h264_encoder::Sps::from_config(encoder.config())
+            .to_nal()
+            .write_annex_b(&mut header);
+        rusty_h264_encoder::Pps::from_config(encoder.config())
+            .to_nal()
+            .write_annex_b(&mut header);
+        unsafe { media_type.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &header) }
+            .map_err(|e| format!("set h.264 sequence header: {e}"))?;
+        Ok(Self {
+            encoder,
+            image: rusty_h264::YuvFrame::black(width, height),
+        })
+    }
+
+    fn encode(&mut self, nv12: &[u8]) -> Result<Vec<u8>, String> {
+        let (luma, chroma) = nv12.split_at(self.image.y.len());
+        self.image.y.copy_from_slice(luma);
+        for ((u, v), uv) in self
+            .image
+            .u
+            .iter_mut()
+            .zip(&mut self.image.v)
+            .zip(chroma.chunks_exact(2))
+        {
+            *u = uv[0];
+            *v = uv[1];
+        }
+        let bytes = self
+            .encoder
+            .try_encode(&self.image)
+            .map_err(|e| format!("encode h.264 frame: {e:?}"))?;
+        if bytes.is_empty() {
+            return Err("built-in h.264 encoder produced no frame".into());
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(windows)]
 pub struct Mp4Encoder {
+    built_in: Option<Box<BuiltInAvc>>,
     writer: IMFSinkWriter,
     stream_index: u32,
     spec: Mp4Spec,
@@ -139,17 +210,19 @@ impl Mp4Encoder {
         if let Some(audio) = audio {
             audio.validate()?;
         }
-        // Allow installed hardware MFTs, but retain software support for
-        // machines/drivers that cannot encode this particular output format.
-        Self::create_with_hardware(path, spec, audio, true)
-            .or_else(|_| Self::create_with_hardware(path, spec, audio, false))
+        // Below the system encoder's minimum we can skip both failed opens.
+        if spec.width < 64 || spec.height < 64 {
+            return Self::create_with_backend(path, spec, audio, VideoBackend::BuiltIn);
+        }
+        Self::create_with_backend(path, spec, audio, VideoBackend::HardwarePreferred)
+            .or_else(|_| Self::create_with_backend(path, spec, audio, VideoBackend::SystemSoftware))
     }
 
-    fn create_with_hardware(
+    fn create_with_backend(
         path: &Path,
         spec: Mp4Spec,
         audio: Option<Mp4AudioSpec>,
-        hardware: bool,
+        backend: VideoBackend,
     ) -> Result<Self, String> {
         let session = MediaFoundationSession::start()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -160,7 +233,7 @@ impl Mp4Encoder {
         unsafe {
             attributes.SetUINT32(
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                u32::from(hardware),
+                u32::from(backend == VideoBackend::HardwarePreferred),
             )
         }
         .map_err(|error| format!("set mp4 hardware encoding: {error}"))?;
@@ -169,6 +242,11 @@ impl Mp4Encoder {
                 .map_err(|error| format!("create mp4 sink writer: {error}"))?
         };
 
+        let profile = if backend == VideoBackend::BuiltIn {
+            eAVEncH264VProfile_Base
+        } else {
+            eAVEncH264VProfile_Main
+        };
         let output_type = unsafe { MFCreateMediaType() }
             .map_err(|error| format!("create h.264 output type: {error}"))?;
         unsafe {
@@ -182,7 +260,7 @@ impl Mp4Encoder {
                 .SetUINT32(&MF_MT_AVG_BITRATE, spec.bitrate)
                 .map_err(|error| format!("set mp4 bitrate: {error}"))?;
             output_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
                 .map_err(|error| format!("set mp4 h.264 profile: {error}"))?;
             output_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -197,9 +275,61 @@ impl Mp4Encoder {
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_ratio(1, 1))
                 .map_err(|error| format!("set mp4 pixel aspect ratio: {error}"))?;
         }
+        let built_in = if backend == VideoBackend::BuiltIn {
+            Some(Box::new(BuiltInAvc::new(spec, &output_type)?))
+        } else {
+            None
+        };
         let stream_index = unsafe { writer.AddStream(&output_type) }
             .map_err(|error| format!("add h.264 stream: {error}"))?;
 
+        if built_in.is_some() {
+            unsafe { writer.SetInputMediaType(stream_index, &output_type, None::<&IMFAttributes>) }
+                .map_err(|error| format!("connect encoded h.264 to mp4: {error}"))?;
+        } else {
+            let (input_type, parameters) = Self::nv12_input(spec, audio.is_some())?;
+            let connected =
+                unsafe { writer.SetInputMediaType(stream_index, &input_type, parameters.as_ref()) };
+            if let Err(error) = connected {
+                if backend == VideoBackend::SystemSoftware && error.code() == MF_E_INVALIDMEDIATYPE
+                {
+                    // The failed writer owns the staging file. Release it before
+                    // reopening in passthrough mode, which never negotiates NV12.
+                    drop(writer);
+                    return Self::create_with_backend(path, spec, audio, VideoBackend::BuiltIn);
+                }
+                return Err(format!(
+                    "connect {}x{} at {} fps to h.264: {error}",
+                    spec.width, spec.height, spec.fps
+                ));
+            }
+        }
+        let audio = audio
+            .map(|spec| add_audio_stream(&writer, spec).map(|index| (index, spec)))
+            .transpose()?;
+        unsafe {
+            writer
+                .BeginWriting()
+                .map_err(|error| format!("begin mp4 writing: {error}"))?;
+        }
+
+        Ok(Self {
+            built_in,
+            writer,
+            stream_index,
+            spec,
+            frame_index: 0,
+            audio,
+            audio_samples_written: 0,
+            finalized: false,
+            _session: session,
+        })
+    }
+
+    fn nv12_input(
+        spec: Mp4Spec,
+        has_audio: bool,
+    ) -> Result<(IMFMediaType, Option<IMFAttributes>), String> {
         let input_type = unsafe { MFCreateMediaType() }
             .map_err(|error| format!("create nv12 input type: {error}"))?;
         unsafe {
@@ -237,7 +367,7 @@ impl Mp4Encoder {
             // Some hardware encoders default to B frames and shift video PTS
             // by one frame while AAC starts at zero. Disable reordering for
             // movies with audio so both presentation clocks really start at zero.
-            let video_parameters = if audio.is_some() {
+            let video_parameters = if has_audio {
                 let mut parameters = None;
                 MFCreateAttributes(&mut parameters, 1)
                     .map_err(|error| format!("create video encoder parameters: {error}"))?;
@@ -249,29 +379,8 @@ impl Mp4Encoder {
             } else {
                 None
             };
-            writer
-                .SetInputMediaType(stream_index, &input_type, video_parameters.as_ref())
-                .map_err(|error| format!("connect nv12 to h.264 encoder: {error}"))?;
+            Ok((input_type, video_parameters))
         }
-        let audio = audio
-            .map(|spec| add_audio_stream(&writer, spec).map(|index| (index, spec)))
-            .transpose()?;
-        unsafe {
-            writer
-                .BeginWriting()
-                .map_err(|error| format!("begin mp4 writing: {error}"))?;
-        }
-
-        Ok(Self {
-            writer,
-            stream_index,
-            spec,
-            frame_index: 0,
-            audio,
-            audio_samples_written: 0,
-            finalized: false,
-            _session: session,
-        })
     }
 
     pub fn write_rgba_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
@@ -285,7 +394,14 @@ impl Mp4Encoder {
         if nv12.len() as u64 != u64::from(self.spec.width) * u64::from(self.spec.height) * 3 / 2 {
             return Err("nv12 frame length does not match mp4 dimensions".to_string());
         }
-        let length = u32::try_from(nv12.len()).map_err(|_| "mp4 frame is too large".to_string())?;
+        let encoded = self
+            .built_in
+            .as_mut()
+            .map(|avc| avc.encode(nv12))
+            .transpose()?;
+        let payload = encoded.as_deref().unwrap_or(nv12);
+        let length =
+            u32::try_from(payload.len()).map_err(|_| "mp4 frame is too large".to_string())?;
         let buffer = unsafe { MFCreateMemoryBuffer(length) }
             .map_err(|error| format!("allocate mp4 sample buffer: {error}"))?;
         let mut destination = ptr::null_mut();
@@ -293,7 +409,7 @@ impl Mp4Encoder {
             buffer
                 .Lock(&mut destination, None, None)
                 .map_err(|error| format!("lock mp4 sample buffer: {error}"))?;
-            ptr::copy_nonoverlapping(nv12.as_ptr(), destination, nv12.len());
+            ptr::copy_nonoverlapping(payload.as_ptr(), destination, payload.len());
             buffer
                 .Unlock()
                 .map_err(|error| format!("unlock mp4 sample buffer: {error}"))?;
@@ -311,6 +427,11 @@ impl Mp4Encoder {
             .saturating_mul(MEDIA_TICKS_PER_SECOND)
             / u64::from(self.spec.fps);
         unsafe {
+            if encoded.is_some() && crate::h264::annex_b_is_idr(payload) {
+                sample
+                    .SetUINT32(&MFSampleExtension_CleanPoint, 1)
+                    .map_err(|error| format!("mark h.264 keyframe: {error}"))?;
+            }
             sample
                 .AddBuffer(&buffer)
                 .map_err(|error| format!("attach mp4 sample buffer: {error}"))?;
@@ -820,6 +941,37 @@ mod tests {
             .windows(4)
             .any(|window| window == b"ftyp"));
         std::fs::remove_file(path).expect("cleanup mp4");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn built_in_avc_muxes_small_video_with_aac() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("q0video-small-{}-{nonce}.mp4", std::process::id()));
+        let spec = Mp4Spec {
+            width: 18,
+            height: 10,
+            fps: 240,
+            bitrate: 8_000_000,
+        };
+        let mut encoder =
+            Mp4Encoder::create_with_audio(&path, spec, Some(Mp4AudioSpec::default())).unwrap();
+        assert!(encoder.built_in.is_some());
+        for i in 0..24 {
+            encoder
+                .write_rgba_frame(&[255, i * 10, 0, 255].repeat(18 * 10))
+                .unwrap();
+            encoder.write_audio_pcm_i16(&[0; 400]).unwrap();
+        }
+        encoder.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.windows(4).any(|tag| tag == b"avcC"));
+        assert!(bytes.windows(4).any(|tag| tag == b"mp4a"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
