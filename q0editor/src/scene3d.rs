@@ -634,7 +634,6 @@ fn selected_instance(app: &EditorApp) -> Option<u32> {
 
 /// The 3D part of a placement's properties. Edits `fx` like the other
 /// effect controls do; bone poses go straight to the timeline's pose keys.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn placement_3d_properties(
     app: &mut EditorApp,
     ui: &mut Ui,
@@ -643,8 +642,6 @@ pub(crate) fn placement_3d_properties(
     fx: &mut PlacementFx,
     current_frame: u16,
     playback_start_frame: u16,
-    fx_dirty: &mut bool,
-    wants_snapshot: &mut bool,
 ) {
     let dim = app.settings.theme.text_dim.to_color32();
     let model: Option<(u16, Arc<ModelData>)> = match target {
@@ -661,9 +658,9 @@ pub(crate) fn placement_3d_properties(
             }),
         Target::Q0rg(_) => None,
     };
-    ui.separator();
-    ui.horizontal(|ui| {
-        crate::ui::section_title(ui, "3D");
+    use crate::panels::properties::controls::{self as c, Mark};
+    ui.horizontal_wrapped(|ui| {
+        c::title(ui, Mark::Icon(crate::ui::Icon::Cube), "3D");
         if let Some((asset_id, _)) = &model {
             if ui.button("Edit model…").clicked() {
                 app.queue(crate::app::Action::EditModel(*asset_id));
@@ -677,115 +674,70 @@ pub(crate) fn placement_3d_properties(
             app.session.scene3d.open = true;
         }
     });
-    let note = |response: &egui::Response, fx_dirty: &mut bool, wants_snapshot: &mut bool| {
-        if response.drag_started()
-            || response.gained_focus()
-            || (response.changed() && !response.dragged())
-        {
-            *wants_snapshot = true;
-        }
-        if response.changed() {
-            *fx_dirty = true;
-        }
-    };
     if model.is_none() {
         let mut placed = fx.three.is_some();
-        let response = crate::ui::switch(ui, &mut placed, "Place in 3D").on_hover_text(
+        let response = c::switch(ui, "Place in 3D", &mut placed).on_hover_text(
             "Stand this drawing in 3D as a flat card: push it back, turn it, light it",
         );
         if response.changed() {
             fx.three = placed.then(Space3d::default);
-            *fx_dirty = true;
-            *wants_snapshot = true;
         }
     }
     if model.is_none() && fx.three.is_none() {
         return;
     }
     let mut space = fx.three.unwrap_or_default();
-    egui::Grid::new("placement_3d")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.label("Depth");
-            let response = ui.add(egui::DragValue::new(&mut space.z).speed(1.0).suffix(" px"));
-            note(&response, fx_dirty, wants_snapshot);
-            ui.end_row();
-            ui.label("Lean back");
-            let response = ui.add(
-                egui::DragValue::new(&mut space.tilt_x)
-                    .speed(0.5)
-                    .suffix("°"),
-            );
-            note(&response, fx_dirty, wants_snapshot);
-            ui.end_row();
-            ui.label("Turn");
-            let response = ui.add(
-                egui::DragValue::new(&mut space.tilt_y)
-                    .speed(0.5)
-                    .suffix("°"),
-            );
-            note(&response, fx_dirty, wants_snapshot);
-            ui.end_row();
-            ui.label("Lit");
-            let response = crate::ui::switch(ui, &mut space.lit, "by the 3D lights");
-            note(&response, fx_dirty, wants_snapshot);
-            ui.end_row();
-        });
+    c::row(ui, "Depth", |ui| {
+        c::number(
+            ui,
+            egui::DragValue::new(&mut space.z).speed(1.).suffix(" px"),
+        )
+    });
+    c::angle(ui, "Lean back", &mut space.tilt_x, false);
+    c::angle(ui, "Turn", &mut space.tilt_y, false);
+    c::switch(ui, "Lit by the 3D lights", &mut space.lit);
     if let Some((_, data)) = &model {
-        crate::ui::section_header(ui, "Animation");
-        egui::Grid::new("placement_3d_clip")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("Clip");
-                let name = |clip: u16| {
-                    if clip == NO_CLIP {
-                        "rest pose".to_string()
-                    } else {
-                        data.clips
-                            .get(usize::from(clip))
-                            .map_or("missing".into(), |c| c.name.clone())
+        c::header(ui, Mark::Icon(crate::ui::Icon::Play), "Animation");
+        c::row(ui, "Clip", |ui| {
+            let selected = if space.clip == NO_CLIP {
+                "Rest pose"
+            } else {
+                data.clips
+                    .get(usize::from(space.clip))
+                    .map_or("Missing", |c| c.name.as_str())
+            };
+            egui::ComboBox::from_id_source("placement_3d_clip_combo")
+                .width(ui.available_width())
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut space.clip, NO_CLIP, "Rest pose");
+                    for (i, clip) in data.clips.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut space.clip,
+                            i as u16,
+                            format!("{} ({:.2}s)", clip.name, clip.duration),
+                        );
                     }
-                };
-                egui::ComboBox::from_id_source("placement_3d_clip_combo")
-                    .selected_text(name(space.clip))
-                    .show_ui(ui, |ui| {
-                        let response = ui.selectable_value(&mut space.clip, NO_CLIP, "rest pose");
-                        note(&response, fx_dirty, wants_snapshot);
-                        for (i, clip) in data.clips.iter().enumerate() {
-                            let response = ui.selectable_value(
-                                &mut space.clip,
-                                i as u16,
-                                format!("{} ({:.2}s)", clip.name, clip.duration),
-                            );
-                            note(&response, fx_dirty, wants_snapshot);
-                        }
-                    });
-                ui.end_row();
-                if space.clip != NO_CLIP {
-                    ui.label("Start at");
-                    let response = ui.add(
-                        egui::DragValue::new(&mut space.clip_time)
-                            .speed(0.01)
-                            .suffix(" s"),
-                    );
-                    note(&response, fx_dirty, wants_snapshot);
-                    ui.end_row();
-                    ui.label("Speed");
-                    let response = ui.add(
-                        egui::DragValue::new(&mut space.clip_speed)
-                            .speed(0.01)
-                            .clamp_range(-8.0..=8.0),
-                    );
-                    note(&response, fx_dirty, wants_snapshot);
-                    ui.end_row();
-                    ui.label("Loop");
-                    let response = crate::ui::switch(ui, &mut space.clip_loop, "");
-                    note(&response, fx_dirty, wants_snapshot);
-                    ui.end_row();
-                }
+                });
+        });
+        if space.clip != NO_CLIP {
+            c::row(ui, "Start at", |ui| {
+                c::number(
+                    ui,
+                    egui::DragValue::new(&mut space.clip_time)
+                        .speed(0.01)
+                        .suffix(" s"),
+                )
             });
+            ui.add(
+                c::Rail::new("Speed", &mut space.clip_speed, -8.0..=8.0)
+                    .decimals(2)
+                    .speed(0.01)
+                    .suffix("×")
+                    .track(c::Track::Balance),
+            );
+            c::switch(ui, "Loop", &mut space.clip_loop);
+        }
         if space.clip != NO_CLIP {
             ui.label(
                 RichText::new("Speed 0 holds the clip still: key \"Start at\" on two keyframes to scrub through it.")
@@ -794,20 +746,10 @@ pub(crate) fn placement_3d_properties(
             );
         }
         let elapsed = f32::from(current_frame.saturating_sub(playback_start_frame));
-        pose_bones(
-            app,
-            ui,
-            reference,
-            data,
-            &space,
-            current_frame,
-            elapsed,
-            wants_snapshot,
-        );
+        pose_bones(app, ui, reference, data, &space, current_frame, elapsed);
     }
     if fx.three != Some(space) && (model.is_some() || fx.three.is_some()) {
         fx.three = Some(space);
-        *fx_dirty = true;
     }
     ui.add_space(4.0);
     let instance = instance_of(app, reference).unwrap_or(0);
@@ -815,7 +757,6 @@ pub(crate) fn placement_3d_properties(
 }
 
 /// Bones of a placed model, turned on the timeline.
-#[allow(clippy::too_many_arguments)]
 fn pose_bones(
     app: &mut EditorApp,
     ui: &mut Ui,
@@ -824,7 +765,6 @@ fn pose_bones(
     space: &Space3d,
     frame: u16,
     elapsed: f32,
-    wants_snapshot: &mut bool,
 ) {
     let bones: Vec<(u16, String)> = data
         .nodes
@@ -903,24 +843,14 @@ fn pose_bones(
             };
             let mut euler = local.rotation.to_euler_deg();
             let before = euler;
-            let mut changed = false;
-            egui::Grid::new("placement_3d_bone_rot")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    for (label, value) in [
-                        ("Turn x", &mut euler.x),
-                        ("Turn y", &mut euler.y),
-                        ("Turn z", &mut euler.z),
-                    ] {
-                        ui.label(label);
-                        let response = ui.add(egui::DragValue::new(value).speed(0.5).suffix("°"));
-                        if response.drag_started() || response.gained_focus() {
-                            *wants_snapshot = true;
-                        }
-                        changed |= response.changed();
-                        ui.end_row();
-                    }
-                });
+            use crate::panels::properties::controls as c;
+            for (label, value) in [
+                ("Turn X", &mut euler.x),
+                ("Turn Y", &mut euler.y),
+                ("Turn Z", &mut euler.z),
+            ] {
+                c::angle(ui, label, value, false);
+            }
             let keyed = track.as_ref().is_some_and(|t| {
                 t.keys
                     .iter()
@@ -961,11 +891,10 @@ fn pose_bones(
                     app.state.mark_dirty();
                 }
             });
-            if changed && euler != before {
-                if *wants_snapshot {
+            if euler != before {
+                if c::first_change(ui) {
                     app.history
                         .snapshot_with_session(&app.state.project, &app.session);
-                    *wants_snapshot = false;
                 }
                 let instance_id = if instance_id == 0 {
                     assign_instance_id(app, reference)

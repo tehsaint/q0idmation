@@ -1035,34 +1035,26 @@ fn text_controls(ui: &mut egui::Ui, draft: &mut TextDraft) {
     // Keep editing while the user adjusts the text's own inspector controls.
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new("text_properties_rect"), ui.clip_rect()));
-    crate::ui::section_header(ui, "Text");
+    use crate::panels::properties::{
+        controls::{self as c, Mark, Rail, Track},
+        paint,
+    };
+    c::header(ui, Mark::Tool(crate::state::Tool::Text), "Typography");
     font_picker(ui, draft);
-    ui.horizontal(|ui| {
-        ui.label("Size");
-        ui.add(
-            egui::DragValue::new(&mut draft.size)
-                .clamp_range(8.0..=512.0)
-                .suffix(" px"),
-        );
+    ui.add(
+        Rail::new("Size", &mut draft.size, 8.0..=512.0)
+            .speed(1.)
+            .curved()
+            .track(Track::Size)
+            .suffix(" px"),
+    );
+    paint::swatch(ui, "Color", draft.color, |ui| {
+        crate::color_picker::edit_rgba(ui, &mut draft.color)
     });
-    ui.horizontal(|ui| {
-        ui.label("Color");
-        let mut color = Color32::from_rgba_unmultiplied(
-            draft.color.r,
-            draft.color.g,
-            draft.color.b,
-            draft.color.a,
-        );
-        if crate::color_picker::color_edit_button_srgba(ui, &mut color).changed() {
-            draft.color = Rgba {
-                r: color.r(),
-                g: color.g(),
-                b: color.b(),
-                a: color.a(),
-            };
-        }
-    });
-    ui.label(egui::RichText::new("Click outside the text on the canvas to finish.").small());
+    paint::opacity(ui, "Opacity", &mut draft.color);
+    if draft.placement.is_some() {
+        c::note(ui, "Click outside the text on the canvas to finish.");
+    }
 }
 
 fn default_font() -> String {

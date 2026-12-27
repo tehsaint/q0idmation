@@ -16,7 +16,7 @@ use q0s_format::v2::{
 };
 
 use crate::app::EditorApp;
-use crate::color_picker_ui as face;
+use crate::color_picker_ui::{self as face, parse_hex_components as parse_hex};
 use crate::paint::PaintGradient;
 use crate::state::{History, PlacementRef, Selection, Session};
 
@@ -836,30 +836,6 @@ pub(crate) fn hsb_of_rgb(rgb: [u8; 3]) -> [u16; 3] {
 /// `RRGGBB` in capitals, without `#`.
 pub(crate) fn hex_of_rgb(rgb: [u8; 3]) -> String {
     face::hex_of_values(rgb, 255, false)
-}
-
-/// A typed hex code: 3 or 6 digits, or 8 with the opacity last; with or
-/// without `#`. Gives the colour and, from 8 digits, the opacity.
-pub(crate) fn parse_hex(text: &str) -> Option<([u8; 3], Option<u8>)> {
-    let digits: String = text
-        .trim()
-        .trim_start_matches('#')
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let pair = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
-    match digits.len() {
-        3 => {
-            let one = |i: usize| u8::from_str_radix(&digits[i..=i], 16).ok().map(|v| v * 17);
-            Some(([one(0)?, one(1)?, one(2)?], None))
-        }
-        6 => Some(([pair(0)?, pair(2)?, pair(4)?], None)),
-        8 => Some(([pair(0)?, pair(2)?, pair(4)?], Some(pair(6)?))),
-        _ => None,
-    }
 }
 
 /// What the panel keeps for the colour it edits: hue, saturation and

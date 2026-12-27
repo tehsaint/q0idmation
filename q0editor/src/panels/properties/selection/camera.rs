@@ -1,3 +1,5 @@
+use super::super::controls::{self as c, Mark, Rail, Track};
+use crate::ui::Icon;
 use egui::Ui;
 
 use crate::app::EditorApp;
@@ -14,75 +16,57 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
         .camera_state_in(app.session.current_q0rg_id, frame);
     let has_exact_key = app.camera().has_keyframe(frame);
     let mut changed = false;
-    let mut wants_snapshot = false;
 
-    crate::ui::section_header(ui, "Camera");
+    c::header(ui, Mark::Icon(Icon::Camera), "Camera");
     ui.label(
         egui::RichText::new(if has_exact_key {
-            format!("keyframe {}", frame + 1)
+            format!("Keyframe {}", frame + 1)
         } else {
-            format!("held/interpolated state at frame {}", frame + 1)
+            format!("Held or interpolated at frame {}", frame + 1)
         })
         .small()
-        .color(app.settings.theme.text_dim.to_color32()),
+        .color(c::muted(ui)),
     );
-    ui.add_space(6.0);
-
-    egui::Grid::new("camera_properties")
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("X");
-            let response = ui.add(egui::DragValue::new(&mut state.center_x).speed(1.0));
-            wants_snapshot |= response.drag_started() || response.gained_focus();
-            changed |= response.changed();
-            ui.end_row();
-
-            ui.label("Y");
-            let response = ui.add(egui::DragValue::new(&mut state.center_y).speed(1.0));
-            wants_snapshot |= response.drag_started() || response.gained_focus();
-            changed |= response.changed();
-            ui.end_row();
-
-            ui.label("Zoom");
-            let mut zoom_percent = state.zoom * 100.0;
-            let response = ui.add(
-                egui::DragValue::new(&mut zoom_percent)
-                    .speed(1.0)
-                    .clamp_range(1.0..=6400.0)
-                    .suffix("%"),
-            );
-            wants_snapshot |= response.drag_started() || response.gained_focus();
-            if response.changed() {
-                state.zoom = (zoom_percent / 100.0).clamp(0.01, 64.0);
-                changed = true;
-            }
-            ui.end_row();
-
-            ui.label("Rotation");
-            let mut degrees = state.rotation.to_degrees();
-            let response = ui.add(egui::DragValue::new(&mut degrees).speed(0.5).suffix(" deg"));
-            wants_snapshot |= response.drag_started() || response.gained_focus();
-            if response.changed() {
-                state.rotation = degrees.to_radians();
-                changed = true;
-            }
-            ui.end_row();
-        });
-
-    ui.add_space(6.0);
-    if ui.button("Reset camera at this frame").clicked() {
+    let position = c::row(ui, "Position", |ui| {
+        c::pair(
+            ui,
+            ["X", "Y"],
+            [
+                egui::DragValue::new(&mut state.center_x).speed(1.),
+                egui::DragValue::new(&mut state.center_y).speed(1.),
+            ],
+        )
+    });
+    let mut percent = state.zoom * 100.;
+    let zoom = ui.add(
+        Rail::new("Zoom", &mut percent, 1.0..=6400.0)
+            .curved()
+            .track(Track::Size)
+            .speed(1.)
+            .suffix("%"),
+    );
+    if zoom.changed() {
+        state.zoom = (percent / 100.).clamp(0.01, 64.);
+    }
+    let mut degrees = state.rotation.to_degrees();
+    let rotation = c::angle(ui, "Rotation", &mut degrees, false);
+    if rotation.changed() {
+        state.rotation = degrees.to_radians();
+    }
+    for r in position.iter().chain([&zoom, &rotation]) {
+        changed |= r.changed();
+    }
+    ui.add_space(4.);
+    if c::action(ui, Mark::Icon(Icon::Undo), "Reset camera at this frame").clicked() {
         state = app.state.project.default_camera_state();
         changed = true;
-        wants_snapshot = true;
     }
-    ui.label(
-        egui::RichText::new("F6 creates a camera key. Tween animates position, zoom and rotation.")
-            .small()
-            .color(app.settings.theme.text_dim.to_color32()),
+    c::note(
+        ui,
+        "F6 creates a camera key. Tween animates position, zoom and rotation.",
     );
-
     if changed {
-        if wants_snapshot {
+        if c::first_change(ui) {
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
         }

@@ -1,8 +1,7 @@
 use egui::Ui;
 use q0s_format::v2::{BlurFx, DropShadowFx, GlowFx, PlacementFx, Rgba};
 
-use super::super::paint::{color32_to_rgba, rgba_to_color32};
-use super::{fx_label, fx_toggle, FxEdits, FxField};
+use super::{c, caption, details, fx_toggle, paint, FxEdits, FxField, Rail, Track};
 
 pub(super) fn render(
     ui: &mut Ui,
@@ -10,12 +9,46 @@ pub(super) fn render(
     values: &[PlacementFx],
     edits: &mut FxEdits,
 ) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Filters").small().strong());
-    glow(ui, fx, values, edits);
-    blur(ui, fx, values, edits);
-    shadow(ui, fx, values, edits);
-    outline(ui, fx, values, edits);
+    ui.push_id("fx_glow", |ui| glow(ui, fx, values, edits));
+    ui.push_id("fx_blur", |ui| blur(ui, fx, values, edits));
+    ui.push_id("fx_shadow", |ui| shadow(ui, fx, values, edits));
+    ui.push_id("fx_outline", |ui| outline(ui, fx, values, edits));
+}
+
+struct Fields<'a> {
+    values: &'a [PlacementFx],
+    edits: &'a mut FxEdits,
+}
+impl Fields<'_> {
+    fn color(&mut self, ui: &mut Ui, field: FxField, color: &mut Rgba) {
+        let label = caption("Color", field, self.values);
+        let r = paint::swatch(ui, &label, *color, |ui| {
+            crate::color_picker::edit_rgba(ui, color)
+        });
+        self.edits.response(field, &r);
+    }
+    fn quality(&mut self, ui: &mut Ui, field: FxField, value: &mut u8) {
+        let label = caption("Quality", field, self.values);
+        let r = ui.add(Rail::new(&label, value, 1..=15).track(Track::Steps));
+        self.edits.response(field, &r);
+    }
+    fn strength(&mut self, ui: &mut Ui, field: FxField, value: &mut f32) {
+        let label = caption("Strength", field, self.values);
+        let r = ui.add(Rail::new(&label, value, 0.0..=4.0).suffix("×"));
+        self.edits.response(field, &r);
+    }
+    fn radius(&mut self, ui: &mut Ui, field: FxField, label: &str, value: &mut f32) {
+        let label = caption(label, field, self.values);
+        let r = ui.add(
+            Rail::new(&label, value, 0.0..=256.0)
+                .speed(0.25)
+                .suffix(" px")
+                .decimals(2)
+                .curved()
+                .track(Track::Size),
+        );
+        self.edits.response(field, &r);
+    }
 }
 
 fn glow(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut FxEdits) {
@@ -36,54 +69,14 @@ fn glow(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut F
         });
         edits.mark(FxField::GlowEnabled);
     }
-    if let Some(glow) = fx.glow.as_mut() {
-        ui.indent("placement_glow", |ui| {
-            egui::Grid::new("placement_glow_grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    fx_label(ui, "Color", FxField::GlowColor, values);
-                    let mut color = rgba_to_color32(glow.color);
-                    let response = crate::color_picker::color_edit_button_srgba(ui, &mut color);
-                    edits.response(FxField::GlowColor, &response);
-                    if response.changed() {
-                        glow.color = color32_to_rgba(color);
-                    }
-                    ui.end_row();
-                    fx_label(ui, "Radius X", FxField::GlowRadiusX, values);
-                    let response = ui.add(
-                        egui::DragValue::new(&mut glow.radius_x)
-                            .speed(0.25)
-                            .clamp_range(0.0..=256.0)
-                            .suffix(" px"),
-                    );
-                    edits.response(FxField::GlowRadiusX, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Radius Y", FxField::GlowRadiusY, values);
-                    let response = ui.add(
-                        egui::DragValue::new(&mut glow.radius_y)
-                            .speed(0.25)
-                            .clamp_range(0.0..=256.0)
-                            .suffix(" px"),
-                    );
-                    edits.response(FxField::GlowRadiusY, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Strength", FxField::GlowStrength, values);
-                    let response = ui.add(
-                        egui::Slider::new(&mut glow.strength, 0.0..=4.0)
-                            .suffix("x")
-                            .show_value(true),
-                    );
-                    edits.response(FxField::GlowStrength, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Quality", FxField::GlowQuality, values);
-                    let response =
-                        ui.add(egui::DragValue::new(&mut glow.quality).clamp_range(1..=15));
-                    edits.response(FxField::GlowQuality, &response);
-                    ui.end_row();
-                });
+    if let Some(v) = fx.glow.as_mut() {
+        details(ui, |ui| {
+            let mut f = Fields { values, edits };
+            f.color(ui, FxField::GlowColor, &mut v.color);
+            f.radius(ui, FxField::GlowRadiusX, "Radius X", &mut v.radius_x);
+            f.radius(ui, FxField::GlowRadiusY, "Radius Y", &mut v.radius_y);
+            f.strength(ui, FxField::GlowStrength, &mut v.strength);
+            f.quality(ui, FxField::GlowQuality, &mut v.quality);
         });
     }
 }
@@ -99,37 +92,12 @@ fn blur(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut F
         });
         edits.mark(FxField::BlurEnabled);
     }
-    if let Some(blur) = fx.blur.as_mut() {
-        ui.indent("placement_blur", |ui| {
-            egui::Grid::new("placement_blur_grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    fx_label(ui, "Radius X", FxField::BlurRadiusX, values);
-                    let response = ui.add(
-                        egui::DragValue::new(&mut blur.radius_x)
-                            .speed(0.25)
-                            .clamp_range(0.0..=256.0)
-                            .suffix(" px"),
-                    );
-                    edits.response(FxField::BlurRadiusX, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Radius Y", FxField::BlurRadiusY, values);
-                    let response = ui.add(
-                        egui::DragValue::new(&mut blur.radius_y)
-                            .speed(0.25)
-                            .clamp_range(0.0..=256.0)
-                            .suffix(" px"),
-                    );
-                    edits.response(FxField::BlurRadiusY, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Quality", FxField::BlurQuality, values);
-                    let response =
-                        ui.add(egui::DragValue::new(&mut blur.quality).clamp_range(1..=15));
-                    edits.response(FxField::BlurQuality, &response);
-                    ui.end_row();
-                });
+    if let Some(v) = fx.blur.as_mut() {
+        details(ui, |ui| {
+            let mut f = Fields { values, edits };
+            f.radius(ui, FxField::BlurRadiusX, "Radius X", &mut v.radius_x);
+            f.radius(ui, FxField::BlurRadiusY, "Radius Y", &mut v.radius_y);
+            f.quality(ui, FxField::BlurQuality, &mut v.quality);
         });
     }
 }
@@ -159,55 +127,22 @@ fn shadow(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut
         });
         edits.mark(FxField::ShadowEnabled);
     }
-    if let Some(shadow) = fx.shadow.as_mut() {
-        ui.indent("placement_shadow", |ui| {
-            egui::Grid::new("placement_shadow_grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    fx_label(ui, "Color", FxField::ShadowColor, values);
-                    let mut color = rgba_to_color32(shadow.color);
-                    let response = crate::color_picker::color_edit_button_srgba(ui, &mut color);
-                    edits.response(FxField::ShadowColor, &response);
-                    if response.changed() {
-                        shadow.color = color32_to_rgba(color);
-                    }
-                    ui.end_row();
-
-                    fx_label(ui, "Blur", FxField::ShadowBlur, values);
-                    let response = ui.add(
-                        egui::DragValue::new(&mut shadow.blur_radius)
-                            .speed(0.25)
-                            .clamp_range(0.0..=256.0)
-                            .suffix(" px"),
-                    );
-                    edits.response(FxField::ShadowBlur, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Offset X", FxField::ShadowOffsetX, values);
-                    let response = ui.add(egui::DragValue::new(&mut shadow.offset_x).speed(0.25));
-                    edits.response(FxField::ShadowOffsetX, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Offset Y", FxField::ShadowOffsetY, values);
-                    let response = ui.add(egui::DragValue::new(&mut shadow.offset_y).speed(0.25));
-                    edits.response(FxField::ShadowOffsetY, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "Strength", FxField::ShadowStrength, values);
-                    let response = ui.add(
-                        egui::Slider::new(&mut shadow.strength, 0.0..=4.0)
-                            .suffix("x")
-                            .show_value(true),
-                    );
-                    edits.response(FxField::ShadowStrength, &response);
-                    ui.end_row();
-
-                    fx_label(ui, "quality", FxField::ShadowQuality, values);
-                    let response =
-                        ui.add(egui::DragValue::new(&mut shadow.quality).clamp_range(1..=15));
-                    edits.response(FxField::ShadowQuality, &response);
-                    ui.end_row();
+    if let Some(v) = fx.shadow.as_mut() {
+        details(ui, |ui| {
+            let mut f = Fields { values, edits };
+            f.color(ui, FxField::ShadowColor, &mut v.color);
+            f.radius(ui, FxField::ShadowBlur, "Blur", &mut v.blur_radius);
+            for (field, label, offset) in [
+                (FxField::ShadowOffsetX, "Offset X", &mut v.offset_x),
+                (FxField::ShadowOffsetY, "Offset Y", &mut v.offset_y),
+            ] {
+                let r = c::row(ui, &caption(label, field, values), |ui| {
+                    c::number(ui, egui::DragValue::new(offset).speed(0.25).suffix(" px"))
                 });
+                f.edits.response(field, &r);
+            }
+            f.strength(ui, FxField::ShadowStrength, &mut v.strength);
+            f.quality(ui, FxField::ShadowQuality, &mut v.quality);
         });
     }
 }
@@ -234,22 +169,18 @@ fn outline(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mu
         });
         edits.mark(FxField::OutlineEnabled);
     }
-    if let Some(outline) = &mut fx.outline {
-        ui.horizontal(|ui| {
-            fx_label(ui, "Width", FxField::OutlineWidth, values);
-            let width = ui.add(
-                egui::DragValue::new(&mut outline.width)
-                    .clamp_range(0.5..=64.0)
-                    .speed(0.1)
-                    .suffix(" px"),
+    if let Some(v) = fx.outline.as_mut() {
+        details(ui, |ui| {
+            let mut f = Fields { values, edits };
+            f.color(ui, FxField::OutlineColor, &mut v.color);
+            let label = caption("Width", FxField::OutlineWidth, values);
+            let r = ui.add(
+                Rail::new(&label, &mut v.width, 0.5..=64.0)
+                    .suffix(" px")
+                    .track(Track::Size)
+                    .curved(),
             );
-            edits.response(FxField::OutlineWidth, &width);
-            let mut color = rgba_to_color32(outline.color);
-            let response = ui.color_edit_button_srgba(&mut color);
-            edits.response(FxField::OutlineColor, &response);
-            if response.changed() {
-                outline.color = color32_to_rgba(color);
-            }
+            f.edits.response(FxField::OutlineWidth, &r);
         });
     }
 }

@@ -7,14 +7,43 @@ use q0s_format::v2::{Asset, GradientFill, Stroke as VStroke, VectorAppearance, V
 use crate::app::{Action, EditorApp};
 use crate::color_picker::PaintChange;
 
-use super::super::paint::{rgba_to_color32, stroke_shape_pickers, unmultiplied};
+use super::super::{
+    controls::{self as c, Mark, Rail, Track},
+    paint,
+};
+use crate::ui::Icon;
 
 pub(super) fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     let Some(asset_idx) = app.state.project.assets.iter().position(|a| a.id() == id) else {
         ui.label("Selection is no longer available");
         return;
     };
-    crate::ui::section_header(ui, "Asset");
+    let asset = &app.state.project.assets[asset_idx];
+    let (icon, kind) = match asset {
+        Asset::Bitmap(_) => (Mark::Icon(Icon::Graphics), "Bitmap"),
+        Asset::Raster(_) => (
+            Mark::Raster(crate::raster::RasterTool::Brush),
+            "Raster drawing",
+        ),
+        Asset::Q0v(_) => (Mark::Icon(Icon::Play), "Media"),
+        Asset::Model(_) => (Mark::Icon(Icon::Cube), "3D model"),
+        Asset::Rig(_) => (Mark::Tool(crate::state::Tool::Rig), "Rig"),
+        Asset::Vector(_) => (Mark::Tool(crate::state::Tool::Pen), "Vector"),
+    };
+    let name = app
+        .state
+        .project
+        .asset_names
+        .get(&id)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kind);
+    c::header(ui, icon, name);
+    let info = |ui: &mut Ui, label: &str, value: String| {
+        c::row(ui, label, |ui| {
+            ui.label(egui::RichText::new(value).color(c::muted(ui)))
+        });
+    };
 
     let mut gradient = app
         .state
@@ -24,180 +53,202 @@ pub(super) fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
         .and_then(crate::paint::effective_fill_gradient);
     let mut gradient_dirty = false;
     let mut dirty = false;
-    let asset = &mut app.state.project.assets[asset_idx];
     match asset {
-        Asset::Bitmap(b) => {
-            ui.label(format!("Bitmap {} x {}", b.width, b.height));
-        }
-        Asset::Raster(raster) => {
-            ui.label(format!("Raster drawing: {} tiles", raster.tiles.len()));
-        }
-        Asset::Q0v(v) => match q0video::q0v::probe_header(&v.bytes) {
+        Asset::Bitmap(b) => info(ui, "Pixels", format!("{} × {}", b.width, b.height)),
+        Asset::Raster(raster) => info(ui, "Tiles", raster.tiles.len().to_string()),
+        Asset::Q0v(media) => match q0video::q0v::probe_header(&media.bytes) {
             Ok(header) => {
-                ui.label(format!(
-                    "q0v {} x {}",
-                    header.spec.width, header.spec.height
-                ));
-                ui.label(format!(
-                    "{} frame(s) at {} fps",
-                    header.spec.timeline_frames, header.spec.fps
-                ));
-                ui.label(if header.spec.audio {
-                    format!(
-                        "audio: {} hz / {} channel(s)",
-                        header.spec.audio_sample_rate, header.spec.audio_channels
-                    )
+                if header.spec.video {
+                    info(
+                        ui,
+                        "Pixels",
+                        format!("{} × {}", header.spec.width, header.spec.height),
+                    );
+                    info(
+                        ui,
+                        "Frames",
+                        format!("{} at {} fps", header.spec.timeline_frames, header.spec.fps),
+                    );
+                }
+                if header.spec.audio {
+                    info(
+                        ui,
+                        "Audio",
+                        format!(
+                            "{} Hz · {} ch",
+                            header.spec.audio_sample_rate, header.spec.audio_channels
+                        ),
+                    );
+                    let seconds = header.audio_samples_per_channel as f64
+                        / f64::from(header.spec.audio_sample_rate.max(1));
+                    info(ui, "Duration", format!("{seconds:.2} s"));
                 } else {
-                    "audio: none".to_string()
-                });
+                    info(ui, "Audio", "None".to_string());
+                }
             }
-            Err(error) => {
-                ui.label(format!("invalid q0v: {error}"));
-            }
+            Err(error) => c::note(ui, &format!("Invalid q0v file ({error})")),
         },
         Asset::Model(model) => {
             let data = &model.data;
-            ui.label(format!("3D model: {} mesh(es)", data.meshes.len()));
-            ui.label(format!(
-                "{} vertices / {} triangles",
-                data.vertex_count(),
-                data.triangle_count()
-            ));
-            let bones = data.nodes.iter().filter(|node| node.bone).count();
-            ui.label(format!("{bones} bone(s) / {} clip(s)", data.clips.len()));
+            info(ui, "Meshes", data.meshes.len().to_string());
+            info(ui, "Vertices", data.vertex_count().to_string());
+            info(ui, "Triangles", data.triangle_count().to_string());
+            info(
+                ui,
+                "Bones",
+                data.nodes
+                    .iter()
+                    .filter(|node| node.bone)
+                    .count()
+                    .to_string(),
+            );
+            info(ui, "Clips", data.clips.len().to_string());
         }
         Asset::Rig(rig) => {
-            ui.label(format!("Rig for q0rg {}", rig.owner_q0rg_id));
-            ui.label(format!(
-                "{} bones / {} controls / {} constraints",
-                rig.nodes.len(),
-                rig.controls.len(),
-                rig.constraints.len()
-            ));
+            info(ui, "Symbol", format!("q0rg {}", rig.owner_q0rg_id));
+            info(ui, "Bones", rig.nodes.len().to_string());
+            info(ui, "Controls", rig.controls.len().to_string());
+            info(ui, "Constraints", rig.constraints.len().to_string());
         }
         Asset::Vector(v) => {
-            ui.label(format!("Vector: {} path(s)", v.paths.len()));
-            let total_anchors: usize = v.paths.iter().map(|p| p.anchors.len()).sum();
-            ui.label(format!("Boundary points: {total_anchors}"));
-
-            ui.add_space(4.0);
-            egui::Grid::new(format!("asset_style_{id}"))
-                .num_columns(2)
-                .show(ui, |ui| {
-                    // None in the picker takes the stroke off, while
-                    // the drawing keeps a fill.
-                    ui.label("Stroke");
-                    let mut no_stroke = v.stroke.is_none();
-                    let mut c = rgba_to_color32(
-                        v.stroke
-                            .map_or(crate::state::DEFAULT_STROKE, |stroke| stroke.color),
-                    );
-                    if crate::color_picker::optional_color_edit_button(
-                        ui,
-                        &mut c,
-                        &mut no_stroke,
-                        v.fill.is_some(),
-                    )
-                    .changed()
-                    {
-                        if no_stroke {
-                            v.stroke = None;
-                        } else {
-                            let color = unmultiplied(c);
-                            match v.stroke.as_mut() {
-                                Some(stroke) => stroke.color = color,
-                                None => {
-                                    v.stroke = Some(VStroke {
-                                        color,
-                                        width: 1.0,
-                                        cap: q0s_format::geom::CapShape::Round,
-                                        join: q0s_format::geom::JoinShape::Bevel,
-                                    })
-                                }
+            let total_anchors: usize = v.paths.iter().map(|path| path.anchors.len()).sum();
+            info(ui, "Paths", v.paths.len().to_string());
+            info(ui, "Points", total_anchors.to_string());
+            c::header(ui, Mark::Weight, "Stroke & fill");
+            let (mut outline, mut fill) = (v.stroke, v.fill);
+            ui.push_id(("asset_style", id), |ui| {
+                // None in the picker takes the stroke off, while
+                // the drawing keeps a fill.
+                let mut no_stroke = outline.is_none();
+                let mut color = outline.map_or(crate::state::DEFAULT_STROKE, |stroke| stroke.color);
+                let (response, _) = paint::paint_swatch(
+                    ui,
+                    "Stroke",
+                    color,
+                    paint::caption(no_stroke, None),
+                    |ui| {
+                        crate::color_picker::edit_paint(
+                            ui,
+                            &mut color,
+                            None,
+                            Some(crate::color_picker::NoneSlot {
+                                none: &mut no_stroke,
+                                allowed: fill.is_some(),
+                            }),
+                        )
+                    },
+                );
+                if response.changed() {
+                    if no_stroke {
+                        outline = None;
+                    } else {
+                        match outline.as_mut() {
+                            Some(stroke) => stroke.color = color,
+                            None => {
+                                outline = Some(VStroke {
+                                    color,
+                                    width: 1.0,
+                                    cap: q0s_format::geom::CapShape::Round,
+                                    join: q0s_format::geom::JoinShape::Bevel,
+                                })
                             }
                         }
+                    }
+                    dirty = true;
+                }
+                if let Some(s) = outline.as_mut() {
+                    dirty |= paint::opacity(ui, "Stroke opacity", &mut s.color).changed();
+                    dirty |= ui
+                        .add(
+                            Rail::new("Width", &mut s.width, 0.1..=64.0)
+                                .suffix(" px")
+                                .curved()
+                                .track(Track::Size),
+                        )
+                        .changed();
+                    dirty |= paint::cap_control(ui, &mut s.cap);
+                    dirty |= paint::join_control(ui, &mut s.join);
+                }
+                // A colour, a gradient, or none (while a stroke stays).
+                let bounds = crate::paint::vector_bounds(v).unwrap_or((
+                    q0s_format::v2::Vec2::new(-50.0, -50.0),
+                    q0s_format::v2::Vec2::new(50.0, 50.0),
+                ));
+                let mut no_fill = fill.is_none();
+                let mut color = fill.unwrap_or(crate::state::DEFAULT_FILL);
+                let mut pick = gradient
+                    .as_ref()
+                    .map(|g| crate::paint::PaintGradient::from_fill(g, Some(bounds)));
+                let (_, change) = paint::paint_swatch(
+                    ui,
+                    "Fill",
+                    color,
+                    paint::caption(no_fill, pick.as_ref()),
+                    |ui| {
+                        crate::color_picker::edit_paint(
+                            ui,
+                            &mut color,
+                            Some(&mut pick),
+                            Some(crate::color_picker::NoneSlot {
+                                none: &mut no_fill,
+                                allowed: outline.is_some(),
+                            }),
+                        )
+                    },
+                );
+                if no_fill {
+                    if fill.take().is_some() {
                         dirty = true;
                     }
-                    ui.end_row();
-
-                    if let Some(s) = v.stroke.as_mut() {
-                        ui.label("Width");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut s.width)
-                                    .speed(0.1)
-                                    .clamp_range(0.1..=64.0),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        ui.end_row();
-
-                        // Per-asset ends and corners, persisted in project and
-                        // export files.
-                        if stroke_shape_pickers(ui, ("asset", id), &mut s.cap, &mut s.join) {
-                            dirty = true;
-                        }
+                } else {
+                    if fill.is_none() {
+                        fill = Some(color);
+                        dirty = true;
                     }
-
-                    // A colour, a gradient, or none (while a stroke stays).
-                    ui.label("Fill");
-                    let bounds = crate::paint::vector_bounds(v).unwrap_or((
-                        q0s_format::v2::Vec2::new(-50.0, -50.0),
-                        q0s_format::v2::Vec2::new(50.0, 50.0),
-                    ));
-                    let mut no_fill = v.fill.is_none();
-                    let mut c = rgba_to_color32(v.fill.unwrap_or(crate::state::DEFAULT_FILL));
-                    let mut pick = gradient
-                        .as_ref()
-                        .map(|g| crate::paint::PaintGradient::from_fill(g, Some(bounds)));
-                    let (_, change) = crate::color_picker::optional_paint_edit_button(
-                        ui,
-                        &mut c,
-                        &mut pick,
-                        &mut no_fill,
-                        v.stroke.is_some(),
-                    );
-                    if no_fill {
-                        if v.fill.take().is_some() {
+                    match change {
+                        PaintChange::None => {}
+                        PaintChange::Color => {
+                            fill = Some(color);
                             dirty = true;
                         }
-                    } else {
-                        if v.fill.is_none() {
-                            v.fill = Some(unmultiplied(c));
-                            dirty = true;
+                        PaintChange::Stops => {
+                            if let (Some(old), Some(pick)) = (gradient.as_mut(), pick.as_ref()) {
+                                old.stops = pick.stops.clone();
+                            }
+                            gradient_dirty = true;
                         }
-                        match change {
-                            PaintChange::None => {}
-                            PaintChange::Color => {
-                                v.fill = Some(unmultiplied(c));
-                                dirty = true;
-                            }
-                            PaintChange::Stops => {
-                                if let (Some(old), Some(pick)) = (gradient.as_mut(), pick.as_ref())
-                                {
-                                    old.stops = pick.stops.clone();
-                                }
-                                gradient_dirty = true;
-                            }
-                            PaintChange::Shape => {
-                                gradient = pick.map(|pick| pick.fit(bounds));
-                                gradient_dirty = true;
-                            }
-                        }
-                    }
-                    if v.fill.is_none() && gradient.take().is_some() {
-                        gradient_dirty = true;
-                    }
-                    ui.end_row();
-
-                    if let Some(fill_gradient) = gradient.as_mut() {
-                        if edit_gradient_placement(ui, fill_gradient) {
+                        PaintChange::Shape => {
+                            gradient = pick.map(|pick| pick.fit(bounds));
                             gradient_dirty = true;
                         }
                     }
-                });
+                }
+                if fill.is_none() && gradient.take().is_some() {
+                    gradient_dirty = true;
+                }
+
+                if gradient.is_none() {
+                    if let Some(color) = fill.as_mut() {
+                        dirty |= paint::opacity(ui, "Fill opacity", color).changed();
+                    }
+                }
+                if let Some(fill_gradient) = gradient.as_mut() {
+                    c::header(ui, Mark::Transform, "Gradient");
+                    if edit_gradient_placement(ui, fill_gradient) {
+                        gradient_dirty = true;
+                    }
+                }
+            });
+            if (dirty || gradient_dirty) && c::first_change(ui) {
+                app.history
+                    .snapshot_with_session(&app.state.project, &app.session);
+            }
+            if dirty {
+                if let Asset::Vector(vector) = &mut app.state.project.assets[asset_idx] {
+                    vector.stroke = outline;
+                    vector.fill = fill;
+                }
+            }
         }
     }
 
@@ -223,11 +274,11 @@ pub(super) fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
                 app.state.project.asset_appearances.remove(&id);
             }
         }
-        app.textures.invalidate_assets([id]);
         dirty = true;
     }
 
     if dirty {
+        app.textures.invalidate_assets([id]);
         app.state.mark_dirty();
     }
 }
@@ -240,46 +291,43 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     let is_group = crate::graphics::is_group_q0rg(&app.state.project.q0rgs[q0rg_idx]);
     let symbol_name =
         crate::graphics::display_q0rg_name(&app.state.project.q0rgs[q0rg_idx]).to_string();
-    if is_group {
-        crate::ui::section_header(ui, &symbol_name);
-    } else {
-        crate::ui::section_header(ui, &format!("Symbol: {symbol_name}"));
-    }
-
+    c::header(
+        ui,
+        if is_group {
+            Mark::Transform
+        } else {
+            Mark::Symbol
+        },
+        &symbol_name,
+    );
     let mut wants_snapshot = false;
     let mut dirty = false;
     let mut queued_open_q0rg_id: Option<u16> = None;
     let mut requested_frame_count: Option<u16> = None;
     let mut name_draft = app.state.project.q0rgs[q0rg_idx].name.clone();
     {
-        let q0rg = &mut app.state.project.q0rgs[q0rg_idx];
-        egui::Grid::new("q0rg_props").num_columns(2).show(ui, |ui| {
-            if !is_group {
-                ui.label("Name");
-                let r = ui.text_edit_singleline(&mut name_draft);
-                if r.gained_focus() {
-                    wants_snapshot = true;
-                }
-                if r.changed() {
-                    dirty = true;
-                }
-                ui.end_row();
-            }
-            ui.label("Frames");
-            let mut frame_count = q0rg.frame_count;
-            let r = ui.add(egui::DragValue::new(&mut frame_count).clamp_range(1..=u16::MAX as i32));
-            if r.changed() {
-                requested_frame_count = Some(frame_count);
-            }
-            ui.end_row();
-        });
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Script (q0lang)")
-                .color(app.settings.theme.text_dim.to_color32())
-                .small(),
-        );
+        let q0rg = &app.state.project.q0rgs[q0rg_idx];
+        if !is_group {
+            let name = c::row(ui, "Name", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut name_draft).desired_width(ui.available_width()),
+                )
+            });
+            wants_snapshot = c::first_text_edit(ui, &name);
+            dirty = name.changed();
+        }
+        let mut frames = q0rg.frame_count;
+        if c::row(ui, "Frames", |ui| {
+            c::number(
+                ui,
+                egui::DragValue::new(&mut frames).clamp_range(1..=u16::MAX),
+            )
+        })
+        .changed()
+        {
+            requested_frame_count = Some(frames);
+        }
+        c::header(ui, Mark::Script, "q0lang");
         // Compact preview: line / char count + first non-empty line. The
         // full editing surface lives in its own resizable window opened
         // via the button below (or F9), so we don't cram a tiny
@@ -291,39 +339,19 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
-        let preview = if preview_line.is_empty() {
-            "<empty>".to_string()
-        } else if preview_line.chars().count() > 48 {
-            let mut s: String = preview_line.chars().take(45).collect();
-            s.push_str("...");
-            s
-        } else {
-            preview_line.to_string()
-        };
-        ui.label(
-            egui::RichText::new(format!(
-                "{line_count} line{}, {char_count} char{}",
+        if !preview_line.is_empty() {
+            let caption = format!(
+                "{line_count} line{} · {char_count} character{}",
                 if line_count == 1 { "" } else { "s" },
-                if char_count == 1 { "" } else { "s" },
-            ))
-            .small()
-            .color(app.settings.theme.text_dim.to_color32()),
-        );
-        ui.label(
-            egui::RichText::new(preview)
-                .small()
-                .italics()
-                .color(app.settings.theme.text_dim.to_color32()),
-        );
-        let queued_open = ui
-            .button("Open script editor...")
-            .on_hover_text(
-                "Full q0lang editor with syntax highlighting, line numbers, font picker (F9)",
-            )
-            .clicked();
-        if queued_open {
-            // Defer the action via the queue so we don't double-borrow `app`
-            // (this fn already holds `&mut q0rg` from `app.state.project`).
+                if char_count == 1 { "" } else { "s" }
+            );
+            ui.label(egui::RichText::new(caption).small().color(c::muted(ui)));
+            ui.add(egui::Label::new(egui::RichText::new(preview_line).monospace()).truncate(true));
+        }
+        if c::action(ui, Mark::Icon(Icon::Rename), "Open script editor…")
+            .on_hover_text("Edit this symbol’s script (F9)")
+            .clicked()
+        {
             queued_open_q0rg_id = Some(id);
         }
     }
@@ -348,20 +376,23 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
 /// angle and size; this is for nudging its centre and axes by hand.
 fn edit_gradient_placement(ui: &mut Ui, gradient: &mut GradientFill) -> bool {
     let mut changed = false;
-    let labels = [
-        ("Centre X", &mut gradient.transform.tx),
-        ("Centre Y", &mut gradient.transform.ty),
-        ("X axis X", &mut gradient.transform.a11),
-        ("X axis Y", &mut gradient.transform.a21),
-        ("Y axis X", &mut gradient.transform.a12),
-        ("Y axis Y", &mut gradient.transform.a22),
-    ];
-    for (label, value) in labels {
-        ui.label(label);
-        if ui.add(egui::DragValue::new(value).speed(0.25)).changed() {
-            changed = true;
-        }
-        ui.end_row();
+    let t = &mut gradient.transform;
+    for (label, x, y) in [
+        ("Centre", &mut t.tx, &mut t.ty),
+        ("X axis", &mut t.a11, &mut t.a21),
+        ("Y axis", &mut t.a12, &mut t.a22),
+    ] {
+        let [a, b] = c::row(ui, label, |ui| {
+            c::pair(
+                ui,
+                ["X", "Y"],
+                [
+                    egui::DragValue::new(x).speed(0.25),
+                    egui::DragValue::new(y).speed(0.25),
+                ],
+            )
+        });
+        changed |= a.changed() || b.changed();
     }
     changed
 }

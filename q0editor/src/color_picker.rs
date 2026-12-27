@@ -405,7 +405,7 @@ pub fn optional_color_edit_button(
 
 /// What a popup edits: a colour, maybe a gradient, maybe none.
 pub(crate) struct PaintTarget<'a> {
-    pub(crate) color: &'a mut Color32,
+    pub(crate) color: &'a mut Rgba,
     pub(crate) gradient: Option<&'a mut Option<PaintGradient>>,
     pub(crate) none: Option<NoneSlot<'a>>,
 }
@@ -427,11 +427,11 @@ pub(crate) fn paint_box_face(
     }
 }
 
-fn to_color32(c: Rgba) -> Color32 {
+pub(crate) fn to_color32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-fn to_rgba(c: Color32) -> Rgba {
+pub(crate) fn to_rgba(c: Color32) -> Rgba {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     Rgba { r, g, b, a }
 }
@@ -828,10 +828,9 @@ fn gradient_editor_rows(
     });
     if picker {
         ui.add_space(4.0);
-        let mut stop_color = to_color32(gradient.stops[selected].color);
         let outcome = crate::color_picker_ui::picker(
             ui,
-            &mut stop_color,
+            &mut gradient.stops[selected].color,
             crate::color_picker_ui::Frame {
                 owner,
                 key: owner.with(("gradient_stop_picker", selected)),
@@ -841,7 +840,6 @@ fn gradient_editor_rows(
             },
         );
         if outcome.changed {
-            gradient.stops[selected].color = to_rgba(stop_color);
             change = PaintChange::Stops;
         }
     }
@@ -852,6 +850,42 @@ fn gradient_editor_rows(
 fn color_edit_button(
     ui: &mut Ui,
     color: &mut Color32,
+    alpha: egui::color_picker::Alpha,
+    gradient: Option<&mut Option<PaintGradient>>,
+    none: Option<NoneSlot<'_>>,
+) -> (Response, PaintChange) {
+    let mut rgba = to_rgba(*color);
+    let result = edit_button(ui, &mut rgba, alpha, gradient, none);
+    if result.0.changed() {
+        *color = to_color32(rgba);
+    }
+    result
+}
+
+// Project colours keep straight RGB even when fully transparent. Only the
+// button face should pass through egui's premultiplied Color32.
+pub(crate) fn edit_rgba(ui: &mut Ui, color: &mut Rgba) -> Response {
+    edit_paint(ui, color, None, None).0
+}
+
+pub(crate) fn edit_paint(
+    ui: &mut Ui,
+    color: &mut Rgba,
+    gradient: Option<&mut Option<PaintGradient>>,
+    none: Option<NoneSlot<'_>>,
+) -> (Response, PaintChange) {
+    edit_button(
+        ui,
+        color,
+        egui::color_picker::Alpha::BlendOrAdditive,
+        gradient,
+        none,
+    )
+}
+
+fn edit_button(
+    ui: &mut Ui,
+    color: &mut Rgba,
     alpha: egui::color_picker::Alpha,
     gradient: Option<&mut Option<PaintGradient>>,
     none: Option<NoneSlot<'_>>,
@@ -896,7 +930,7 @@ fn color_edit_button(
         paint_box_face(
             ui.painter(),
             paint_rect,
-            *color,
+            to_color32(*color),
             gradient.as_deref().and_then(|g| g.as_ref()),
             none.as_ref().is_some_and(|slot| *slot.none),
         );
@@ -960,9 +994,10 @@ pub(crate) fn paint_popup(
             }
         } else {
             // A screen pixel has RGB, not the paint's authored opacity.
-            let rgba = color.to_srgba_unmultiplied();
-            let sample =
-                Color32::from_rgba_unmultiplied(sample.r(), sample.g(), sample.b(), rgba[3]);
+            let sample = Rgba {
+                a: color.a,
+                ..to_rgba(sample)
+            };
             changed = *color != sample;
             *color = sample;
             if let Some(slot) = none.as_mut().filter(|slot| *slot.none) {
@@ -1049,9 +1084,8 @@ pub(crate) fn paint_popup(
                                     *slot.none = kind == PaintKind::Nothing;
                                 }
                                 if let Some(gradient) = gradient.as_deref_mut() {
-                                    let start = |kind| {
-                                        Some(PaintGradient::starting_from(to_rgba(*color), kind))
-                                    };
+                                    let start =
+                                        |kind| Some(PaintGradient::starting_from(*color, kind));
                                     match (kind, gradient.as_mut()) {
                                         (PaintKind::Nothing, _) => {}
                                         (PaintKind::Solid, _) => *gradient = None,
@@ -1219,7 +1253,12 @@ mod tests {
         for frame in 0..6 {
             let _ = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut color = Color32::from_rgb(200, 40, 40);
+                    let mut color = Rgba {
+                        r: 200,
+                        g: 40,
+                        b: 40,
+                        a: 255,
+                    };
                     paint_popup(
                         ui,
                         owner,

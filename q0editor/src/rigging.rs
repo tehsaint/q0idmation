@@ -14,6 +14,7 @@ use q0s_format::v2::{
 };
 
 use crate::app::EditorApp;
+use crate::panels::properties::controls::{self as c, Mark, Rail, Strip};
 use crate::render::StageView;
 use crate::state::{RigBoneDrag, RigControlDrag, RigEditMode, RigMode, Selection};
 use crate::ui::{icon_button, icon_button_enabled, Icon};
@@ -1865,30 +1866,35 @@ fn transform_target_would_cycle(
     false
 }
 
+fn weight_rail<'a>(ui: &Ui, value: &'a mut f32, min: f32) -> Rail<'a, f32> {
+    let width = (ui.clip_rect().width() - 136.).clamp(100., 220.);
+    Rail::new("", value, min..=1.0).width(width).decimals(3)
+}
+
 pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
     let q0rg_id = app.session.current_q0rg_id;
-    ui.horizontal(|ui| {
-        ui.label("Mode");
-        for mode in RigMode::ALL {
-            ui.selectable_value(&mut app.session.rig_mode, mode, mode.label());
-        }
+    let modes = RigMode::ALL.map(|mode| {
+        (
+            mode,
+            mode.label(),
+            Some(match mode {
+                RigMode::Simple => Mark::Tool(crate::state::Tool::Rig),
+                RigMode::Pro => Mark::Icon(Icon::Properties),
+            }),
+        )
     });
-    ui.label(
-        egui::RichText::new(match app.session.rig_mode {
-            RigMode::Simple => {
-                "fast cutout posing: draw bones, bind parts, add IK, animate controls"
-            }
-            RigMode::Pro => {
-                "full construction: hierarchy, controls, constraints and numeric rest data"
-            }
-        })
-        .small()
-        .color(app.settings.theme.text_dim.to_color32()),
+    c::choices(ui, &mut app.session.rig_mode, &modes, Strip::Options);
+    c::note(
+        ui,
+        match app.session.rig_mode {
+            RigMode::Simple => "Pose bones, bind artwork and animate the controls.",
+            RigMode::Pro => "Edit the hierarchy, constraints, drivers and rest pose.",
+        },
     );
 
     if rig_for_q0rg(&app.state.project, q0rg_id).is_none() {
         ui.add_space(6.0);
-        if ui.button("Create rig").clicked() {
+        if c::action(ui, Mark::Icon(Icon::Add), "Create rig").clicked() {
             let before = app.state.project.clone();
             if ensure_rig(&mut app.state.project, q0rg_id).is_some() {
                 app.history.snapshot_with_session(&before, &app.session);
@@ -1899,13 +1905,15 @@ pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
         return;
     }
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        for mode in [RigEditMode::Pose, RigEditMode::AddBone] {
-            ui.selectable_value(&mut app.session.rig_edit_mode, mode, mode.label());
-        }
-    });
-    crate::ui::switch(ui, &mut app.session.rig_auto_key, "Auto-key controls");
+    let edits = [RigEditMode::Pose, RigEditMode::AddBone].map(|mode| (mode, mode.label(), None));
+    c::choices(ui, &mut app.session.rig_edit_mode, &edits, Strip::Options);
+    c::toggle(
+        ui,
+        Some(Mark::Key),
+        "Auto-key controls",
+        &mut app.session.rig_auto_key,
+        false,
+    );
     render_pose_tween_options(app, ui, q0rg_id);
     if !app.session.rig_auto_key {
         ui.label(
@@ -1923,31 +1931,21 @@ pub fn render_properties(app: &mut EditorApp, ui: &mut Ui) {
     ));
 
     if app.session.rig_mode == RigMode::Simple {
-        ui.separator();
         render_simple_public_controls(app, ui, q0rg_id);
     }
 
-    ui.separator();
     render_bone_selection(app, ui, q0rg_id);
     if app.session.rig_mode == RigMode::Pro {
-        ui.separator();
         render_pro_controls(app, ui, q0rg_id);
-        ui.separator();
         render_pro_constraints(app, ui, q0rg_id);
-        ui.separator();
         render_pro_deformers(app, ui, q0rg_id);
-        ui.separator();
         render_pro_pose_metadata(app, ui, q0rg_id);
-        ui.separator();
         render_pro_variants(app, ui, q0rg_id);
-        ui.separator();
         render_pro_graph(app, ui, q0rg_id);
     }
 
-    ui.separator();
     render_pose_library(app, ui, q0rg_id);
 
-    ui.separator();
     if ui
         .button("Delete rig...")
         .on_hover_text("Removes rig metadata only. Artwork and timeline placements stay intact.")
@@ -1980,9 +1978,9 @@ fn render_bone_selection(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    crate::ui::section_header(ui, "Bones");
+    c::header(ui, Mark::Tool(crate::state::Tool::Rig), "Bones");
     if nodes.is_empty() {
-        ui.label("draw the first bone on the stage with Add bone");
+        c::note(ui, "Choose Add bone, then drag on the stage.");
         return;
     }
     for (id, name, parent, bound) in &nodes {
@@ -2209,7 +2207,7 @@ fn render_selected_node_numeric(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, 
 }
 
 fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    crate::ui::section_header(ui, "Control builder");
+    c::header(ui, Mark::Icon(Icon::Add), "Control builder");
     ui.horizontal_wrapped(|ui| {
         let selected_node = app.session.rig_selected_node;
         for (label, kind, target) in [
@@ -2243,7 +2241,6 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         );
     }
     ui.add_space(4.0);
-    crate::ui::section_header(ui, "Controls");
     let controls = rig_for_q0rg(&app.state.project, q0rg_id)
         .map(|rig| {
             rig.controls
@@ -2252,6 +2249,9 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    if !controls.is_empty() {
+        c::header(ui, Mark::Icon(Icon::Properties), "Controls");
+    }
     for (id, name, kind) in controls {
         if ui
             .selectable_label(
@@ -2443,41 +2443,33 @@ fn render_simple_public_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16)
     if controls.is_empty() {
         return;
     }
-    crate::ui::section_header(ui, "Animator controls");
+    c::header(ui, Mark::Icon(Icon::Properties), "Animator controls");
     for (control_id, name, kind, min_value, max_value, mut value) in controls {
-        let before = app.state.project.clone();
         let response = match kind {
             RigControlKind::Slider => {
-                ui.horizontal(|ui| {
-                    ui.label(name);
-                    ui.add(
-                        egui::Slider::new(&mut value, min_value..=max_value)
-                            .show_value(true)
-                            .clamp_to_range(true),
-                    )
-                })
-                .inner
+                ui.add(Rail::new(&name, &mut value, min_value..=max_value).decimals(3))
             }
             RigControlKind::Toggle => {
                 let mut enabled = value >= 0.5;
-                let response = crate::ui::switch(ui, &mut enabled, &name);
+                let response = c::switch(ui, &name, &mut enabled);
                 value = if enabled { 1.0 } else { 0.0 };
                 response
             }
             RigControlKind::Position2D | RigControlKind::Rotation => continue,
         };
-        if response.changed()
-            && set_control_value(
-                &mut app.state.project,
-                q0rg_id,
-                control_id,
-                app.session.current_frame,
-                value,
-                app.session.rig_auto_key,
-            )
-        {
-            if response.drag_started() || response.gained_focus() || kind == RigControlKind::Toggle
-            {
+        if !response.changed() {
+            continue;
+        }
+        let before = c::first_change(ui).then(|| app.state.project.clone());
+        if set_control_value(
+            &mut app.state.project,
+            q0rg_id,
+            control_id,
+            app.session.current_frame,
+            value,
+            app.session.rig_auto_key,
+        ) {
+            if let Some(before) = before {
                 app.history.snapshot_with_session(&before, &app.session);
             }
             app.state.mark_dirty();
@@ -2540,20 +2532,14 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
     let mut value = current_value;
     let response = if control.kind == RigControlKind::Toggle {
         let mut enabled = value >= 0.5;
-        let response = crate::ui::switch(ui, &mut enabled, "Enabled");
+        let response = c::switch(ui, "Enabled", &mut enabled);
         value = if enabled { 1.0 } else { 0.0 };
         response
     } else {
-        ui.add(
-            egui::Slider::new(&mut value, control.min_value..=control.max_value)
-                .text("Value")
-                .clamp_to_range(true),
-        )
+        ui.add(Rail::new("Value", &mut value, control.min_value..=control.max_value).decimals(3))
     };
     if response.changed() {
-        // Copied only as an edit begins, not every frame the slider shows.
-        let before_value =
-            (response.drag_started() || response.gained_focus()).then(|| app.state.project.clone());
+        let before_value = c::first_change(ui).then(|| app.state.project.clone());
         if set_control_value(
             &mut app.state.project,
             q0rg_id,
@@ -2752,33 +2738,23 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
 
 fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
     if app.session.rig_mode == RigMode::Pro {
-        ui.horizontal(|ui| {
-            ui.label("Blend");
-            ui.add(
-                egui::Slider::new(&mut app.session.rig_pose_blend_weight, 0.0..=1.0)
-                    .show_value(true),
-            );
-            egui::ComboBox::from_id_source("rig_pose_blend_mode")
-                .selected_text(match app.session.rig_pose_blend_mode {
-                    RigPoseBlendMode::Override => "Override",
-                    RigPoseBlendMode::Additive => "Additive",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut app.session.rig_pose_blend_mode,
-                        RigPoseBlendMode::Override,
-                        "Override",
-                    );
-                    ui.selectable_value(
-                        &mut app.session.rig_pose_blend_mode,
-                        RigPoseBlendMode::Additive,
-                        "Additive",
-                    );
-                });
-        });
+        ui.add(Rail::new(
+            "Blend",
+            &mut app.session.rig_pose_blend_weight,
+            0.0..=1.0,
+        ));
+        c::choices(
+            ui,
+            &mut app.session.rig_pose_blend_mode,
+            &[
+                (RigPoseBlendMode::Override, "Override", None),
+                (RigPoseBlendMode::Additive, "Additive", None),
+            ],
+            Strip::Options,
+        );
     }
     ui.horizontal(|ui| {
-        crate::ui::section_title(ui, "Poses");
+        c::title(ui, Mark::Key, "Poses");
         if ui.small_button("Save current").clicked() {
             let before = app.state.project.clone();
             if let Some(pose_id) =
@@ -3075,7 +3051,7 @@ pub(crate) fn render_pose_tween_options(app: &mut EditorApp, ui: &mut Ui, q0rg_i
         .unwrap_or(Easing::Linear);
     let mut requested = None;
     ui.add_enabled_ui(!spans.is_empty(), |ui| {
-        if crate::ui::switch(ui, &mut tween, "Tween between poses").on_hover_text(
+        if c::toggle(ui,Some(Mark::Icon(Icon::Tween)),"Tween between poses",&mut tween,false).on_hover_text(
             "Applies to the selected bone/control's surrounding pose keys. New poses hold by default."
         ).changed() {
             requested = Some(if tween { easing } else { Easing::Hold });
@@ -3401,7 +3377,7 @@ fn bake_ik_pose_to_fk(
 }
 
 fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    crate::ui::section_header(ui, "Constraints");
+    c::header(ui, Mark::Icon(Icon::Parenting), "Constraints");
     let constraints = rig_for_q0rg(&app.state.project, q0rg_id)
         .map(|rig| rig.constraints.clone())
         .unwrap_or_default();
@@ -3428,7 +3404,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         .unwrap_or_default();
 
     if constraints.is_empty() {
-        ui.label("none");
+        c::note(ui, "No constraints yet.");
     }
 
     for constraint in constraints {
@@ -3661,9 +3637,8 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                 .changed();
                             ui.end_row();
                             ui.label("Weight");
-                            weight_changed |= ui
-                                .add(egui::Slider::new(&mut edited_weight, 0.0..=1.0))
-                                .changed();
+                            weight_changed |=
+                                ui.add(weight_rail(ui, &mut edited_weight, 0.0)).changed();
                             ui.end_row();
                         });
                 });
@@ -3698,7 +3673,9 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         );
                     }
                     if did_change {
-                        app.history.snapshot_with_session(&before, &app.session);
+                        if c::first_change(ui) {
+                            app.history.snapshot_with_session(&before, &app.session);
+                        }
                         app.state.mark_dirty();
                     }
                 }
@@ -3771,12 +3748,12 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                             ui.end_row();
                             ui.label("Position weight");
                             changed |= ui
-                                .add(egui::Slider::new(&mut edited_position_weight, 0.0..=1.0))
+                                .add(weight_rail(ui, &mut edited_position_weight, 0.0))
                                 .changed();
                             ui.end_row();
                             ui.label("Rotation weight");
                             changed |= ui
-                                .add(egui::Slider::new(&mut edited_rotation_weight, 0.0..=1.0))
+                                .add(weight_rail(ui, &mut edited_rotation_weight, 0.0))
                                 .changed();
                             ui.end_row();
                         });
@@ -3800,7 +3777,9 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         },
                     )
                 {
-                    app.history.snapshot_with_session(&before, &app.session);
+                    if c::first_change(ui) {
+                        app.history.snapshot_with_session(&before, &app.session);
+                    }
                     app.state.mark_dirty();
                 }
             }
@@ -3886,9 +3865,8 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                 .changed();
                             ui.end_row();
                             ui.label("Weight");
-                            weight_changed |= ui
-                                .add(egui::Slider::new(&mut edited_weight, 0.0..=1.0))
-                                .changed();
+                            weight_changed |=
+                                ui.add(weight_rail(ui, &mut edited_weight, 0.0)).changed();
                             ui.end_row();
                         });
                 });
@@ -3929,7 +3907,9 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         );
                     }
                     if did_change {
-                        app.history.snapshot_with_session(&before, &app.session);
+                        if c::first_change(ui) {
+                            app.history.snapshot_with_session(&before, &app.session);
+                        }
                         app.state.mark_dirty();
                     }
                 }
@@ -3969,19 +3949,11 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         );
                         delete = icon_button(ui, Icon::Delete, "Delete constraint").clicked();
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("FK");
-                        let response = ui.add(
-                            egui::Slider::new(&mut current_weight, 0.0..=1.0)
-                                .show_value(false)
-                                .clamp_to_range(true),
-                        );
-                        snapshot |= response.drag_started() || response.gained_focus();
-                        weight_changed |= response.changed();
-                        ui.label("IK");
-                        ui.label(format!("{:.0}%", current_weight * 100.0));
-                    });
-                    let response = crate::ui::switch(ui, &mut stretch, "Allow stretch");
+                    let response=ui.add(Rail::new("FK → IK",&mut current_weight,0.0..=1.0))
+                        .on_hover_text("0 follows the bones, 1 follows the IK target.");
+                    snapshot |= response.changed() && c::first_change(ui);
+                    weight_changed |= response.changed();
+                    let response = c::switch(ui,"Allow stretch",&mut stretch);
                     settings_changed |= response.changed();
                     if stretch {
                         ui.horizontal(|ui| {
@@ -4252,7 +4224,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    crate::ui::section_header(ui, "Pose drivers + mirror metadata");
+    c::header(ui, Mark::Swap, "Pose drivers & mirroring");
     let snapshot = rig_for_q0rg(&app.state.project, q0rg_id).cloned();
     let Some(snapshot) = snapshot else {
         return;
@@ -4440,14 +4412,10 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                         .changed();
                     ui.end_row();
                     ui.label("Weight min");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut weight_min, 0.0..=1.0))
-                        .changed();
+                    changed |= ui.add(weight_rail(ui, &mut weight_min, 0.0)).changed();
                     ui.end_row();
                     ui.label("Weight max");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut weight_max, 0.0..=1.0))
-                        .changed();
+                    changed |= ui.add(weight_rail(ui, &mut weight_max, 0.0)).changed();
                     ui.end_row();
                     ui.label("Mode");
                     egui::ComboBox::from_id_source(("pose_driver_mode", driver.driver_id))
@@ -4486,7 +4454,9 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                     current.weight_max = weight_max;
                     current.mode = mode;
                 }
-                app.history.snapshot_with_session(&before, &app.session);
+                if c::first_change(ui) {
+                    app.history.snapshot_with_session(&before, &app.session);
+                }
                 app.state.mark_dirty();
             }
         }
@@ -4494,7 +4464,7 @@ fn render_pro_pose_metadata(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    crate::ui::section_header(ui, "Drawing substitutions");
+    c::header(ui, Mark::Symbol, "Drawing substitutions");
     let selected_scalar = app.session.rig_selected_control.and_then(|id| {
         rig_for_q0rg(&app.state.project, q0rg_id).and_then(|rig| {
             rig.controls
@@ -4677,7 +4647,11 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
 }
 
 fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
-    crate::ui::section_header(ui, "Vector deformers");
+    c::header(
+        ui,
+        Mark::Tool(crate::state::Tool::Subselect),
+        "Vector deformers",
+    );
     ui.horizontal_wrapped(|ui| {
         for (label, kind) in [("Auto skin", 0_u8), ("Bend", 1_u8), ("Cage", 2_u8)] {
             if ui.button(label).clicked() {
@@ -4720,7 +4694,6 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         .map(|rig| rig.deformers.clone())
         .unwrap_or_default();
     if deformers.is_empty() {
-        ui.label("none");
         return;
     }
     for deformer in deformers {
@@ -4777,7 +4750,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                         let name = bone_names.iter().find(|(node_id, _)| *node_id == weight.node_id)
                                             .map(|(_, name)| name.as_str()).unwrap_or("missing bone");
                                         ui.label(name);
-                                        changed |= ui.add(egui::Slider::new(&mut weight.weight, 0.001..=1.0).show_value(true)).changed();
+                                        changed |= ui.add(weight_rail(ui, &mut weight.weight, 0.001)).changed();
                                         if icon_button_enabled(ui, can_remove, Icon::Delete, "Remove bone weight").clicked() {
                                             remove_index = Some(index);
                                         }
@@ -4800,7 +4773,7 @@ fn render_pro_deformers(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
                                         if let Some(RigDeformer::Skin { anchors, .. }) = rig.deformers.iter_mut().find(|candidate| candidate.id() == id) {
                                             if let Some(anchor) = anchors.iter_mut().find(|anchor| anchor.path_index == path_index && anchor.anchor_index == anchor_index) {
                                                 anchor.weights = edited;
-                                                app.history.snapshot_with_session(&before, &app.session);
+                                                if c::first_change(ui){app.history.snapshot_with_session(&before, &app.session);}
                                                 app.state.mark_dirty();
                                             }
                                         }

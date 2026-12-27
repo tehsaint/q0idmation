@@ -39,8 +39,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
         });
         ui.add_space(4.0);
     }
-    crate::ui::section_header(ui, "Shared effects");
-    ui.label(egui::RichText::new("Changes apply to every selected object").small());
+    super::super::controls::note(ui, "Edits apply to all selected objects.");
     let locked = refs
         .iter()
         .any(|r| app.state.project.layer_is_locked(r.q0rg_id, r.layer_id));
@@ -65,16 +64,6 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
         return;
     }
 
-    let gesture = ui.id().with("multi_fx_drag");
-    let held = ui.input(|input| input.pointer.primary_down());
-    let recorded = ui.data_mut(|data| {
-        if held {
-            data.get_temp::<bool>(gesture).unwrap_or(false)
-        } else {
-            data.remove::<bool>(gesture);
-            false
-        }
-    });
     let already_keyframed = refs.iter().zip(&frames).all(|(reference, frame)| {
         app.state
             .project
@@ -90,12 +79,9 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
             .is_some_and(|placement| placement.frame == *frame)
     });
     if already_keyframed {
-        if !recorded {
+        if super::super::controls::first_change(ui) {
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
-            if held {
-                ui.data_mut(|data| data.insert_temp(gesture, true));
-            }
         }
         let mut locators = Vec::with_capacity(refs.len());
         for (reference, fx) in refs.iter().zip(updated) {
@@ -128,12 +114,9 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
         };
         placement.fx = fx;
     }
-    if !recorded {
+    if super::super::controls::first_change(ui) {
         app.history
             .snapshot_with_session(&app.state.project, &app.session);
-        if held {
-            ui.data_mut(|data| data.insert_temp(gesture, true));
-        }
     }
     let mut edited_layers = BTreeMap::<u16, BTreeMap<u16, u16>>::new();
     for (reference, frame) in refs.iter().zip(&frames) {

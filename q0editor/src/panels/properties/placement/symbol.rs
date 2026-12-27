@@ -5,7 +5,9 @@ use egui::Ui;
 use crate::app::{Action, EditorApp};
 use crate::state::PlacementRef;
 
+use super::super::controls::{self as c, Mark};
 use super::{playback, PlacementEdit};
+use crate::ui::Icon;
 
 pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, draft: &mut PlacementEdit, child_id: u16) {
     let PlacementRef {
@@ -37,7 +39,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, draft: &mut PlacementEdit
                     });
                 }
             } else {
-                crate::ui::section_title(ui, "Group");
+                c::title(ui, Mark::Icon(Icon::ObjectDrawing), "Group");
             }
             if ui
                 .add_enabled(unlocked, egui::Button::new("Convert to Symbol…"))
@@ -68,38 +70,34 @@ fn symbol_actions(
         layer_id,
         placement_idx,
     } = reference;
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        crate::ui::section_title(ui, "Symbol");
-        if ui
-            .add_enabled(unlocked, egui::Button::new("Replace q0rg"))
-            .clicked()
-        {
-            app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(unlocked, egui::Button::new("Duplicate Symbol"))
-            .on_hover_text(
-                "Create an independent copy, including nested symbols, without changing the original",
-            )
-            .clicked()
-        {
-            app.queue(Action::PromptSymbol(
-                crate::symbol_prompt::SymbolRequest::Duplicate(q0rg_id, layer_id, placement_idx),
-            ));
-        }
-        if ui
-            .add_enabled(unlocked, egui::Button::new("Make Variant"))
-            .on_hover_text(
-                "Copy this symbol as a variant of it (a broken, dented or wounded version), \
-                 show the copy here and start drawing on it",
-            )
-            .clicked()
-        {
-            app.queue(Action::MakeVariant(q0rg_id, layer_id, placement_idx));
-        }
+    ui.add_space(2.);
+    ui.add_enabled_ui(unlocked, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if c::action(ui, Mark::Swap, "Replace")
+                .on_hover_text("Replace this q0rg")
+                .clicked()
+            {
+                app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
+            }
+            if c::action(ui, Mark::Icon(Icon::ObjectDrawing), "Duplicate")
+                .on_hover_text("Make an independent copy, including nested symbols")
+                .clicked()
+            {
+                app.queue(Action::PromptSymbol(
+                    crate::symbol_prompt::SymbolRequest::Duplicate(
+                        q0rg_id,
+                        layer_id,
+                        placement_idx,
+                    ),
+                ));
+            }
+            if c::action(ui, Mark::Icon(Icon::Parenting), "Variant")
+                .on_hover_text("Make a variant and start drawing on it")
+                .clicked()
+            {
+                app.queue(Action::MakeVariant(q0rg_id, layer_id, placement_idx));
+            }
+        });
     });
     let family = crate::variants::family(&app.state.project, child_id);
     if family.len() > 1 {

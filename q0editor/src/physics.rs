@@ -1614,12 +1614,7 @@ impl Edit {
     }
 
     pub(crate) fn color(&mut self, ui: &mut Ui, value: &mut Rgba) {
-        let mut color = Color32::from_rgba_unmultiplied(value.r, value.g, value.b, value.a);
-        let response = crate::color_picker::color_edit_button_srgba(ui, &mut color);
-        if response.changed() {
-            let [r, g, b, a] = color.to_srgba_unmultiplied();
-            *value = Rgba { r, g, b, a };
-        }
+        let response = crate::color_picker::edit_rgba(ui, value);
         self.note(&response);
     }
 }

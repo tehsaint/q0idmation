@@ -1,3 +1,5 @@
+use super::super::controls::{self as c, Mark, Rail, Track};
+use crate::ui::Icon;
 use egui::Ui;
 use q0s_format::v2::{Asset, AudioClip};
 
@@ -38,11 +40,16 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) -> bool {
         .unwrap_or_else(|| format!("Audio {}", clip.asset_id));
     let source_seconds =
         header.audio_samples_per_channel as f64 / f64::from(header.spec.audio_sample_rate.max(1));
-    crate::ui::section_header(ui, &name);
+    c::header(ui, Mark::Sound, &name);
     ui.label(
         egui::RichText::new(format!(
-            "{source_seconds:.2}s · {} Hz · {} channels",
-            header.spec.audio_sample_rate, header.spec.audio_channels
+            "{source_seconds:.2} s · {} Hz · {}",
+            header.spec.audio_sample_rate,
+            match header.spec.audio_channels {
+                1 => "Mono".to_owned(),
+                2 => "Stereo".to_owned(),
+                n => format!("{n} ch"),
+            }
         ))
         .small()
         .color(app.settings.theme.text_dim.to_color32()),
@@ -57,7 +64,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) -> bool {
         .find(|q| q.q0rg_id == q0rg_id)
         .map(|q| q.frame_count)
         .unwrap_or(1);
-    let mut snapshot = clip_controls(
+    clip_controls(
         ui,
         &mut clip,
         reference,
@@ -70,7 +77,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) -> bool {
     let mut keyframe_action = None;
     let mut remove_clip = false;
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Play clip").clicked() {
+        if c::action(ui, Mark::Icon(Icon::Play), "Play clip").clicked() {
             app.session.current_layer_id = layer_id;
             app.session
                 .set_timeline_frame(clip.start_frame, timeline_length);
@@ -126,25 +133,21 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) -> bool {
             clip.fade_in_ms = 0;
             clip.fade_out_ms = 0;
             clip.muted = false;
-            snapshot = true;
         }
     });
     if remove_clip {
         app.remove_audio_clip(reference.clip_idx);
         return true;
     }
-    ui.label(
-        egui::RichText::new(
-            "Plays as far as this layer's timeline runs. Sounds can overlap and share layers with artwork.",
-        )
-        .small()
-        .color(app.settings.theme.text_dim.to_color32()),
+    c::note(
+        ui,
+        "Clips can overlap on the same layer. Playback ends with the layer.",
     );
-    if snapshot {
-        app.history
-            .snapshot_with_session(&app.state.project, &app.session);
-    }
     if clip != original && !locked {
+        if c::first_change(ui) {
+            app.history
+                .snapshot_with_session(&app.state.project, &app.session);
+        }
         app.state.project.audio_clips[reference.clip_idx] = clip;
         app.state.mark_dirty();
         if app.session.playing {
@@ -214,92 +217,68 @@ fn clip_controls(
     timeline_length: u16,
     fps: u16,
     locked: bool,
-) -> bool {
-    let mut snapshot = false;
+) {
     ui.add_enabled_ui(!locked, |ui| {
-        egui::Grid::new("audio_clip_properties")
-            .num_columns(2)
-            .spacing([10.0, 7.0])
-            .show(ui, |ui| {
-                ui.label("Timeline");
-                ui.label(format!(
-                    "{}–{} · {:.2}s",
-                    clip.start_frame + 1,
-                    reference.end_frame_exclusive,
-                    f64::from(reference.end_frame_exclusive - clip.start_frame)
-                        / f64::from(fps.max(1))
-                ));
-                ui.end_row();
-                ui.label("Source start");
-                let mut seconds = clip.source_offset_samples as f64 / 48_000.0;
-                let response = ui.add(
-                    egui::DragValue::new(&mut seconds)
-                        .speed(0.01)
-                        .suffix(" s")
-                        .clamp_range(0.0..=(source_seconds - 1.0 / 48_000.0).max(0.0)),
-                );
-                snapshot |= response.drag_started() || response.gained_focus();
-                if response.changed() {
-                    clip.source_offset_samples = (seconds * 48_000.0).round() as u64;
-                }
-                ui.end_row();
-                ui.label("Length");
-                ui.horizontal(|ui| {
-                    let mut full = clip.duration_frames.is_none();
-                    let response = crate::ui::switch(ui, &mut full, "Full source");
-                    snapshot |= response.changed();
-                    if response.changed() {
-                        clip.duration_frames = if full {
-                            None
-                        } else {
-                            Some(reference.end_frame_exclusive - clip.start_frame)
-                        };
-                    }
-                    if let Some(mut frames) = clip.duration_frames {
-                        let response = ui.add(
-                            egui::DragValue::new(&mut frames)
-                                .suffix(" frames")
-                                .clamp_range(
-                                    1..=timeline_length.saturating_sub(clip.start_frame).max(1),
-                                ),
-                        );
-                        snapshot |= response.drag_started() || response.gained_focus();
-                        if response.changed() {
-                            clip.duration_frames = Some(frames);
-                        }
-                    }
-                });
-                ui.end_row();
-                ui.label("Volume");
-                let mut percent = clip.gain * 100.0;
-                let response = ui.add(egui::Slider::new(&mut percent, 0.0..=400.0).suffix("%"));
-                snapshot |= response.drag_started() || response.gained_focus();
-                if response.changed() {
-                    clip.gain = percent / 100.0;
-                }
-                ui.end_row();
-                ui.label("Balance");
-                let response = ui.add(egui::Slider::new(&mut clip.pan, -1.0..=1.0).text("L / R"));
-                snapshot |= response.drag_started() || response.gained_focus();
-                ui.end_row();
-                for (label, value) in [
-                    ("Fade in", &mut clip.fade_in_ms),
-                    ("Fade out", &mut clip.fade_out_ms),
-                ] {
-                    ui.label(label);
-                    let response = ui.add(
-                        egui::DragValue::new(value)
-                            .speed(10.0)
-                            .suffix(" ms")
-                            .clamp_range(0..=60_000),
-                    );
-                    snapshot |= response.drag_started() || response.gained_focus();
-                    ui.end_row();
-                }
-                ui.label("Mute");
-                snapshot |= crate::ui::switch(ui, &mut clip.muted, "").changed();
-                ui.end_row();
+        c::row(ui, "Timeline", |ui| {
+            ui.label(format!(
+                "{}–{} · {:.2}s",
+                clip.start_frame + 1,
+                reference.end_frame_exclusive,
+                f64::from(reference.end_frame_exclusive - clip.start_frame) / f64::from(fps.max(1))
+            ));
+        });
+        let mut seconds = clip.source_offset_samples as f64 / 48_000.;
+        let start = c::row(ui, "Source start", |ui| {
+            c::number(
+                ui,
+                egui::DragValue::new(&mut seconds)
+                    .speed(0.01)
+                    .suffix(" s")
+                    .clamp_range(0.0..=(source_seconds - 1.0 / 48_000.0).max(0.)),
+            )
+        });
+        if start.changed() {
+            clip.source_offset_samples = (seconds * 48_000.).round() as u64;
+        }
+        let mut full = clip.duration_frames.is_none();
+        if c::switch(ui, "Full source", &mut full).changed() {
+            clip.duration_frames =
+                (!full).then_some(reference.end_frame_exclusive - clip.start_frame);
+        }
+        if let Some(frames) = clip.duration_frames.as_mut() {
+            c::row(ui, "Length", |ui| {
+                c::number(
+                    ui,
+                    egui::DragValue::new(frames)
+                        .suffix(" frames")
+                        .clamp_range(1..=timeline_length.saturating_sub(clip.start_frame).max(1)),
+                )
             });
+        }
+        c::header(ui, Mark::Sound, "Mix");
+        let mut percent = clip.gain * 100.;
+        let volume = ui.add(
+            Rail::new("Volume", &mut percent, 0.0..=400.0)
+                .track(Track::Steps)
+                .suffix("%"),
+        );
+        if volume.changed() {
+            clip.gain = percent / 100.;
+        }
+        ui.add(Rail::new("Balance", &mut clip.pan, -1.0..=1.0).track(Track::Balance))
+            .on_hover_text("Left −1 · centre 0 · right +1");
+        for (label, value, track) in [
+            ("Fade in", &mut clip.fade_in_ms, Track::Size),
+            ("Fade out", &mut clip.fade_out_ms, Track::Taper),
+        ] {
+            ui.add(
+                Rail::new(label, value, 0..=60_000)
+                    .curved()
+                    .track(track)
+                    .speed(10.)
+                    .suffix(" ms"),
+            );
+        }
+        c::switch(ui, "Mute", &mut clip.muted);
     });
-    snapshot
 }

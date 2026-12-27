@@ -12,7 +12,11 @@ use q0s_format::v2::Target;
 use crate::app::EditorApp;
 use crate::state::Selection;
 
-use super::placement;
+use super::{
+    controls::{self as c, Mark},
+    placement,
+};
+use crate::ui::Icon;
 
 /// The name of the selection's page, or `None` with nothing selected.
 pub(super) fn label(app: &EditorApp) -> Option<&'static str> {
@@ -115,7 +119,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
                 _ => None,
             });
         if let Some(symbol) = symbol {
-            crate::ui::section_header(ui, crate::graphics::display_q0rg_name(symbol));
+            c::header(ui, Mark::Symbol, crate::graphics::display_q0rg_name(symbol));
         }
     }
     let timeline_tweens = crate::easing::selected_tween_targets(app);
@@ -147,7 +151,11 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             shapes::selected_stroke_properties(app, ui);
         }
         Selection::Paths(refs) => {
-            crate::ui::section_header(ui, &format!("{} contours", refs.len()));
+            c::header(
+                ui,
+                Mark::Icon(Icon::Graphics),
+                &format!("{} contours", refs.len()),
+            );
             ui.label(
                 egui::RichText::new("Delete removes only these selected contours")
                     .color(app.settings.theme.text_dim.to_color32())
@@ -156,7 +164,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             shapes::selected_stroke_properties(app, ui);
         }
         Selection::StrokeSegment(segment) => {
-            crate::ui::section_header(ui, "Stroke segment");
+            c::header(ui, Mark::Icon(Icon::Graphics), "Stroke segment");
             ui.label(
                 egui::RichText::new(format!("Segment {}", segment.segment_idx + 1))
                     .color(app.settings.theme.text_dim.to_color32())
@@ -278,7 +286,11 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             shapes::selected_stroke_properties(app, ui);
         }
         Selection::Multi(refs) => {
-            crate::ui::section_header(ui, &format!("{} objects", refs.len()));
+            c::header(
+                ui,
+                Mark::Icon(Icon::ObjectDrawing),
+                &format!("{} objects", refs.len()),
+            );
             if app.session.onion.edit_frames {
                 shapes::selected_stroke_properties(app, ui);
             }

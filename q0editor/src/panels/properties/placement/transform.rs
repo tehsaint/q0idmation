@@ -7,6 +7,7 @@ use q0s_format::v2::{Transform2D, Vec2};
 use crate::app::EditorApp;
 use crate::state::PlacementRef;
 
+use super::super::controls::{self as c, Mark};
 use super::PlacementEdit;
 
 pub(super) fn render(
@@ -20,7 +21,23 @@ pub(super) fn render(
     let current_frame = draft.current_frame;
     let q0rg_id = draft.reference.q0rg_id;
     let mut transform = draft.transform;
-    crate::ui::section_header(ui, "Placement");
+    c::bar(ui, Mark::Transform, "Placement", |ui| {
+        let held = source_frame != current_frame;
+        let label = if held {
+            format!("{} → {}", source_frame + 1, current_frame + 1)
+        } else {
+            format!("Keyframe {}", source_frame + 1)
+        };
+        let badge = c::title(ui, Mark::Key, &label);
+        if held {
+            let hint = if rig_bound {
+                "The bone binding stays connected.".to_owned()
+            } else {
+                format!("An edit creates a key at frame {}.", current_frame + 1)
+            };
+            badge.on_hover_text(format!("Held from frame {}. {hint}", source_frame + 1));
+        }
+    });
     if rig_bound {
         ui.label(
             egui::RichText::new("transform edits the rig pose; linked bones stay connected")
@@ -29,86 +46,52 @@ pub(super) fn render(
         );
         crate::rigging::render_pose_tween_options(app, ui, q0rg_id);
     }
-    if source_frame != current_frame {
-        let held_message = if rig_bound {
-            format!(
-                "held from frame {}; bone binding stays connected",
-                source_frame + 1
-            )
-        } else {
-            format!(
-                "held from frame {}; editing creates a keyframe at {}",
-                source_frame + 1,
-                current_frame + 1
-            )
-        };
-        ui.label(
-            egui::RichText::new(held_message)
-                .small()
-                .color(app.settings.theme.text_dim.to_color32()),
-        );
-    }
-    egui::Grid::new("placement_props")
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("Keyframe");
-            ui.label(format!("{}", source_frame + 1));
-            ui.end_row();
-
-            let mut row =
-                |ui: &mut Ui, label: &str, widget: egui::DragValue<'_>| -> egui::Response {
-                    ui.label(label);
-                    let response = ui.add(widget);
-                    if response.drag_started() || response.gained_focus() {
-                        draft.changes.wants_snapshot = true;
-                    }
-                    if response.changed() {
-                        draft.changes.transform_dirty = true;
-                    }
-                    ui.end_row();
-                    response
-                };
-            row(ui, "X", egui::DragValue::new(&mut transform.tx).speed(0.5));
-            row(ui, "Y", egui::DragValue::new(&mut transform.ty).speed(0.5));
-            let scale_x_response = row(
-                ui,
-                "Scale X",
+    let pos = c::row(ui, "Position", |ui| {
+        c::pair(
+            ui,
+            ["X", "Y"],
+            [
+                egui::DragValue::new(&mut transform.tx).speed(0.5),
+                egui::DragValue::new(&mut transform.ty).speed(0.5),
+            ],
+        )
+    });
+    let scale = c::row(ui, "Scale", |ui| {
+        c::pair(
+            ui,
+            ["X", "Y"],
+            [
                 egui::DragValue::new(&mut transform.sx)
                     .speed(0.01)
                     .clamp_range(-64.0..=64.0),
-            );
-            if scale_x_response.changed() {
-                transform.sx = crate::tools::valid_scale(transform.sx);
-            }
-            let scale_y_response = row(
-                ui,
-                "Scale Y",
                 egui::DragValue::new(&mut transform.sy)
                     .speed(0.01)
                     .clamp_range(-64.0..=64.0),
-            );
-            if scale_y_response.changed() {
-                transform.sy = crate::tools::valid_scale(transform.sy);
-            }
-            let mut rotation_degrees = transform.rotation.to_degrees();
-            let rotation_response = row(
-                ui,
-                "Rotation (deg)",
-                egui::DragValue::new(&mut rotation_degrees).speed(1.0),
-            );
-            if rotation_response.changed() {
-                let pivot =
-                    rotation_pivot(app, draft.reference, current_frame, transform, source_pivot);
-                let world = Affine::from_transform(transform).apply(pivot);
-                transform = crate::tools::rotate_placement_about_local_point(
-                    transform,
-                    pivot,
-                    world,
-                    rotation_degrees.to_radians() - transform.rotation,
-                );
-                draft.rotation_pivot = Some(pivot);
-            }
-        });
+            ],
+        )
+    });
+    if scale[0].changed() {
+        transform.sx = crate::tools::valid_scale(transform.sx);
+    }
+    if scale[1].changed() {
+        transform.sy = crate::tools::valid_scale(transform.sy);
+    }
+    let mut degrees = transform.rotation.to_degrees();
+    let rotation = c::angle(ui, "Rotation", &mut degrees, false);
+    if rotation.changed() {
+        let pivot = rotation_pivot(app, draft.reference, current_frame, transform, source_pivot);
+        let world = Affine::from_transform(transform).apply(pivot);
+        transform = crate::tools::rotate_placement_about_local_point(
+            transform,
+            pivot,
+            world,
+            degrees.to_radians() - transform.rotation,
+        );
+        draft.rotation_pivot = Some(pivot);
+    }
+    for r in pos.iter().chain(&scale).chain([&rotation]) {
+        draft.changes.transform_dirty |= r.changed();
+    }
     draft.transform = transform;
 }
 

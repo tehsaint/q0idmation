@@ -32,7 +32,7 @@ pub(super) enum ToolIcon {
 }
 
 impl ToolIcon {
-    const fn for_tool(tool: Tool) -> Self {
+    pub(super) const fn for_tool(tool: Tool) -> Self {
         match tool {
             Tool::Select => Self::SelectPointer,
             Tool::Lasso => Self::Lasso,
@@ -641,8 +641,7 @@ fn render_paint_well(app: &mut EditorApp, ui: &mut Ui) {
             colors::arm(&ctx);
         }
         let look = if slot == Slot::Fill { &fill } else { &stroke };
-        let mut color =
-            Color32::from_rgba_unmultiplied(look.color.r, look.color.g, look.color.b, look.color.a);
+        let mut color = look.color;
         let mut gradient = look.gradient.clone();
         let mut none = look.none;
         let allowed = colors::none_allowed(&app.session, slot);
@@ -667,9 +666,8 @@ fn render_paint_well(app: &mut EditorApp, ui: &mut Ui) {
             },
         );
         if changed {
-            let [r, g, b, a] = color.to_srgba_unmultiplied();
             let paint = colors::Look {
-                color: q0s_format::v2::Rgba { r, g, b, a },
+                color,
                 gradient,
                 none,
             }

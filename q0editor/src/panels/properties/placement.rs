@@ -31,17 +31,9 @@ struct PlacementEdit {
 
 #[derive(Default)]
 struct Changes {
-    wants_snapshot: bool,
     transform_dirty: bool,
     fx_dirty: bool,
     manual_playback_edit: Option<Q0rgPlayback>,
-}
-
-impl Changes {
-    fn mark_fx(&mut self) {
-        self.fx_dirty = true;
-        self.wants_snapshot = true;
-    }
 }
 
 pub(super) fn render(
@@ -129,17 +121,14 @@ pub(super) fn render(
         &mut draft.fx,
         current_frame,
         draft.active.playback_start_frame,
-        &mut draft.changes.fx_dirty,
-        &mut draft.changes.wants_snapshot,
     );
 
     let before = draft.fx;
     effects::render(ui, &mut draft.fx, &[before]);
-    if draft.fx != before {
-        draft.changes.mark_fx();
-    }
+    draft.changes.fx_dirty =
+        draft.fx != draft.active.fx || draft.changes.manual_playback_edit.is_some();
     object_actions(app, ui, true);
-    edit::commit(app, draft);
+    edit::commit(app, ui, draft);
 }
 
 pub(super) fn object_actions(app: &mut EditorApp, ui: &mut Ui, single: bool) {

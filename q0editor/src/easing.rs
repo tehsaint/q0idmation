@@ -592,23 +592,9 @@ pub fn render_tween_properties(
     placement_idx: usize,
     tween: Tween,
 ) {
-    ui.separator();
-    ui.label(
-        egui::RichText::new(match tween {
-            Tween::None => "Tween",
-            Tween::Shape { .. } => "Shape tween",
-            Tween::Linear { .. } | Tween::Eased { .. } => "Motion tween",
-        })
-        .strong(),
-    );
+    use crate::panels::properties::controls as c;
     if tween.to_frame().is_none() {
-        ui.label(
-            egui::RichText::new(
-                "Select a non-keyframe timeline cell between two keyframes to create a tween.",
-            )
-            .small()
-            .color(app.settings.theme.text_dim.to_color32()),
-        );
+        c::note(ui, "To create a tween, select a frame between two keys.");
         return;
     }
     render_tween_controls(
@@ -620,20 +606,17 @@ pub fn render_tween_properties(
             placement_idx,
             camera_frame: None,
         }],
-        false,
     );
 }
 
 pub fn render_selected_tween_properties(app: &mut EditorApp, ui: &mut Ui, targets: &[TweenRef]) {
-    render_tween_controls(app, ui, targets, true);
+    render_tween_controls(app, ui, targets);
 }
 
-fn render_tween_controls(
-    app: &mut EditorApp,
-    ui: &mut Ui,
-    targets: &[TweenRef],
-    timeline_selection: bool,
-) {
+fn render_tween_controls(app: &mut EditorApp, ui: &mut Ui, targets: &[TweenRef]) {
+    use crate::panels::properties::controls::{self as c, Mark};
+    // The Force panel also embeds this inspector outside Properties.
+    c::begin_gesture(ui);
     let records = targets
         .iter()
         .copied()
@@ -651,28 +634,30 @@ fn render_tween_controls(
             spans.insert((target.layer_id, *start, end));
         }
     }
-    if timeline_selection {
-        ui.label(
-            egui::RichText::new({
-                let kind = if records.iter().all(|(_, _, tween)| tween.is_shape()) {
-                    TweenKind::Shape.label()
-                } else if records.iter().any(|(_, _, tween)| tween.is_shape()) {
-                    "tween"
-                } else {
-                    TweenKind::Motion.label()
-                };
-                if spans.len() == 1 {
-                    format!("1 {kind}")
-                } else {
-                    format!("{} {kind}s", spans.len())
-                }
-            })
-            .strong(),
+    use crate::ui::Icon;
+    let (icon, kind) = if records[0].0.camera_frame.is_some() {
+        (Icon::Camera, "Camera tween")
+    } else if records.iter().all(|(_, _, tween)| tween.is_shape()) {
+        (Icon::ShapeTween, "Shape tween")
+    } else if records.iter().any(|(_, _, tween)| tween.is_shape()) {
+        (Icon::Tween, "Tween")
+    } else {
+        (Icon::Tween, "Motion tween")
+    };
+    if spans.len() == 1 {
+        c::header(ui, Mark::Icon(icon), kind);
+    } else {
+        c::header(
+            ui,
+            Mark::Icon(icon),
+            &format!("{} {}s", spans.len(), kind.to_lowercase()),
         );
+    }
+    if records.len() > 1 {
         ui.label(
-            egui::RichText::new(format!("{} animated object track(s)", records.len()))
+            egui::RichText::new(format!("{} animated tracks", records.len()))
                 .small()
-                .color(app.settings.theme.text_dim.to_color32()),
+                .color(c::muted(ui)),
         );
     }
 
@@ -688,7 +673,16 @@ fn render_tween_controls(
                     .small()
                     .color(app.settings.theme.text_dim.to_color32()),
             );
-            paint_easing_preview(ui, easing, vec2(ui.available_width().max(120.0), 82.0));
+            let (_, first, tween) = records[0];
+            let span = tween
+                .to_frame()
+                .unwrap_or(first)
+                .saturating_sub(first)
+                .max(1);
+            let progress = (f32::from(app.session.current_frame.saturating_sub(first))
+                / f32::from(span))
+            .min(1.);
+            paint_easing_preview(ui, easing, progress);
         }
         None => {
             ui.label(
@@ -756,7 +750,9 @@ fn render_tween_controls(
     });
 
     if let Some(easing) = requested {
-        apply_tween_easing(app, &target_refs, easing);
+        if common_easing != Some(easing) {
+            apply_tween_easing(app, &target_refs, easing, c::first_change(ui));
+        }
     }
     if remove {
         remove_tweens(app, &target_refs);
@@ -885,7 +881,7 @@ pub fn render_editor(app: &mut EditorApp, ctx: &egui::Context) {
         });
 
     if apply_curve {
-        apply_tween_easing(app, &state.targets, state.curve.easing());
+        apply_tween_easing(app, &state.targets, state.curve.easing(), true);
     }
     if save_settings {
         sanitize_library(&mut app.settings.easing_presets);
@@ -906,7 +902,7 @@ pub fn sanitize_library(presets: &mut Vec<EasingPreset>) {
     presets.truncate(128);
 }
 
-fn apply_tween_easing(app: &mut EditorApp, targets: &[TweenRef], easing: Easing) {
+fn apply_tween_easing(app: &mut EditorApp, targets: &[TweenRef], easing: Easing, snapshot: bool) {
     let mut changed = targets
         .iter()
         .copied()
@@ -921,8 +917,10 @@ fn apply_tween_easing(app: &mut EditorApp, targets: &[TweenRef], easing: Easing)
         return;
     }
 
-    app.history
-        .snapshot_with_session(&app.state.project, &app.session);
+    if snapshot {
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
+    }
     let mut updated_count = 0usize;
     for target in changed {
         if let Some(camera_frame) = target.camera_frame {
@@ -1090,27 +1088,85 @@ pub(crate) fn easing_label(easing: Easing) -> String {
     }
 }
 
-fn paint_easing_preview(ui: &mut Ui, easing: Easing, size: egui::Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_stroke(
-        rect,
-        3.0,
-        Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
-    );
-    let mut points = Vec::with_capacity(65);
-    for step in 0..=64 {
-        let t = step as f32 / 64.0;
-        let y = easing.sample(t);
-        points.push(pos2(
-            egui::lerp(rect.left()..=rect.right(), t),
-            egui::lerp(rect.bottom()..=rect.top(), y.clamp(-0.25, 1.25)),
-        ));
+/// Inspect a point on the actual easing curve without scrubbing the
+/// document. The runner below the chart follows *distance*, not time.
+fn paint_easing_preview(ui: &mut Ui, easing: Easing, playhead: f32) {
+    use crate::panels::properties::controls as c;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(80.), 99.), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
     }
-    painter.add(egui::Shape::line(
-        points,
-        Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
-    ));
+    let painter = ui.painter_at(rect);
+    let hot = c::hover(ui, &response);
+    let key = c::accent(ui);
+    let ink = ui.visuals().strong_text_color();
+    painter.rect_filled(rect, c::radius(ui), c::surface(ui, 0.044));
+    let plot = egui::Rect::from_min_max(rect.min + vec2(10., 9.), rect.max - vec2(10., 23.));
+    let samples: [f32; 65] = std::array::from_fn(|i| easing.sample(i as f32 / 64.));
+    let low = samples.iter().copied().fold(0., f32::min);
+    let high = samples.iter().copied().fold(1., f32::max);
+    let y = |value: f32| egui::lerp(plot.bottom()..=plot.top(), (value - low) / (high - low));
+    let x = |t| egui::lerp(plot.x_range(), t);
+    let guide = Stroke::new(1.0_f32, c::surface(ui, 0.11));
+    for i in 0..=4 {
+        let t = i as f32 / 4.;
+        painter.vline(x(t), plot.y_range(), guide);
+        painter.hline(plot.x_range(), y(t), guide);
+    }
+    let progress = response.hover_pos().map_or(playhead, |pos| {
+        ((pos.x - plot.left()) / plot.width()).clamp(0., 1.)
+    });
+    let distance = easing.sample(progress);
+    let curve = samples
+        .iter()
+        .enumerate()
+        .map(|(i, v)| pos2(x(i as f32 / 64.), y(*v)))
+        .collect();
+    painter.add(egui::Shape::line(curve, Stroke::new(2.0_f32, key)));
+    let at = pos2(x(progress), y(distance));
+    painter.vline(
+        at.x,
+        plot.y_range(),
+        Stroke::new(1.0_f32, ink.gamma_multiply(0.28 + 0.34 * hot)),
+    );
+    painter.circle(at, 3.2 + hot, key, Stroke::new(1.5_f32, ink));
+    let baseline = rect.bottom() - 10.;
+    painter.hline(
+        plot.x_range(),
+        baseline,
+        Stroke::new(2.0_f32, c::surface(ui, 0.18)),
+    );
+    // Keep the nominal travel visible when the curve overshoots either end.
+    let travel = |v| x((v - low) / (high - low));
+    for end in [travel(0.), travel(1.)] {
+        painter.vline(
+            end,
+            (baseline - 3.)..=(baseline + 3.),
+            Stroke::new(1.3_f32, c::muted(ui)),
+        );
+    }
+    let runner = travel(distance);
+    painter.circle_filled(pos2(runner, baseline), 4., ink);
+    if response.hovered() {
+        let anchor = if progress < 0.5 {
+            egui::Align2::RIGHT_TOP
+        } else {
+            egui::Align2::LEFT_TOP
+        };
+        let pos = if progress < 0.5 {
+            plot.right_top()
+        } else {
+            plot.left_top()
+        };
+        let readout = format!("{:.0}% → {:.1}%", progress * 100., distance * 100.);
+        let galley =
+            painter.layout_no_wrap(readout, egui::TextStyle::Monospace.resolve(ui.style()), ink);
+        let r = anchor.anchor_size(pos, galley.size() + vec2(10., 4.));
+        painter.rect_filled(r, 3., c::surface(ui, 0.1));
+        painter.galley(r.min + vec2(5., 2.), galley, ink);
+    }
+    response.on_hover_cursor(egui::CursorIcon::Crosshair);
 }
 
 fn curve_editor(ui: &mut Ui, state: &mut EasingEditorState) {
@@ -1426,7 +1482,7 @@ mod tests {
             mode: EasingMode::InOut,
         };
 
-        apply_tween_easing(&mut app, &targets, easing);
+        apply_tween_easing(&mut app, &targets, easing, true);
 
         assert_eq!(
             app.state.project.q0rgs[0].layers[0].placements[0]
@@ -1496,7 +1552,7 @@ mod tests {
             mode: EasingMode::InOut,
         };
 
-        apply_tween_easing(&mut app, &targets, easing);
+        apply_tween_easing(&mut app, &targets, easing, true);
 
         assert_eq!(
             app.state.project.runtime.camera.keys[0].tween.easing(),

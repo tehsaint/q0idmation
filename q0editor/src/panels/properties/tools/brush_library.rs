@@ -5,7 +5,10 @@ use egui::Ui;
 use crate::app::EditorApp;
 use crate::state::BrushLibraryFilter;
 
+use super::super::controls::{self as c, Mark, Strip};
 use super::brush_preview;
+use crate::panels::timeline_look::fade;
+use crate::ui::{blend, Icon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrushLibrarySource {
@@ -56,18 +59,104 @@ fn brush_library_entry_visible(filter: BrushLibraryFilter, source: BrushLibraryS
 }
 
 pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        crate::ui::section_title(ui, "Brush library");
-        for filter in BrushLibraryFilter::ALL {
-            ui.selectable_value(
-                &mut app.session.advanced_brush_library_filter,
-                filter,
-                filter.label(),
-            );
-        }
+    use egui::{pos2, vec2, Rect, Sense, Stroke};
+    let id = ui.make_persistent_id("brush_library");
+    let mut library =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+    if response.clicked() {
+        library.toggle(ui);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let hover = fade(
+            ui.ctx(),
+            id.with("hover"),
+            response.hovered() || response.has_focus(),
+            0.1,
+        );
+        let open = fade(ui.ctx(), id.with("expanded"), library.is_open(), 0.16);
+        let key = c::accent(ui);
+        let ink = ui.visuals().text_color();
+        p.rect_filled(
+            rect,
+            c::radius(ui),
+            blend(c::surface(ui, 0.055), key, 0.09 * hover + 0.05 * open),
+        );
+        let caption = Rect::from_min_max(
+            rect.min + vec2(7., 2.),
+            pos2(rect.right() - 27., rect.top() + 23.),
+        );
+        let title = app.session.advanced_brush_preset_name.trim();
+        let title = if title.is_empty() {
+            "Brush library"
+        } else {
+            title
+        };
+        crate::ui::clipped_label(
+            p,
+            caption,
+            title,
+            egui::TextStyle::Body.resolve(ui.style()),
+            ink,
+        );
+        let preview = Rect::from_min_max(rect.min + vec2(9., 23.), rect.max - vec2(9., 4.));
+        brush_preview::paint(ui, id.with("sample"), preview, app.session.advanced_brush);
+        let center = pos2(rect.right() - 14., rect.top() + 12.);
+        let dy = 3. * (1. - 2. * open);
+        p.add(egui::Shape::line(
+            vec![
+                center - vec2(4., dy * 0.5),
+                center + vec2(0., dy * 0.5),
+                center + vec2(4., -dy * 0.5),
+            ],
+            Stroke::new(1.6_f32, ink),
+        ));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            library.is_open(),
+            "Brush library",
+        )
     });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !library.is_open() {
+        response.on_hover_text("Brush library");
+    }
+    let motion = app.settings.timeline_motion;
+    let mut picked = false;
+    let mut body = |ui: &mut Ui| {
+        let filters = BrushLibraryFilter::ALL.map(|f| (f, f.label(), None));
+        c::choices(
+            ui,
+            &mut app.session.advanced_brush_library_filter,
+            &filters,
+            Strip::Options,
+        );
+        egui::ScrollArea::vertical()
+            .id_source("brush_presets")
+            .max_height(205.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| picked = entries(app, ui));
+    };
+    if motion {
+        library.show_body_unindented(ui, body);
+    } else {
+        if library.is_open() {
+            body(ui);
+        }
+        library.store(ui.ctx());
+    }
+    if picked {
+        library.set_open(false);
+        library.store(ui.ctx());
+        ui.ctx().request_repaint();
+    }
+}
 
+fn entries(app: &mut EditorApp, ui: &mut Ui) -> bool {
+    let mut picked = false;
     let entries = advanced_brush_library_entries(&app.settings.advanced_brush_presets);
     let filter = app.session.advanced_brush_library_filter;
     let mut visible = 0usize;
@@ -89,6 +178,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
         };
 
         if advanced_brush_library_card(ui, entry, selected) {
+            picked = true;
             app.session.advanced_brush = entry.settings;
             app.session.advanced_brush_preset_name = entry.name.clone();
             app.session.advanced_brush_selected_preset = match entry.source {
@@ -105,37 +195,51 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
                 .color(app.settings.theme.text_dim.to_color32()),
         );
     }
-    ui.add_space(4.0);
+    picked
 }
 
 fn advanced_brush_library_card(ui: &mut Ui, entry: &BrushLibraryEntry, selected: bool) -> bool {
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::click());
-    let visuals = ui.visuals();
-    let widget = if selected {
-        &visuals.widgets.active
-    } else if response.hovered() {
-        &visuals.widgets.hovered
-    } else {
-        &visuals.widgets.inactive
-    };
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let hover = fade(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+        0.12,
+    );
     let painter = ui.painter();
-    painter.rect_filled(rect, 6.0, widget.bg_fill);
-    painter.rect_stroke(rect, 6.0, widget.bg_stroke);
-
-    painter.text(
-        rect.left_top() + egui::vec2(8.0, 6.0),
-        egui::Align2::LEFT_TOP,
+    let fill = blend(
+        c::surface(ui, 0.04),
+        c::accent(ui),
+        0.1 * hover + if selected { 0.12 } else { 0. },
+    );
+    painter.rect_filled(rect, c::radius(ui), fill);
+    if selected {
+        painter.rect_stroke(
+            rect,
+            c::radius(ui),
+            egui::Stroke::new(1.0_f32, c::accent(ui)),
+        );
+    }
+    crate::ui::clipped_label(
+        painter,
+        egui::Rect::from_min_max(
+            rect.min + egui::vec2(8., 4.),
+            rect.right_top() + egui::vec2(-55., 22.),
+        ),
         &entry.name,
-        egui::FontId::proportional(12.5),
-        visuals.text_color(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
     );
     painter.text(
         rect.right_top() + egui::vec2(-8.0, 7.0),
         egui::Align2::RIGHT_TOP,
         entry.source.label(),
-        egui::FontId::proportional(9.5),
-        visuals.weak_text_color(),
+        egui::TextStyle::Small.resolve(ui.style()),
+        c::muted(ui),
     );
 
     let preview_rect = egui::Rect::from_min_max(
@@ -143,16 +247,17 @@ fn advanced_brush_library_card(ui: &mut Ui, entry: &BrushLibraryEntry, selected:
         rect.right_bottom() - egui::vec2(8.0, 6.0),
     );
     brush_preview::paint(ui, response.id, preview_rect, entry.settings);
-    response.clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 pub(super) fn preset_actions(app: &mut EditorApp, ui: &mut Ui) {
-    ui.separator();
-    ui.label("Save current brush");
-    ui.horizontal(|ui| {
+    c::header(ui, Mark::Icon(Icon::Library), "Save current brush");
+    ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut app.session.advanced_brush_preset_name)
-                .desired_width(120.0),
+                .desired_width((ui.available_width() - 175.).clamp(84., 220.)),
         );
         if ui.button("Save / update").clicked() {
             let name: String = app

@@ -1,17 +1,20 @@
 use egui::Ui;
-use q0s_format::v2::{Asset, Rgba, Stroke as VStroke};
+use q0s_format::v2::{Asset, Stroke as VStroke};
 
+use super::super::{
+    controls::{self as c, Mark, Rail, Track},
+    paint,
+};
 use crate::app::EditorApp;
 use crate::color_picker::PaintChange;
-
-use super::super::paint::{color32_to_rgba, rgba_to_color32};
+use crate::ui::Icon;
 
 /// A change to the selected outlines.
 type Restyle = Box<dyn Fn(&mut VStroke)>;
 
 /// Stroke and fill of the selected raw parts, editable in place.
 pub(super) fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
-    use q0s_format::geom::{CapShape, JoinShape};
+    use q0s_format::geom::JoinShape;
     let crate::tools::SelectedPaint {
         stroke,
         fill,
@@ -19,7 +22,7 @@ pub(super) fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
     } = crate::tools::selected_paint(&app.state.project, &app.session.selection);
     let dim = app.settings.theme.text_dim.to_color32();
     if let Some((stroke, mixed)) = stroke {
-        crate::ui::section_header(ui, "Stroke");
+        c::header(ui, Mark::Weight, "Stroke");
         if mixed {
             ui.label(
                 egui::RichText::new("Mixed styles - what you change is made the same")
@@ -27,90 +30,38 @@ pub(super) fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
                     .small(),
             );
         }
-        let mut snapshot = false;
         let mut restyle: Option<Restyle> = None;
         let mut rejoin: Option<JoinShape> = None;
-        egui::Grid::new("selected_stroke_style")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Color");
-                let mut color = rgba_to_color32(stroke.color);
-                let response = crate::color_picker::color_edit_button_srgba(ui, &mut color);
-                if response.gained_focus() || response.clicked() {
-                    snapshot = true;
-                }
-                if response.changed() {
-                    let picked = color32_to_rgba(color);
-                    restyle = Some(Box::new(move |stroke| stroke.color = picked));
-                }
-                ui.end_row();
-
-                ui.label("Opacity");
-                let mut opacity = f32::from(stroke.color.a) / 2.55;
-                let response = ui.add(
-                    egui::Slider::new(&mut opacity, 0.0..=100.0)
-                        .suffix("%")
-                        .fixed_decimals(0),
-                );
-                if response.drag_started() || response.gained_focus() {
-                    snapshot = true;
-                }
-                if response.changed() {
-                    let alpha = (opacity * 2.55).round().clamp(0.0, 255.0) as u8;
-                    restyle = Some(Box::new(move |stroke| stroke.color.a = alpha));
-                }
-                ui.end_row();
-
-                ui.label("Width");
-                let mut width = stroke.width;
-                let response = ui.add(
-                    egui::DragValue::new(&mut width)
-                        .speed(0.1)
-                        .clamp_range(0.1..=64.0),
-                );
-                if response.drag_started() || response.gained_focus() {
-                    snapshot = true;
-                }
-                if response.changed() {
-                    restyle = Some(Box::new(move |stroke| stroke.width = width));
-                }
-                ui.end_row();
-
-                ui.label("Ends");
-                ui.horizontal(|ui| {
-                    for (cap, label) in [
-                        (CapShape::Round, "Round"),
-                        (CapShape::Butt, "Flat"),
-                        (CapShape::Square, "Square"),
-                    ] {
-                        if ui.selectable_label(stroke.cap == cap, label).clicked()
-                            && stroke.cap != cap
-                        {
-                            snapshot = true;
-                            restyle = Some(Box::new(move |stroke| stroke.cap = cap));
-                        }
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Corners");
-                ui.horizontal(|ui| {
-                    for (join, label) in [
-                        (JoinShape::Round, "Round"),
-                        (JoinShape::Miter, "Sharp"),
-                        (JoinShape::Bevel, "Bevel"),
-                    ] {
-                        if ui.selectable_label(stroke.join == join, label).clicked()
-                            && stroke.join != join
-                        {
-                            snapshot = true;
-                            rejoin = Some(join);
-                        }
-                    }
-                });
-                ui.end_row();
-            });
-        if snapshot {
+        let mut color = stroke.color;
+        let swatch = paint::swatch(ui, "Color", color, |ui| {
+            crate::color_picker::edit_rgba(ui, &mut color)
+        });
+        if swatch.changed() {
+            restyle = Some(Box::new(move |stroke| stroke.color = color));
+        }
+        let opacity = paint::opacity(ui, "Opacity", &mut color);
+        if opacity.changed() {
+            restyle = Some(Box::new(move |stroke| stroke.color.a = color.a));
+        }
+        let mut width = stroke.width;
+        let weight = ui.add(
+            Rail::new("Width", &mut width, 0.1..=64.0)
+                .curved()
+                .track(Track::Size)
+                .suffix(" px"),
+        );
+        if weight.changed() {
+            restyle = Some(Box::new(move |stroke| stroke.width = width));
+        }
+        let mut cap = stroke.cap;
+        if paint::cap_control(ui, &mut cap) {
+            restyle = Some(Box::new(move |stroke| stroke.cap = cap));
+        }
+        let mut join = stroke.join;
+        if paint::join_control(ui, &mut join) {
+            rejoin = Some(join);
+        }
+        if (rejoin.is_some() || restyle.is_some()) && c::first_change(ui) {
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
         }
@@ -137,7 +88,7 @@ pub(super) fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
         }
     }
     if let Some((color, mixed)) = fill {
-        crate::ui::section_header(ui, "Fill");
+        c::header(ui, Mark::Icon(Icon::Color), "Fill");
         if mixed {
             ui.label(
                 egui::RichText::new("Mixed colours - what you pick paints them all")
@@ -145,48 +96,29 @@ pub(super) fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
                     .small(),
             );
         }
-        let mut snapshot = false;
         let mut picked = None;
         let mut gradient = fill_gradient;
         let mut gradient_change = PaintChange::None;
-        egui::Grid::new("selected_fill_style")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Paint");
-                let mut shown = rgba_to_color32(color);
-                let (response, change) =
-                    crate::color_picker::paint_edit_button(ui, &mut shown, &mut gradient);
-                if response.gained_focus() || response.clicked() {
-                    snapshot = true;
-                }
-                match change {
-                    PaintChange::Color => picked = Some(color32_to_rgba(shown)),
-                    PaintChange::Stops | PaintChange::Shape => gradient_change = change,
-                    PaintChange::None => {}
-                }
-                ui.end_row();
-
-                if gradient.is_none() {
-                    ui.label("Opacity");
-                    let mut opacity = f32::from(color.a) / 2.55;
-                    let response = ui.add(
-                        egui::Slider::new(&mut opacity, 0.0..=100.0)
-                            .suffix("%")
-                            .fixed_decimals(0),
-                    );
-                    if response.drag_started() || response.gained_focus() {
-                        snapshot = true;
-                    }
-                    if response.changed() {
-                        picked = Some(Rgba {
-                            a: (opacity * 2.55).round().clamp(0.0, 255.0) as u8,
-                            ..color
-                        });
-                    }
-                    ui.end_row();
-                }
-            });
-        if snapshot {
+        let mut shown = color;
+        let (_, change) = paint::paint_swatch(
+            ui,
+            "Paint",
+            shown,
+            paint::caption(false, gradient.as_ref()),
+            |ui| crate::color_picker::edit_paint(ui, &mut shown, Some(&mut gradient), None),
+        );
+        match change {
+            PaintChange::Color => picked = Some(shown),
+            PaintChange::Stops | PaintChange::Shape => gradient_change = change,
+            PaintChange::None => {}
+        }
+        if gradient.is_none() {
+            let response = paint::opacity(ui, "Opacity", &mut shown);
+            if response.changed() {
+                picked = Some(shown);
+            }
+        }
+        if (picked.is_some() || gradient_change != PaintChange::None) && c::first_change(ui) {
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
         }
@@ -242,7 +174,7 @@ pub(super) fn raw_path_properties(
         ui.label("Selection is no longer available");
         return;
     };
-    crate::ui::section_header(ui, "Contour");
+    c::header(ui, Mark::Icon(Icon::Graphics), "Contour");
     ui.label(format!("Contour {}", path_idx + 1));
     ui.label(format!("{} boundary points", path.anchors.len()));
     ui.label(if path.closed {

@@ -2,6 +2,12 @@
 
 mod filters;
 
+use super::{
+    controls::{self as c, Mark, Rail, Track},
+    paint,
+};
+use crate::ui::Icon;
+
 use egui::Ui;
 use q0s_format::v2::{BlendMode, PlacementFx, Rgba};
 
@@ -149,11 +155,11 @@ impl FxEdits {
     }
 }
 
-fn fx_label(ui: &mut Ui, label: &str, field: FxField, values: &[PlacementFx]) {
+fn caption(label: &str, field: FxField, values: &[PlacementFx]) -> String {
     if field.mixed(values) {
-        ui.label(format!("{label} (mixed)")).on_hover_text("The selected objects have different values. Editing this control applies its value to all selected objects.");
+        format!("{label} (mixed)")
     } else {
-        ui.label(label);
+        label.into()
     }
 }
 
@@ -164,22 +170,35 @@ fn fx_toggle(
     label: &str,
     values: &[PlacementFx],
 ) -> egui::Response {
-    let mixed = field.mixed(values);
-    if mixed {
-        *enabled = false;
-    }
-    crate::ui::switch_mixed(ui, enabled, mixed, label)
+    let mark = match field {
+        FxField::TintEnabled => Mark::Tint,
+        FxField::GlowEnabled => Mark::Glow,
+        FxField::BlurEnabled => Mark::Blur,
+        FxField::ShadowEnabled => Mark::Shadow,
+        FxField::OutlineEnabled => Mark::Outline,
+        _ => unreachable!("non-switch effect field"),
+    };
+    c::toggle(ui, Some(mark), label, enabled, field.mixed(values))
+}
+
+// Isolate the control ids of each filter. Inserting a filter above another
+// must not transfer the latter's focus, picker or hover animation to it.
+fn details(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::none()
+        .fill(c::surface(ui, 0.038))
+        .rounding(c::radius(ui))
+        .inner_margin(egui::Margin::symmetric(8., 6.))
+        .show(ui, body);
 }
 
 pub(super) fn render(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx]) -> FxEdits {
     let mut edits = FxEdits::default();
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        crate::ui::section_title(ui, "FX");
-        let reset = ui.add_enabled(
-            values.iter().any(|value| !value.is_identity()),
-            egui::Button::new("Reset"),
-        );
+    c::bar(ui, Mark::Icon(Icon::Properties), "Effects", |ui| {
+        let reset = ui
+            .add_enabled_ui(values.iter().any(|v| !v.is_identity()), |ui| {
+                c::action(ui, Mark::Icon(Icon::Undo), "Reset")
+            })
+            .inner;
         if reset.clicked() {
             let playback = fx.q0rg_playback;
             *fx = PlacementFx::default();
@@ -189,53 +208,48 @@ pub(super) fn render(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx]) 
     });
     compositing(ui, fx, values, &mut edits);
     ui.add_space(4.0);
-    tint(ui, fx, values, &mut edits);
+    ui.push_id("fx_tint", |ui| tint(ui, fx, values, &mut edits));
     filters::render(ui, fx, values, &mut edits);
     edits
 }
 
 fn compositing(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut FxEdits) {
-    egui::Grid::new("placement_fx_global")
-        .num_columns(2)
-        .show(ui, |ui| {
-            fx_label(ui, "Alpha", FxField::Opacity, values);
-            let mut percent = fx.opacity * 100.0;
-            let response = ui.add(
-                egui::Slider::new(&mut percent, 0.0..=100.0)
-                    .suffix("%")
-                    .show_value(true),
-            );
-            edits.response(FxField::Opacity, &response);
-            if response.changed() {
-                fx.opacity = (percent / 100.0).clamp(0.0, 1.0);
-            }
-            ui.end_row();
-
-            ui.label("Blend");
-            egui::ComboBox::from_id_source("placement_fx_blend")
-                .selected_text(if FxField::Blend.mixed(values) {
-                    "Mixed"
-                } else {
-                    blend_mode_name(fx.blend_mode)
-                })
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        BlendMode::Normal,
-                        BlendMode::Multiply,
-                        BlendMode::Screen,
-                        BlendMode::Add,
-                        BlendMode::Overlay,
-                    ] {
-                        if ui
-                            .selectable_value(&mut fx.blend_mode, mode, blend_mode_name(mode))
-                            .clicked()
-                        {
-                            edits.mark(FxField::Blend);
-                        }
+    let mut percent = fx.opacity * 100.;
+    let label = caption("Alpha", FxField::Opacity, values);
+    let response = ui.add(
+        Rail::new(&label, &mut percent, 0.0..=100.0)
+            .track(Track::Opacity(ui.visuals().strong_text_color()))
+            .suffix("%"),
+    );
+    edits.response(FxField::Opacity, &response);
+    if response.changed() {
+        fx.opacity = (percent / 100.).clamp(0., 1.);
+    }
+    c::row(ui, "Blend", |ui| {
+        egui::ComboBox::from_id_source("placement_fx_blend")
+            .width(ui.available_width())
+            .selected_text(if FxField::Blend.mixed(values) {
+                "Mixed"
+            } else {
+                blend_mode_name(fx.blend_mode)
+            })
+            .show_ui(ui, |ui| {
+                for mode in [
+                    BlendMode::Normal,
+                    BlendMode::Multiply,
+                    BlendMode::Screen,
+                    BlendMode::Add,
+                    BlendMode::Overlay,
+                ] {
+                    if ui
+                        .selectable_value(&mut fx.blend_mode, mode, blend_mode_name(mode))
+                        .clicked()
+                    {
+                        edits.mark(FxField::Blend);
                     }
-                });
-            ui.end_row();
-        });
+                }
+            });
+    });
 }
 
 fn tint(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut FxEdits) {
@@ -260,25 +274,30 @@ fn tint(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx], edits: &mut F
         edits.mark(FxField::TintEnabled);
     }
     if let Some(tint) = fx.tint.as_mut() {
-        ui.horizontal(|ui| {
-            fx_label(ui, "Color", FxField::TintColor, values);
-            let mut color = [tint.color.r, tint.color.g, tint.color.b];
-            let response = crate::color_picker::color_edit_button_srgb(ui, &mut color);
+        details(ui, |ui| {
+            let mut rgb = [tint.color.r, tint.color.g, tint.color.b];
+            let response = paint::swatch(
+                ui,
+                &caption("Color", FxField::TintColor, values),
+                tint.color,
+                |ui| crate::color_picker::color_edit_button_srgb(ui, &mut rgb),
+            );
             edits.response(FxField::TintColor, &response);
             if response.changed() {
-                tint.color = Rgba {
-                    r: color[0],
-                    g: color[1],
-                    b: color[2],
-                    a: 255,
-                };
+                let [r, g, b] = rgb;
+                tint.color = Rgba { r, g, b, a: 255 };
             }
-            fx_label(ui, "Amount", FxField::TintAmount, values);
-            let mut percent = tint.amount * 100.0;
-            let response = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"));
+            let mut percent = tint.amount * 100.;
+            let label = caption("Amount", FxField::TintAmount, values);
+            let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let response = ui.add(
+                Rail::new(&label, &mut percent, 0.0..=100.0)
+                    .track(Track::Opacity(color))
+                    .suffix("%"),
+            );
             edits.response(FxField::TintAmount, &response);
             if response.changed() {
-                tint.amount = percent / 100.0;
+                tint.amount = percent / 100.;
             }
         });
     }

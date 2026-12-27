@@ -272,7 +272,7 @@ impl Flipbook {
             }
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        let mut color = self.color();
+        let mut color = crate::color_picker::to_rgba(self.color());
         let (box_rect, picker) = ui.allocate_exact_size(vec2(icon - 3., icon), Sense::click());
         let (changed, _) = crate::color_picker::paint_popup(
             ui,
@@ -286,6 +286,7 @@ impl Flipbook {
                 none: None,
             },
         );
+        let color = crate::color_picker::to_color32(color);
         if changed {
             self.erasing = false;
             self.custom = Some(color);

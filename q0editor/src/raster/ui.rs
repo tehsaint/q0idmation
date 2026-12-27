@@ -15,6 +15,7 @@ use super::engine::{self, Blend, BrushSettings, Grain, Tip};
 use super::presets::{self, Family, Preset};
 use super::RasterTool;
 use crate::app::EditorApp;
+use crate::panels::properties::controls::{self as c, Mark, Rail, Track};
 
 const TILE: egui::Vec2 = vec2(92.0, 46.0);
 
@@ -23,7 +24,7 @@ pub fn tool_options(app: &mut EditorApp, ui: &mut Ui) {
     let Some(tool) = app.session.raster.tool else {
         return;
     };
-    crate::ui::section_header(ui, tool.label());
+    c::header(ui, Mark::Raster(tool), tool.label());
     layer_line(app, ui);
     match tool {
         RasterTool::Brush | RasterTool::Eraser | RasterTool::Smudge => {
@@ -34,7 +35,7 @@ pub fn tool_options(app: &mut EditorApp, ui: &mut Ui) {
         RasterTool::Fill => fill_page(app, ui),
         RasterTool::Picker => {
             let mut all = app.settings.raster.pick_all_layers;
-            if crate::ui::switch(ui, &mut all, "Pick from every layer")
+            if c::switch(ui, "Pick from every layer", &mut all)
         .on_hover_text("Raster paint is read from the drawings; vector art and the paper off the screen.")
         .changed()
     {
@@ -71,7 +72,7 @@ fn layer_line(app: &EditorApp, ui: &mut Ui) {
         },
         Err(why) => why.message().to_string(),
     };
-    ui.label(egui::RichText::new(text).small().weak());
+    c::note(ui, &text);
     ui.add_space(4.0);
 }
 
@@ -84,34 +85,34 @@ fn brush_page(app: &mut EditorApp, ui: &mut Ui, family: Family) {
             .unwrap_or(ui.visuals().text_color()),
         _ => ui.visuals().text_color(),
     };
-    // The library.
-    let columns = ((ui.available_width() + 4.0) / (TILE.x + 4.0))
-        .floor()
-        .max(1.0) as usize;
-    egui::Grid::new(("raster_brushes", family as u8))
-        .spacing(vec2(4.0, 4.0))
+    // Keep two rows within reach without pushing the nib out of a short
+    // dock. Measure the cells *inside* the scroller, including its gutter.
+    egui::ScrollArea::vertical()
+        .id_source(("raster_presets", family as u8))
+        .auto_shrink([false, true])
+        .max_height(TILE.y * 2. + 4.)
         .show(ui, |ui| {
-            for (index, preset) in all.iter().enumerate() {
-                let tweaked = app.settings.raster.changed.get(preset.key).copied();
-                let look = tweaked.unwrap_or(preset.settings).sanitized();
-                if brush_tile(
-                    ui,
-                    preset,
-                    &look,
-                    color,
-                    preset.key == chosen.key,
-                    tweaked.is_some(),
-                )
-                .clicked()
-                {
-                    app.settings.raster.choose(family, preset.key);
-                }
-                if (index + 1) % columns == 0 {
-                    ui.end_row();
-                }
+            let gap = 4.;
+            let width = ui.available_width();
+            let columns = ((width + gap) / (TILE.x + gap)).floor().max(1.) as usize;
+            let cell = ((width + gap) / columns as f32 - gap).max(32.);
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for row in all.chunks(columns) {
+                ui.horizontal(|ui| {
+                    for preset in row {
+                        let tweaked = app.settings.raster.changed.get(preset.key).copied();
+                        let look = tweaked.unwrap_or(preset.settings).sanitized();
+                        let selected = preset.key == chosen.key;
+                        let response =
+                            brush_tile(ui, preset, &look, color, selected, tweaked.is_some(), cell);
+                        if response.clicked() {
+                            app.settings.raster.choose(family, preset.key);
+                        }
+                    }
+                });
             }
         });
-    ui.add_space(6.0);
+    ui.add_space(2.0);
     let mut reset = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(chosen.label).strong());
@@ -130,7 +131,7 @@ fn brush_page(app: &mut EditorApp, ui: &mut Ui, family: Family) {
         app.settings.raster.changed.remove(chosen.key);
         settings = app.settings.raster.preset(family).1;
     }
-    let (edited, size_preview) = settings_controls(ui, &mut settings, family);
+    let (edited, size_preview) = settings_controls(ui, &mut settings, family, color);
     if let Some(preview) = size_preview {
         app.session.brush_size_preview = Some(preview);
     } else if matches!(
@@ -157,15 +158,44 @@ fn brush_tile(
     color: Color32,
     selected: bool,
     tweaked: bool,
+    width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(TILE, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TILE.y), Sense::click());
     if ui.is_rect_visible(rect) {
-        crate::ui::paint_control(ui, &response, rect, 6.0, selected);
+        let hover = c::hover(ui, &response);
+        let key = c::accent(ui);
+        let bg = crate::ui::blend(
+            c::surface(ui, 0.045),
+            key,
+            if selected { 0.17 } else { 0.08 * hover },
+        );
+        ui.painter().rect_filled(rect, c::radius(ui), bg);
+        if selected {
+            ui.painter()
+                .rect_stroke(rect, c::radius(ui), egui::Stroke::new(1.2_f32, key));
+        }
         // Painted once in white and tinted here, so a colour being dragged
         // in the picker never repaints the library.
         let paints = settings.blend == Blend::Normal || settings.blend == Blend::Behind;
         let texture = preview_texture(ui.ctx(), preset.key, settings);
         let image = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(rect.width() - 8.0, 26.0));
+        if paints {
+            // Keep the swatch in its real colour. Change the paper behind
+            // it when the paint is close to the current theme.
+            let lightness = |v: Color32| {
+                0.299 * f32::from(v.r()) + 0.587 * f32::from(v.g()) + 0.114 * f32::from(v.b())
+            };
+            let ink = lightness(color);
+            let paper = if ink < 128. {
+                Color32::from_gray(225)
+            } else {
+                Color32::from_gray(30)
+            };
+            let contrast = (lightness(bg) - ink).abs();
+            let mix = (0.76 - contrast / 170.).clamp(0.055, 0.76);
+            ui.painter()
+                .rect_filled(image, 3., crate::ui::blend(bg, paper, mix));
+        }
         ui.painter().image(
             texture.id(),
             image,
@@ -292,7 +322,7 @@ fn slider_response(
     label: &str,
     hint: &str,
 ) -> egui::Response {
-    let response = ui.add(egui::Slider::new(value, range).text(label));
+    let response = ui.add(Rail::new(label, value, range).decimals(3));
     if hint.is_empty() {
         response
     } else {
@@ -322,6 +352,7 @@ fn settings_controls(
     ui: &mut Ui,
     s: &mut BrushSettings,
     family: Family,
+    color: Color32,
 ) -> (bool, Option<crate::state::BrushSizePreview>) {
     let mut changed = false;
     let mut preview = None;
@@ -331,10 +362,8 @@ fn settings_controls(
             let mut size = s.size;
             let response = ui
                 .add(
-                    egui::Slider::new(&mut size, engine::SIZE_RANGE)
-                        .logarithmic(true)
-                        .suffix(" px")
-                        .text("Size"),
+                    Rail::new("Size",&mut size, engine::SIZE_RANGE)
+                        .curved().speed(0.25).decimals(2).track(Track::Size).suffix(" px"),
                 )
                 .on_hover_text("Nib diameter in stage pixels. [ and ] on the stage.");
             if response_preview_active(&response) {
@@ -345,13 +374,8 @@ fn settings_controls(
                 changed = true;
             }
             if family != Family::Smudge {
-                changed |= slider(
-                    ui,
-                    &mut s.opacity,
-                    0.0..=1.0,
-                    "Opacity",
-                    "The most one stroke lays down: it never gets darker where it crosses itself.",
-                );
+                changed|=ui.add(Rail::new("Opacity",&mut s.opacity,0.0..=1.0).track(Track::Opacity(color)))
+                  .on_hover_text("Maximum coverage of a single stroke, including the places it crosses itself.").changed();
                 changed |= slider(
                     ui,
                     &mut s.flow,
@@ -393,40 +417,23 @@ fn settings_controls(
                 preview = Some(crate::state::BrushSizePreview::RasterSize);
             }
             changed |= roundness_resp.changed();
-            let angle_resp = slider_response(
-                ui,
-                &mut s.angle,
-                -90.0..=90.0,
-                "Angle",
-                "The flat nib's angle.",
-            );
+            let angle_resp=ui.add(Rail::new("Angle",&mut s.angle,-90.0..=90.0).track(Track::Balance).suffix("°").speed(0.5))
+                .on_hover_text("The flat nib's angle.");
             if response_preview_active(&angle_resp) {
                 preview = Some(crate::state::BrushSizePreview::RasterSize);
             }
             changed |= angle_resp.changed();
             let mut follow = s.follow;
-            if crate::ui::switch(ui, &mut follow, "Turn with the stroke").changed() {
+            if c::switch(ui, "Turn with the stroke", &mut follow).changed() {
                 s.follow = follow;
                 changed = true;
             }
             if family == Family::Paint {
-                egui::ComboBox::from_label("Tip")
-                    .selected_text(match s.tip {
-                        Tip::Round => "Round",
-                        Tip::Bristles => "Bristles",
-                        Tip::Spray => "Spray",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (tip, label) in [
-                            (Tip::Round, "Round"),
-                            (Tip::Bristles, "Bristles"),
-                            (Tip::Spray, "Spray"),
-                        ] {
-                            if ui.selectable_value(&mut s.tip, tip, label).changed() {
-                                changed = true;
-                            }
-                        }
-                    });
+                changed|=c::choices(ui,&mut s.tip,&[
+                    (Tip::Round,"Round",None),
+                    (Tip::Bristles,"Bristles",None),
+                    (Tip::Spray,"Spray",None),
+                ],c::Strip::Options);
                 if s.tip != Tip::Round {
                     changed |= slider(
                         ui,
@@ -445,14 +452,14 @@ fn settings_controls(
                 ui,
                 &mut s.pressure_size,
                 0.0..=1.0,
-                "Pressure: size",
+                "Pressure size",
                 "How much a light touch thins the line.",
             );
             changed |= slider(
                 ui,
                 &mut s.pressure_opacity,
                 0.0..=1.0,
-                "Pressure: opacity",
+                "Pressure alpha",
                 "How much a light touch lightens it.",
             );
             let min_size_resp = slider_response(
@@ -531,18 +538,18 @@ fn settings_controls(
             .default_open(family == Family::Paint)
             .show(ui, |ui| {
                 let mut accumulate = s.accumulate;
-                if crate::ui::switch(ui, &mut accumulate, "Build up within a stroke").changed() {
+                if c::switch(ui, "Build up within a stroke", &mut accumulate).changed() {
                     s.accumulate = accumulate;
                     changed = true;
                 }
                 let mut build = s.build_up;
-                if crate::ui::switch(ui, &mut build, "Keep spraying while held").changed() {
+                if c::switch(ui, "Keep spraying while held", &mut build).changed() {
                     s.build_up = build;
                     changed = true;
                 }
                 if family == Family::Paint {
                     let mut behind = s.blend == Blend::Behind;
-                    if crate::ui::switch(ui, &mut behind, "Paint behind")
+                    if c::switch(ui, "Paint behind", &mut behind)
                         .on_hover_text("Paint goes under what is there: colour line art on its own layer.")
                         .changed()
                     {
@@ -550,7 +557,7 @@ fn settings_controls(
                         changed = true;
                     }
                     let mut lock = s.lock_alpha;
-                    if crate::ui::switch(ui, &mut lock, "Keep transparency")
+                    if c::switch(ui, "Keep transparency", &mut lock)
                         .on_hover_text("Paints only where there is paint already: recolour lines without going over their edges.")
                         .changed()
                     {
@@ -561,7 +568,7 @@ fn settings_controls(
             });
     } else {
         let mut blur = s.blend == Blend::Blur;
-        if crate::ui::switch(ui, &mut blur, "Soften instead of drag").changed() {
+        if c::switch(ui, "Soften instead of drag", &mut blur).changed() {
             s.blend = if blur { Blend::Blur } else { Blend::Smudge };
             changed = true;
         }
@@ -571,36 +578,22 @@ fn settings_controls(
 
 fn fill_page(app: &mut EditorApp, ui: &mut Ui) {
     let fill = &mut app.settings.raster.fill;
-    ui.add(egui::Slider::new(&mut fill.tolerance, 0.0..=1.0).text("Tolerance"))
+    ui.add(Rail::new("Tolerance", &mut fill.tolerance, 0.0..=1.0))
         .on_hover_text("How different a colour may be and still be filled.");
-    let mut gap = f32::from(fill.gap);
-    if ui
-        .add(
-            egui::Slider::new(&mut gap, 0.0..=f32::from(super::fill::MAX_GAP))
-                .suffix(" px")
-                .text("Close gaps"),
-        )
-        .on_hover_text("Gaps in the lines up to this wide still hold the paint.")
-        .changed()
-    {
-        fill.gap = gap.round() as u8;
-    }
-    let mut grow = f32::from(fill.grow);
-    if ui
-        .add(
-            egui::Slider::new(&mut grow, 0.0..=f32::from(super::fill::MAX_GROW))
-                .suffix(" px")
-                .text("Under the lines"),
-        )
-        .on_hover_text(
-            "How far the colour reaches under the lines' soft edges, so no pale halo is left.",
-        )
-        .changed()
-    {
-        fill.grow = grow.round() as u8;
-    }
+    ui.add(
+        Rail::new("Close gaps", &mut fill.gap, 0..=super::fill::MAX_GAP)
+            .track(Track::Steps)
+            .suffix(" px"),
+    )
+    .on_hover_text("Gaps in the lines up to this wide still hold the paint.");
+    ui.add(
+        Rail::new("Under the lines", &mut fill.grow, 0..=super::fill::MAX_GROW)
+            .track(Track::Size)
+            .suffix(" px"),
+    )
+    .on_hover_text("Extend paint under the soft edges of lines to prevent pale halos.");
     let mut all = fill.all_layers;
-    if crate::ui::switch(ui, &mut all, "Lines on other raster layers count")
+    if c::switch(ui, "Lines on other raster layers count", &mut all)
         .on_hover_text("Fills between the lines of every visible raster layer: keep colour on its own layer under the ink.")
         .changed()
     {

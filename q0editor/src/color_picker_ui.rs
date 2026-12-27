@@ -22,6 +22,7 @@ use egui::{
     pos2, vec2, Align2, Color32, ColorImage, Context, FontId, Id, Painter, Pos2, Rect, Response,
     Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use q0s_format::v2::Rgba;
 use serde::{Deserialize, Serialize};
 
 /// How many recently used colours are remembered.
@@ -87,25 +88,28 @@ pub(crate) fn byte(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-pub(crate) fn color_of(rgb: [f32; 3], alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), byte(alpha))
+// Keep the original sRGB bytes independent of opacity, even for a fully
+// transparent swatch. Only the painter needs egui's premultiplied Color32.
+type Srgba = [u8; 4];
+
+fn srgba([r, g, b]: [f32; 3], alpha: f32) -> Srgba {
+    [byte(r), byte(g), byte(b), byte(alpha)]
 }
 
-pub(crate) fn rgb_of(color: Color32) -> [f32; 3] {
-    let [r, g, b, _] = color.to_srgba_unmultiplied();
+fn display_color([r, g, b, a]: Srgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+pub(crate) fn color_of(rgb: [f32; 3], alpha: f32) -> Color32 {
+    display_color(srgba(rgb, alpha))
+}
+
+fn rgb_of([r, g, b, _]: Srgba) -> [f32; 3] {
     [r, g, b].map(|channel| f32::from(channel) / 255.0)
 }
 
-fn opaque(color: Color32) -> Color32 {
-    let [r, g, b, _] = color.to_srgba_unmultiplied();
-    Color32::from_rgb(r, g, b)
-}
-
 /// `#RRGGBB`, or `#RRGGBBAA` when the colour is see-through and may be.
-/// `Color32` is premultiplied, so a nearly clear colour has lost its RGB:
-/// the picker's own codes come from `hex_of_values` instead.
-fn hex_of(color: Color32, with_alpha: bool) -> String {
-    let [r, g, b, a] = color.to_srgba_unmultiplied();
+fn hex_of([r, g, b, a]: Srgba, with_alpha: bool) -> String {
     hex_of_values([r, g, b], a, with_alpha)
 }
 
@@ -117,9 +121,9 @@ pub(crate) fn hex_of_values([r, g, b]: [u8; 3], a: u8, with_alpha: bool) -> Stri
     }
 }
 
-/// A typed hex code: 3, 6 or 8 digits, with or without `#`. Without its own
-/// alpha it keeps `alpha`.
-pub(crate) fn parse_hex(text: &str, alpha: u8) -> Option<Color32> {
+/// A typed hex code: 3 or 6 digits, or 8 with the opacity last; with or
+/// without `#`. Gives the colour and, from 8 digits, the opacity.
+pub(crate) fn parse_hex_components(text: &str) -> Option<([u8; 3], Option<u8>)> {
     let digits: String = text
         .trim()
         .trim_start_matches('#')
@@ -133,27 +137,17 @@ pub(crate) fn parse_hex(text: &str, alpha: u8) -> Option<Color32> {
     match digits.len() {
         3 => {
             let one = |i: usize| u8::from_str_radix(&digits[i..=i], 16).ok().map(|v| v * 17);
-            Some(Color32::from_rgba_unmultiplied(
-                one(0)?,
-                one(1)?,
-                one(2)?,
-                alpha,
-            ))
+            Some(([one(0)?, one(1)?, one(2)?], None))
         }
-        6 => Some(Color32::from_rgba_unmultiplied(
-            pair(0)?,
-            pair(2)?,
-            pair(4)?,
-            alpha,
-        )),
-        8 => Some(Color32::from_rgba_unmultiplied(
-            pair(0)?,
-            pair(2)?,
-            pair(4)?,
-            pair(6)?,
-        )),
+        6 => Some(([pair(0)?, pair(2)?, pair(4)?], None)),
+        8 => Some(([pair(0)?, pair(2)?, pair(4)?], Some(pair(6)?))),
         _ => None,
     }
+}
+
+fn parse_hex(text: &str, alpha: u8) -> Option<Srgba> {
+    let ([r, g, b], typed_alpha) = parse_hex_components(text)?;
+    Some([r, g, b, typed_alpha.unwrap_or(alpha)])
 }
 
 // ---------------------------------------------------------------- preferences
@@ -346,8 +340,7 @@ fn store_prefs(prefs: Prefs) {
     }
 }
 
-fn push_recent(prefs: &mut Prefs, color: Color32) {
-    let rgba = color.to_srgba_unmultiplied();
+fn push_recent(prefs: &mut Prefs, rgba: Srgba) {
     prefs.recent.retain(|existing| *existing != rgba);
     prefs.recent.insert(0, rgba);
     prefs.recent.truncate(RECENT);
@@ -400,14 +393,14 @@ pub(crate) fn paint_none(painter: &Painter, rect: Rect, rounding: f32) {
 struct Memory {
     hsv: [f32; 3],
     alpha: f32,
-    shown: Color32,
-    original: Color32,
+    shown: Srgba,
+    original: Srgba,
     hex: String,
     hex_editing: bool,
 }
 
 impl Memory {
-    fn new(color: Color32, with_alpha: bool) -> Self {
+    fn new(color: Srgba, with_alpha: bool) -> Self {
         let mut memory = Self {
             hsv: [0.0, 0.0, 0.0],
             alpha: 1.0,
@@ -422,7 +415,7 @@ impl Memory {
 
     /// Takes on a colour set from outside (or typed), keeping the hue of a
     /// grey and the saturation of black.
-    fn sync(&mut self, color: Color32, with_alpha: bool) {
+    fn sync(&mut self, color: Srgba, with_alpha: bool) {
         let [h, s, v] = rgb_to_hsv(rgb_of(color));
         if v > 1.0e-4 {
             if s > 1.0e-4 {
@@ -431,20 +424,19 @@ impl Memory {
             self.hsv[1] = s;
         }
         self.hsv[2] = v;
-        self.alpha = f32::from(color.to_srgba_unmultiplied()[3]) / 255.0;
+        self.alpha = f32::from(color[3]) / 255.0;
         self.shown = color;
         if !self.hex_editing {
             self.hex = self.hex(with_alpha);
         }
     }
 
-    /// The hex code of the values themselves, not of the premultiplied colour.
     fn hex(&self, with_alpha: bool) -> String {
-        hex_of_values(hsv_to_rgb(self.hsv).map(byte), byte(self.alpha), with_alpha)
+        hex_of(self.shown, with_alpha)
     }
 
-    fn color(&self) -> Color32 {
-        color_of(hsv_to_rgb(self.hsv), self.alpha)
+    fn color(&self) -> Srgba {
+        srgba(hsv_to_rgb(self.hsv), self.alpha)
     }
 
     /// Sets hue, saturation and value; true when the colour changed.
@@ -517,12 +509,12 @@ pub(crate) fn note_project(
     key: (Option<u64>, u64),
 ) {
     let current =
-        ctx.data(|data| data.get_temp::<((Option<u64>, u64), Vec<Color32>)>(project_colors_id()));
+        ctx.data(|data| data.get_temp::<((Option<u64>, u64), Vec<Srgba>)>(project_colors_id()));
     if current.as_ref().is_some_and(|(seen, _)| *seen == key) {
         return;
     }
     let mut counts: std::collections::HashMap<[u8; 4], usize> = std::collections::HashMap::new();
-    let mut add = |rgba: q0s_format::v2::Rgba| {
+    let mut add = |rgba: Rgba| {
         if rgba.a > 0 {
             *counts.entry([rgba.r, rgba.g, rgba.b, rgba.a]).or_default() += 1;
         }
@@ -539,16 +531,16 @@ pub(crate) fn note_project(
     }
     let mut colors: Vec<([u8; 4], usize)> = counts.into_iter().collect();
     colors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let colors: Vec<Color32> = colors
+    let colors: Vec<Srgba> = colors
         .into_iter()
         .take(PROJECT_COLORS)
-        .map(|([r, g, b, a], _)| Color32::from_rgba_unmultiplied(r, g, b, a))
+        .map(|(color, _)| color)
         .collect();
     ctx.data_mut(|data| data.insert_temp(project_colors_id(), (key, colors)));
 }
 
-fn project_colors(ctx: &Context) -> Vec<Color32> {
-    ctx.data(|data| data.get_temp::<((Option<u64>, u64), Vec<Color32>)>(project_colors_id()))
+fn project_colors(ctx: &Context) -> Vec<Srgba> {
+    ctx.data(|data| data.get_temp::<((Option<u64>, u64), Vec<Srgba>)>(project_colors_id()))
         .map(|(_, colors)| colors)
         .unwrap_or_default()
 }
@@ -695,14 +687,14 @@ pub(crate) fn tile(ui: &Ui, rect: Rect, rounding: f32, color: Color32) {
 }
 
 /// A slider thumb: a soft shadow, a white ring and the colour inside.
-pub(crate) fn thumb(painter: &Painter, center: Pos2, radius: f32, fill: Color32) {
+fn thumb(painter: &Painter, center: Pos2, radius: f32, fill: Color32) {
     painter.circle_filled(
         center + vec2(0.0, 1.0),
         radius + 1.5,
         Color32::from_black_alpha(55),
     );
     painter.circle_filled(center, radius, Color32::WHITE);
-    painter.circle_filled(center, (radius - 2.25).max(1.0), opaque(fill));
+    painter.circle_filled(center, (radius - 2.25).max(1.0), fill);
     painter.circle_stroke(
         center,
         radius,
@@ -1063,7 +1055,9 @@ fn capsule(
     }
     let center = pos2(capsule_x(rect, *value), rect.center().y);
     let radius = (size.y * 0.5 + 2.5).max(metrics().thumb * 0.8);
-    thumb(ui.painter(), center, radius, track(*value));
+    // Show the actual RGB on the opacity handle, even at zero opacity.
+    let fill = track(if see_through { 1.0 } else { *value });
+    thumb(ui.painter(), center, radius, fill);
     changed
 }
 
@@ -1093,7 +1087,7 @@ pub(crate) struct Frame<'a> {
 }
 
 /// The whole picker for `color`.
-pub(crate) fn picker(ui: &mut Ui, color: &mut Color32, frame: Frame<'_>) -> Outcome {
+pub(crate) fn picker(ui: &mut Ui, color: &mut Rgba, frame: Frame<'_>) -> Outcome {
     let Frame {
         owner,
         key,
@@ -1110,11 +1104,12 @@ pub(crate) fn picker(ui: &mut Ui, color: &mut Color32, frame: Frame<'_>) -> Outc
             keys.push(key);
         }
     });
+    let input = [color.r, color.g, color.b, color.a];
     let mut memory = ctx
         .data(|data| data.get_temp::<Memory>(key))
-        .unwrap_or_else(|| Memory::new(*color, with_alpha));
-    if memory.shown != *color {
-        memory.sync(*color, with_alpha);
+        .unwrap_or_else(|| Memory::new(input, with_alpha));
+    if memory.shown != input {
+        memory.sync(input, with_alpha);
     }
     let mut prefs = prefs();
     let prefs_before = prefs.clone();
@@ -1138,12 +1133,12 @@ pub(crate) fn picker(ui: &mut Ui, color: &mut Color32, frame: Frame<'_>) -> Outc
             ui.painter().rect_filled(
                 old_rect,
                 Rounding { nw: radius, sw: radius, ne: 0.0, se: 0.0 },
-                memory.original,
+                display_color(memory.original),
             );
             ui.painter().rect_filled(
                 new_rect,
                 Rounding { nw: 0.0, sw: 0.0, ne: radius, se: radius },
-                memory.shown,
+                display_color(memory.shown),
             );
             ui.painter().line_segment(
                 [old_rect.right_top(), old_rect.right_bottom()],
@@ -1183,8 +1178,10 @@ pub(crate) fn picker(ui: &mut Ui, color: &mut Color32, frame: Frame<'_>) -> Outc
             memory.hex_editing = hex.has_focus();
             if hex.changed() {
                 let alpha = byte(memory.alpha);
-                if let Some(parsed) = parse_hex(&memory.hex, alpha) {
-                    let parsed = if with_alpha { parsed } else { opaque(parsed) };
+                if let Some(mut parsed) = parse_hex(&memory.hex, alpha) {
+                    if !with_alpha {
+                        parsed[3] = 255;
+                    }
                     if parsed != memory.shown {
                         memory.sync(parsed, with_alpha);
                         outcome.changed = true;
@@ -1285,7 +1282,8 @@ pub(crate) fn picker(ui: &mut Ui, color: &mut Color32, frame: Frame<'_>) -> Outc
     });
 
     if outcome.changed {
-        *color = memory.shown;
+        let [r, g, b, a] = memory.shown;
+        *color = Rgba { r, g, b, a };
     }
     ctx.data_mut(|data| data.insert_temp(key, memory));
     if prefs != prefs_before {
@@ -1320,7 +1318,12 @@ fn square(ui: &mut Ui, memory: &mut Memory, with_alpha: bool, m: Metrics) -> boo
         rect.left() + memory.hsv[1] * rect.width(),
         rect.top() + (1.0 - memory.hsv[2]) * rect.height(),
     );
-    thumb(ui.painter(), center, m.thumb + 1.0, memory.shown);
+    thumb(
+        ui.painter(),
+        center,
+        m.thumb + 1.0,
+        color_of(hsv_to_rgb(memory.hsv), 1.0),
+    );
     changed
 }
 
@@ -1675,9 +1678,9 @@ fn set_channel(
 /// A row of clickable colour tiles; returns the one clicked.
 fn tile_row(
     ui: &mut Ui,
-    colors: &[Color32],
+    colors: &[Srgba],
     size: Vec2,
-    current: Color32,
+    current: Srgba,
     hint: &str,
 ) -> Option<(usize, bool)> {
     tile_row_with_add(ui, colors, size, current, hint, None)
@@ -1686,9 +1689,9 @@ fn tile_row(
 /// `tile_row`, ending in a dashed + tile that sets `add` when clicked.
 fn tile_row_with_add(
     ui: &mut Ui,
-    colors: &[Color32],
+    colors: &[Srgba],
     size: Vec2,
-    current: Color32,
+    current: Srgba,
     hint: &str,
     add: Option<&mut bool>,
 ) -> Option<(usize, bool)> {
@@ -1697,7 +1700,7 @@ fn tile_row_with_add(
         ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
         for (index, color) in colors.iter().enumerate() {
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            tile(ui, rect, 5.0, *color);
+            tile(ui, rect, 5.0, display_color(*color));
             ui.painter().rect_stroke(
                 rect,
                 5.0_f32,
@@ -1793,11 +1796,11 @@ fn harmony(
             }
         }
     });
-    let colors: Vec<Color32> = prefs
+    let colors: Vec<Srgba> = prefs
         .harmony
         .colors(memory.hsv)
         .into_iter()
-        .map(|hsv| color_of(hsv_to_rgb(hsv), memory.alpha))
+        .map(|hsv| srgba(hsv_to_rgb(hsv), memory.alpha))
         .collect();
     let count = colors.len() as f32;
     let gap = 6.0;
@@ -1808,7 +1811,7 @@ fn harmony(
         for color in &colors {
             let (rect, response) =
                 ui.allocate_exact_size(vec2(width, m.swatch * 1.7), Sense::click());
-            tile(ui, rect, 7.0, *color);
+            tile(ui, rect, 7.0, display_color(*color));
             ui.painter().rect_stroke(
                 rect,
                 7.0_f32,
@@ -1850,8 +1853,7 @@ fn harmony(
         .on_hover_text("Adds the colours above to Saved in the Swatches tab")
         .clicked()
     {
-        for color in colors.iter().rev() {
-            let rgba = color.to_srgba_unmultiplied();
+        for &rgba in colors.iter().rev() {
             if !prefs.saved.contains(&rgba) {
                 prefs.saved.push(rgba);
             }
@@ -1870,17 +1872,14 @@ fn swatches(
 ) -> bool {
     let size = vec2(m.swatch, m.swatch);
     let mut changed = false;
-    let mut apply = |memory: &mut Memory, color: Color32| {
-        let color = if with_alpha { color } else { opaque(color) };
+    let mut apply = |memory: &mut Memory, mut color: Srgba| {
+        if !with_alpha {
+            color[3] = 255;
+        }
         if color != memory.shown {
             memory.sync(color, with_alpha);
             changed = true;
         }
-    };
-    let as_colors = |list: &[[u8; 4]]| -> Vec<Color32> {
-        list.iter()
-            .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(*r, *g, *b, *a))
-            .collect()
     };
 
     section_label(ui, "Recent");
@@ -1893,7 +1892,7 @@ fn swatches(
         );
     } else if let Some((index, remove)) = tile_row(
         ui,
-        &as_colors(&prefs.recent),
+        &prefs.recent,
         size,
         memory.shown,
         "right-click to forget",
@@ -1901,17 +1900,17 @@ fn swatches(
         if remove {
             prefs.recent.remove(index);
         } else {
-            apply(memory, as_colors(&prefs.recent)[index]);
+            apply(memory, prefs.recent[index]);
         }
     }
 
     section_label(ui, "Saved");
-    let rgba = memory.shown.to_srgba_unmultiplied();
+    let rgba = memory.shown;
     let already = prefs.saved.contains(&rgba);
     let mut add = false;
     if let Some((index, remove)) = tile_row_with_add(
         ui,
-        &as_colors(&prefs.saved),
+        &prefs.saved,
         size,
         memory.shown,
         "right-click to remove",
@@ -1920,7 +1919,7 @@ fn swatches(
         if remove {
             prefs.saved.remove(index);
         } else {
-            apply(memory, as_colors(&prefs.saved)[index]);
+            apply(memory, prefs.saved[index]);
         }
     }
     if add {
@@ -1967,37 +1966,64 @@ mod tests {
 
     #[test]
     fn hex_codes_read_like_people_type_them() {
-        assert_eq!(
-            parse_hex("#f80", 255),
-            Some(Color32::from_rgb(0xFF, 0x88, 0x00))
-        );
-        assert_eq!(
-            parse_hex(" 3D6FE0 ", 255),
-            Some(Color32::from_rgb(0x3D, 0x6F, 0xE0))
-        );
-        assert_eq!(
-            parse_hex("3D6FE080", 255),
-            Some(Color32::from_rgba_unmultiplied(0x3D, 0x6F, 0xE0, 0x80))
-        );
+        assert_eq!(parse_hex("#f80", 255), Some([0xFF, 0x88, 0x00, 255]));
+        assert_eq!(parse_hex(" 3D6FE0 ", 255), Some([0x3D, 0x6F, 0xE0, 255]));
+        assert_eq!(parse_hex("3D6FE080", 255), Some([0x3D, 0x6F, 0xE0, 0x80]));
         assert_eq!(parse_hex("12345", 255), None);
         assert_eq!(parse_hex("zzzzzz", 255), None);
-        assert_eq!(hex_of(Color32::from_rgb(1, 2, 3), true), "010203");
+        assert_eq!(hex_of([1, 2, 3, 255], true), "010203");
         assert_eq!(hex_of_values([1, 2, 3], 4, true), "01020304");
         assert_eq!(hex_of_values([1, 2, 3], 4, false), "010203");
         // A nearly clear colour keeps its code while the picker holds it.
-        let mut memory = Memory::new(Color32::from_rgb(240, 106, 180), true);
+        let mut memory = Memory::new([240, 106, 180, 255], true);
         memory.alpha = 4.0 / 255.0;
         memory.commit(true);
         assert_eq!(memory.hex, "F06AB404");
     }
 
     #[test]
+    fn editing_hue_at_partial_opacity_never_lowers_value() {
+        let mut memory = Memory::new([240, 106, 180, 128], true);
+        for degrees in 0..=360 {
+            set_channel(&mut memory, Channels::Hsv, 0, degrees as f32 / 360.0, true);
+            let [r, g, b, a] = memory.shown;
+            assert_eq!((r.max(g).max(b), a), (240, 128), "hue {degrees}");
+        }
+    }
+
+    #[test]
+    fn transparent_colours_keep_their_rgb_across_edits_and_reopening() {
+        let mut memory = Memory::new(parse_hex("#F06AB400", 255).unwrap(), true);
+        assert_eq!(memory.hex, "F06AB400");
+        assert!(set_channel(
+            &mut memory,
+            Channels::Rgb,
+            0,
+            42.0 / 255.0,
+            true
+        ));
+        assert_eq!(memory.shown, [42, 106, 180, 0]);
+
+        let mut prefs = Prefs::default();
+        push_recent(&mut prefs, memory.original);
+        push_recent(&mut prefs, memory.shown);
+        assert_eq!(prefs.recent, [[42, 106, 180, 0], [240, 106, 180, 0]]);
+
+        for a in 0u8..=255 {
+            memory.alpha = f32::from(a) / 255.0;
+            memory.commit(true);
+            memory = Memory::new(memory.shown, true);
+            assert_eq!(memory.shown, [42, 106, 180, a]);
+        }
+    }
+
+    #[test]
     fn a_grey_keeps_the_hue_it_had() {
-        let mut memory = Memory::new(Color32::from_rgb(200, 40, 40), false);
+        let mut memory = Memory::new([200, 40, 40, 255], false);
         let red_hue = memory.hsv[0];
-        memory.sync(Color32::from_gray(128), false);
+        memory.sync([128, 128, 128, 255], false);
         assert_eq!(memory.hsv[0], red_hue);
-        memory.sync(Color32::BLACK, false);
+        memory.sync([0, 0, 0, 255], false);
         assert_eq!(memory.hsv[0], red_hue);
         assert!(memory.hsv[1] < 1.0e-4, "the grey's saturation stays");
     }
@@ -2019,13 +2045,13 @@ mod tests {
 
     #[test]
     fn channel_edits_land_where_the_slider_says() {
-        let mut memory = Memory::new(Color32::from_rgb(200, 40, 40), false);
+        let mut memory = Memory::new([200, 40, 40, 255], false);
         // Red down to nothing on a red: black keeps its red hue.
         assert!(set_channel(&mut memory, Channels::Rgb, 0, 0.0, false));
-        assert_eq!(opaque(memory.shown), Color32::from_rgb(0, 40, 40));
+        assert_eq!(memory.shown, [0, 40, 40, 255]);
         // Lightness to the top is white whatever the hue.
         set_channel(&mut memory, Channels::Hsl, 2, 1.0, false);
-        assert_eq!(opaque(memory.shown), Color32::WHITE);
+        assert_eq!(memory.shown, [255; 4]);
         let hue = memory.hsv[0];
         set_channel(&mut memory, Channels::Hsl, 2, 0.5, false);
         assert!(
@@ -2034,19 +2060,19 @@ mod tests {
         );
         // Value in HSV.
         set_channel(&mut memory, Channels::Hsv, 2, 0.0, false);
-        assert_eq!(opaque(memory.shown), Color32::BLACK);
+        assert_eq!(memory.shown, [0, 0, 0, 255]);
     }
 
     #[test]
     fn recent_colours_lead_with_the_newest_and_never_repeat() {
         let mut prefs = Prefs::default();
-        push_recent(&mut prefs, Color32::RED);
-        push_recent(&mut prefs, Color32::BLUE);
-        push_recent(&mut prefs, Color32::RED);
-        assert_eq!(prefs.recent[0], Color32::RED.to_srgba_unmultiplied());
+        push_recent(&mut prefs, [255, 0, 0, 255]);
+        push_recent(&mut prefs, [0, 0, 255, 255]);
+        push_recent(&mut prefs, [255, 0, 0, 255]);
+        assert_eq!(prefs.recent[0], [255, 0, 0, 255]);
         assert_eq!(prefs.recent.len(), 2);
         for i in 0..40 {
-            push_recent(&mut prefs, Color32::from_gray(i));
+            push_recent(&mut prefs, [i, i, i, 255]);
         }
         assert_eq!(prefs.recent.len(), RECENT);
     }

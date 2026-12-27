@@ -1,9 +1,10 @@
 //! Tab focus and dispatch for the Properties panel. The floating frame picker
 //! shares symbol playback and keyframe editing with the placement inspector.
 
+pub(crate) mod controls;
 mod effects;
 mod layer;
-mod paint;
+pub(crate) mod paint;
 mod placement;
 mod selection;
 mod stage;
@@ -92,7 +93,13 @@ fn selection_takes_focus(now: &Seen) -> bool {
 }
 
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
+    use crate::ui::Icon;
+    use controls::Mark;
+    controls::begin_gesture(ui);
+    tools::finish_gesture(app, ui);
     crate::ui::inspector_style(ui);
+    crate::panels::timeline_look::set_motion(app.settings.timeline_motion);
+    ui.spacing_mut().item_spacing.y = if crate::touch::ENABLED { 6.0 } else { 4.0 };
     let tab_id = egui::Id::new("properties_tab");
     let seen_id = egui::Id::new("properties_seen");
     let seen = Seen {
@@ -106,81 +113,51 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     let mut tab = follow_focus(stored, before.as_ref(), &seen);
     let mut tabs = Vec::with_capacity(4);
     if let Some(label) = seen.context {
-        tabs.push((Tab::Selection, label));
+        let mark = match label {
+            "Symbol" => Mark::Symbol,
+            "Sound" => Mark::Sound,
+            "Camera" => Mark::Icon(Icon::Camera),
+            "Tween" => Mark::Icon(Icon::Tween),
+            "Text" => Mark::Tool(Tool::Text),
+            "Asset" => Mark::Icon(Icon::Library),
+            "Shape" => Mark::Icon(Icon::Graphics),
+            _ => Mark::Transform,
+        };
+        tabs.push((Tab::Selection, label, Some(mark)));
     }
-    tabs.push((
-        Tab::Tool,
-        app.session
-            .raster
-            .tool
-            .map_or(app.session.current_tool.label(), |tool| tool.label()),
-    ));
-    tabs.push((Tab::Stage, "Stage"));
-    tabs.push((Tab::Layer, "Layer"));
-    tab_strip(ui, &tabs, &mut tab);
+    tabs.push((Tab::Tool, "Tool", Some(Mark::Icon(Icon::Tools))));
+    tabs.push((Tab::Stage, "Stage", Some(Mark::Canvas)));
+    tabs.push((Tab::Layer, "Layer", Some(Mark::Stack)));
+    controls::choices(
+        ui,
+        &mut tab,
+        &tabs,
+        controls::Strip::Tabs(app.settings.menu_buttons),
+    );
+    ui.add_space(1.0);
+    let page = match tab {
+        Tab::Tool => egui::Id::new((seen.tool as u8, app.session.raster.tool)),
+        Tab::Selection => egui::Id::new(seen.context),
+        _ => egui::Id::new(tab as u8),
+    };
     ui.ctx().data_mut(|d| {
         d.insert_temp(tab_id, tab);
         d.insert_temp(seen_id, seen);
     });
     ScrollArea::both()
-        .id_source(("properties_scroll", tab as u8))
+        .id_source(("properties_scroll", tab as u8, page))
         .auto_shrink([false, true])
-        .show(ui, |ui| match tab {
-            Tab::Selection => selection::render(app, ui),
-            Tab::Tool if app.session.raster.active() => crate::raster::ui::tool_options(app, ui),
-            Tab::Tool => tools::render(app, ui),
-            Tab::Stage => stage::render(app, ui),
-            Tab::Layer => layer::render(app, ui),
-        });
-}
-
-/// The pages' tabs, sharing the panel's width, worn like the tool buttons.
-fn tab_strip(ui: &mut Ui, tabs: &[(Tab, &str)], current: &mut Tab) {
-    const GAP: f32 = 4.0;
-    let count = tabs.len().max(1) as f32;
-    let width = ((ui.available_width() - GAP * (count - 1.0)) / count).max(24.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = GAP;
-        for &(tab, label) in tabs {
-            let selected = *current == tab;
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, selected, label)
-            });
-            if ui.is_rect_visible(rect) {
-                crate::ui::paint_control(ui, &response, rect, 6.0, selected);
-                let color = if selected {
-                    ui.visuals().strong_text_color()
-                } else {
-                    ui.visuals().text_color()
-                };
-                let font = egui::FontId::proportional(13.0);
-                let galley = ui
-                    .painter()
-                    .layout_no_wrap(label.to_owned(), font.clone(), color);
-                if galley.size().x <= rect.width() - 12.0 {
-                    ui.painter()
-                        .galley(rect.center() - galley.size() * 0.5, galley, color);
-                } else {
-                    crate::ui::clipped_label(
-                        ui.painter(),
-                        rect.shrink2(egui::vec2(6.0, 0.0)),
-                        label,
-                        font,
-                        color,
-                    );
+        .show(ui, |ui| {
+            ui.push_id(page, |ui| match tab {
+                Tab::Selection => selection::render(app, ui),
+                Tab::Tool if app.session.raster.active() => {
+                    crate::raster::ui::tool_options(app, ui)
                 }
-            }
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                *current = tab;
-            }
-        }
-    });
-    ui.add_space(4.0);
+                Tab::Tool => tools::render(app, ui),
+                Tab::Stage => stage::render(app, ui),
+                Tab::Layer => layer::render(app, ui),
+            })
+        });
 }
 
 #[cfg(test)]

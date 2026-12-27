@@ -25,13 +25,7 @@ fn color32(c: Rgba) -> Color32 {
 }
 
 fn edit_color(ui: &mut Ui, value: &mut Rgba) -> bool {
-    let mut color = color32(*value);
-    let changed = crate::color_picker::color_edit_button_srgba(ui, &mut color).changed();
-    if changed {
-        let [r, g, b, a] = color.to_srgba_unmultiplied();
-        *value = Rgba { r, g, b, a };
-    }
-    changed
+    crate::color_picker::edit_rgba(ui, value).changed()
 }
 
 /// Little pictures for tools, modes and kinds of element.

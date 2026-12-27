@@ -8,6 +8,7 @@ use q0s_format::v2::{Easing, EasingFamily, EasingMode, Layer, Tween};
 
 use crate::app::EditorApp;
 use crate::easing::TweenRef;
+use crate::panels::properties::controls::{self as c, Mark, Rail, Strip, Track};
 use crate::render::StageView;
 
 /// The curves offered at a click, in the order shown.
@@ -188,7 +189,7 @@ fn tween_turns(app: &EditorApp, targets: &[TweenRef]) -> Vec<f32> {
 
 /// Turn every motion tween in `targets` the way `spin` says, by moving its
 /// end keyframe's angle by whole turns: the end looks just as it did.
-pub(crate) fn spin_tweens(app: &mut EditorApp, targets: &[TweenRef], spin: Spin) {
+fn spin_tweens(app: &mut EditorApp, targets: &[TweenRef], spin: Spin, snapshot: bool) {
     let mut changes = Vec::new();
     for target in targets
         .iter()
@@ -217,8 +218,10 @@ pub(crate) fn spin_tweens(app: &mut EditorApp, targets: &[TweenRef], spin: Spin)
         app.session.status = "the tween already turns that way".to_string();
         return;
     }
-    app.history
-        .snapshot_with_session(&app.state.project, &app.session);
+    if snapshot {
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
+    }
     for (q0rg_id, layer_id, index, rotation) in changes {
         if let Some(placement) = app
             .state
@@ -254,9 +257,9 @@ fn describe_turn(turn: f32) -> String {
     if degrees.abs() < 0.05 {
         "No turning".to_string()
     } else if degrees > 0.0 {
-        format!("Turns {degrees:.0}\u{b0} clockwise")
+        format!("{degrees:.0}° CW")
     } else {
-        format!("Turns {:.0}\u{b0} counter-clockwise", -degrees)
+        format!("{:.0}° CCW", -degrees)
     }
 }
 
@@ -287,8 +290,8 @@ pub(crate) fn render_tween_extras(
     common_easing: Option<Easing>,
 ) -> Option<Easing> {
     let dim = app.settings.theme.text_dim.to_color32();
-    let accent = app.settings.theme.accent.to_color32();
-    let text = app.settings.theme.text.to_color32();
+    let accent = c::accent(ui);
+    let text = ui.visuals().text_color();
     if let [(_, start, tween)] = records {
         if let Some(end) = tween.to_frame() {
             ui.label(
@@ -304,115 +307,144 @@ pub(crate) fn render_tween_extras(
         }
     }
     let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for (label, easing) in QUICK_EASES {
-            let (rect, response) = ui.allocate_exact_size(vec2(46.0, 32.0), Sense::click());
-            let current = common_easing == Some(easing);
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(
-                rect,
-                3.0,
-                if current {
-                    accent.gamma_multiply(0.25)
-                } else if response.hovered() {
-                    accent.gamma_multiply(0.12)
+    // Always fill complete rows, even at narrow dock widths.
+    let gap = 3.;
+    let w = ui.available_width();
+    let cols = if w < 160. {
+        3
+    } else if w < 264. {
+        4
+    } else {
+        6
+    };
+    let width = (w - gap * (cols as f32 - 1.)) / cols as f32;
+    for row in QUICK_EASES.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &(label, easing) in row {
+                // Roundoff in a six-column row must not trigger an x scrollbar.
+                let tile_w = width.min(ui.available_width()).max(1.);
+                let (rect, response) = ui.allocate_exact_size(vec2(tile_w, 31.), Sense::click());
+                let current = common_easing == Some(easing);
+                let hot = c::hover(ui, &response);
+                let painter = ui.painter_at(rect);
+                let color = if current {
+                    accent
                 } else {
-                    Color32::TRANSPARENT
-                },
-            );
-            painter.rect_stroke(
-                rect,
-                3.0,
-                Stroke::new(
-                    1.0_f32,
-                    if current {
-                        accent
-                    } else {
-                        dim.gamma_multiply(0.6)
-                    },
-                ),
-            );
-            paint_curve(&painter, rect, easing, if current { accent } else { text });
-            if response.on_hover_text(label).clicked() {
-                picked = Some(easing);
+                    crate::ui::blend(c::muted(ui), text, hot)
+                };
+                let bg = crate::ui::blend(
+                    c::surface(ui, 0.05),
+                    accent,
+                    if current { 0.19 } else { 0.09 * hot },
+                );
+                painter.rect_filled(rect, c::radius(ui), bg);
+                if current || response.has_focus() {
+                    painter.rect_stroke(
+                        rect.shrink(0.6),
+                        c::radius(ui),
+                        Stroke::new(1.2_f32, accent),
+                    );
+                }
+                paint_curve(&painter, rect.shrink2(vec2(1., 0.)), easing, color);
+                if hot > 0. {
+                    let point = pos2(
+                        egui::lerp(rect.shrink(5.).x_range(), hot),
+                        egui::lerp((rect.bottom() - 6.)..=(rect.top() + 6.), easing.sample(hot)),
+                    );
+                    painter.circle_filled(point, 2.6, accent);
+                }
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, current, label)
+                });
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(label)
+                    .clicked()
+                {
+                    picked = Some(easing);
+                }
             }
-        }
-    });
+        });
+    }
     let strength = common_easing.and_then(ease_strength_of);
-    ui.horizontal(|ui| {
-        ui.label("Ease");
-        let mut value = strength.unwrap_or(0.0);
-        let slider = ui
-            .add(egui::Slider::new(&mut value, -100.0..=100.0).step_by(1.0))
-            .on_hover_text("Animate's ease: below zero it starts slow, above zero it ends slow");
-        if strength.is_none() {
-            ui.label(egui::RichText::new("(custom curve)").small().color(dim));
-        }
-        if slider.changed() {
-            picked = Some(ease_strength_curve(value));
-        }
-    });
+    let mut value = strength.unwrap_or(0.).round() as i32;
+    let label = if strength.is_some() {
+        "Ease"
+    } else {
+        "Set ease"
+    };
+    let slider=ui.add(Rail::new(label,&mut value,-100..=100).track(Track::Balance))
+        .on_hover_text("Set a simple ease. Negative starts slow, positive ends slow. This replaces the current curve.");
+    if slider.changed() {
+        picked = Some(ease_strength_curve(value as f32));
+    }
 
     let targets: Vec<TweenRef> = records.iter().map(|(target, _, _)| *target).collect();
     let turns = tween_turns(app, &targets);
     if !turns.is_empty() {
         let first = turns[0];
         let same = turns.iter().all(|turn| (turn - first).abs() < 1e-4);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(if same {
-                describe_turn(first)
-            } else {
-                "Turning: mixed".to_string()
-            });
-        });
         let extra = if same {
             (first.abs() / std::f32::consts::TAU).floor() as u32
         } else {
             0
         };
+        let mut more = extra;
         let mut spin = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Shortest")
-                .on_hover_text("Turn the least way round to the end angle")
-                .clicked()
-            {
-                spin = Some(Spin::Shortest);
-            }
-            if ui
-                .button("\u{21bb} Clockwise")
-                .on_hover_text("Turn clockwise to the end angle")
-                .clicked()
-            {
-                spin = Some(Spin::Clockwise(extra));
-            }
-            if ui
-                .button("\u{21ba} Counter")
-                .on_hover_text("Turn counter-clockwise to the end angle")
-                .clicked()
-            {
-                spin = Some(Spin::CounterClockwise(extra));
-            }
-            let mut more = extra;
-            let response = ui
-                .add(
-                    egui::DragValue::new(&mut more)
-                        .clamp_range(0..=50)
-                        .prefix("+")
-                        .suffix(" turns"),
-                )
-                .on_hover_text("Whole turns more on the way, in the same direction");
-            if response.changed() {
-                spin = Some(if same && first < 0.0 {
-                    Spin::CounterClockwise(more)
-                } else {
-                    Spin::Clockwise(more)
-                });
-            }
-        });
+        let caption = if same {
+            describe_turn(first)
+        } else {
+            "Mixed rotation".to_owned()
+        };
+        let response = c::row(ui, &caption, |ui| {
+            c::number(
+                ui,
+                egui::DragValue::new(&mut more)
+                    .clamp_range(0..=50)
+                    .prefix("+")
+                    .suffix(" turns"),
+            )
+        })
+        .on_hover_text("Whole turns in the current direction");
+        if response.changed() {
+            spin = Some(if same && first < 0. {
+                Spin::CounterClockwise(more)
+            } else {
+                Spin::Clockwise(more)
+            });
+        }
+        let mut direction = if !same {
+            None
+        } else if first.abs() <= std::f32::consts::PI {
+            Some(Spin::Shortest)
+        } else if first < 0. {
+            Some(Spin::CounterClockwise(extra))
+        } else {
+            Some(Spin::Clockwise(extra))
+        };
+        if c::choices(
+            ui,
+            &mut direction,
+            &[
+                (
+                    Some(Spin::Shortest),
+                    "Shortest",
+                    Some(Mark::Icon(crate::ui::Icon::Next)),
+                ),
+                (Some(Spin::Clockwise(extra)), "CW", Some(Mark::Turn(true))),
+                (
+                    Some(Spin::CounterClockwise(extra)),
+                    "CCW",
+                    Some(Mark::Turn(false)),
+                ),
+            ],
+            Strip::Options,
+        ) {
+            spin = direction;
+        }
         if let Some(spin) = spin {
-            spin_tweens(app, &targets, spin);
+            spin_tweens(app, &targets, spin, c::first_change(ui));
         }
     }
     picked

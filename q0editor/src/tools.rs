@@ -17226,7 +17226,7 @@ fn constrain_primitive_end(kind: PrimitiveKind, start: Vec2, end: Vec2, shift: b
     }
 }
 
-fn polygon_path(center: Vec2, edge: Vec2, sides: u8, star: bool, star_inset: f32) -> Option<VPath> {
+pub(crate) fn polygon_path(center: Vec2, edge: Vec2, sides: u8, star: bool, star_inset: f32) -> Option<VPath> {
     const MIN_EXTENT: f32 = 1.0e-3;
     let dx = edge.x - center.x;
     let dy = edge.y - center.y;
@@ -40306,8 +40306,6 @@ mod user_project_probe {
                         &mut fx,
                         4,
                         0,
-                        &mut false,
-                        &mut false,
                     );
                     eprintln!("3d properties: {:?}", t.elapsed());
                 });

@@ -6,8 +6,12 @@ use crate::app::EditorApp;
 use crate::color_picker::PaintChange;
 use crate::state::BrushSizePreview;
 
-use super::super::paint::{rgba_to_color32, stroke_shape_pickers, unmultiplied};
-use super::{opacity_control, tool_hint, update_brush_size_preview};
+use super::super::{
+    controls::{self as c, Mark, Rail, Strip, Track},
+    paint,
+};
+use super::update_brush_size_preview;
+use crate::color_panel::{self as colors, Slot};
 
 pub(super) fn stroke_tool_properties(
     app: &mut EditorApp,
@@ -16,102 +20,67 @@ pub(super) fn stroke_tool_properties(
     supports_fill: bool,
     supports_cap: bool,
 ) {
-    tool_hint(app, ui, title);
-    egui::Grid::new(format!("tool_style_{:?}", app.session.current_tool))
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("Stroke color");
-            // Shapes may drop their stroke (not their fill too); a line is
-            // its stroke, so it only takes a colour.
-            tool_stroke_box(app, ui, supports_fill);
-            ui.end_row();
-
-            if app.session.stroke_none {
-                if !supports_fill {
-                    ui.label("");
-                    ui.label(
-                        egui::RichText::new("The stroke is none: pick a colour to draw lines")
-                            .small()
-                            .color(app.settings.theme.text_dim.to_color32()),
-                    );
-                    ui.end_row();
-                }
-            } else {
-                ui.label("Stroke opacity");
-                tool_opacity(app, ui, crate::color_panel::Slot::Stroke);
-                ui.end_row();
-            }
-
-            ui.label("Width");
-            let width_response = ui.add(
-                egui::DragValue::new(&mut app.session.stroke_width)
-                    .speed(0.1)
-                    .clamp_range(0.1..=64.0),
-            );
-            update_brush_size_preview(app, &width_response, BrushSizePreview::StrokeWidth);
-            ui.end_row();
-
-            if supports_cap {
-                cap_control(app, ui);
-            }
-            if supports_fill {
-                optional_fill_control(app, ui);
-            }
-        });
-}
-
-fn cap_control(app: &mut EditorApp, ui: &mut Ui) {
-    let mut cap = app.session.brush_cap;
-    let mut join = app.session.brush_join;
-    if stroke_shape_pickers(ui, app.session.current_tool, &mut cap, &mut join) {
-        app.session.brush_cap = cap;
-        app.session.brush_join = join;
-        app.settings.brush_cap = cap.into();
-        app.settings.brush_join = join.into();
-        app.settings.save();
+    c::header(ui, Mark::Weight, title);
+    let stroke = colors::tool_look(&app.session, Slot::Stroke);
+    paint::paint_swatch(
+        ui,
+        "Stroke color",
+        stroke.color,
+        paint::caption(stroke.none, None),
+        |ui| tool_stroke_box(app, ui, supports_fill),
+    );
+    if app.session.stroke_none {
+        if !supports_fill {
+            c::note(ui, "Pick a stroke colour to draw lines.");
+        }
+    } else {
+        tool_opacity(app, ui, Slot::Stroke, "Stroke opacity");
     }
-}
-
-/// The fill of the shape tools and the pen: a colour, a gradient, or none
-/// (picked in its popup), as long as the stroke is not none as well.
-fn optional_fill_control(app: &mut EditorApp, ui: &mut Ui) {
-    ui.label("Fill paint");
-    tool_fill_box(app, ui, true);
-    ui.end_row();
-
-    if app.session.fill_color.is_some() {
-        ui.label("Fill opacity");
-        tool_opacity(app, ui, crate::color_panel::Slot::Fill);
-        ui.end_row();
+    let width = ui.add(
+        Rail::new("Width", &mut app.session.stroke_width, 0.1..=64.0)
+            .speed(0.1)
+            .suffix(" px")
+            .curved()
+            .track(Track::Size),
+    );
+    update_brush_size_preview(app, &width, BrushSizePreview::StrokeWidth);
+    if supports_cap {
+        let cap = paint::cap_control(ui, &mut app.session.brush_cap);
+        let join = paint::join_control(ui, &mut app.session.brush_join);
+        if cap || join {
+            app.settings.brush_cap = app.session.brush_cap.into();
+            app.settings.brush_join = app.session.brush_join.into();
+            app.settings.save();
+        }
+    }
+    if supports_fill {
+        let fill = colors::tool_look(&app.session, Slot::Fill);
+        paint::paint_swatch(
+            ui,
+            "Fill paint",
+            fill.color,
+            paint::caption(fill.none, fill.gradient.as_ref()),
+            |ui| tool_fill_box(app, ui, true),
+        );
+        if app.session.fill_color.is_some() {
+            tool_opacity(app, ui, Slot::Fill, "Fill opacity");
+        }
     }
 }
 
 /// The tools' fill box: a colour or a gradient, and none where `allow_none`
 /// and the stroke is not none already.
 fn tool_fill_box(app: &mut EditorApp, ui: &mut Ui, allow_none: bool) {
-    use crate::color_panel::{self as colors, Slot};
-    let look = colors::tool_look(&app.session, Slot::Fill);
-    let mut shown = rgba_to_color32(look.color);
-    let mut gradient = look.gradient.clone();
-    let mut none = look.none && allow_none;
-    let (_, change) = if allow_none {
-        crate::color_picker::optional_paint_edit_button(
-            ui,
-            &mut shown,
-            &mut gradient,
-            &mut none,
-            colors::none_allowed(&app.session, Slot::Fill),
-        )
-    } else {
-        crate::color_picker::paint_edit_button(ui, &mut shown, &mut gradient)
-    };
+    let mut look = colors::tool_look(&app.session, Slot::Fill);
+    look.none &= allow_none;
+    let none = allow_none.then(|| crate::color_picker::NoneSlot {
+        none: &mut look.none,
+        allowed: colors::none_allowed(&app.session, Slot::Fill),
+    });
+    let (_, change) =
+        crate::color_picker::edit_paint(ui, &mut look.color, Some(&mut look.gradient), none);
     if change != PaintChange::None {
-        let paint = colors::Look {
-            color: unmultiplied(shown),
-            gradient,
-            none,
-        }
-        .paint(change == PaintChange::Shape);
+        let paint = look.paint(change == PaintChange::Shape);
         colors::set_tool_paint(&mut app.session, Slot::Fill, &paint);
     }
 }
@@ -119,44 +88,31 @@ fn tool_fill_box(app: &mut EditorApp, ui: &mut Ui, allow_none: bool) {
 /// The tools' stroke colour box, with none where `allow_none` and the fill
 /// is not none already.
 fn tool_stroke_box(app: &mut EditorApp, ui: &mut Ui, allow_none: bool) {
-    use crate::color_panel::{self as colors, Paint, Slot};
-    let look = colors::tool_look(&app.session, Slot::Stroke);
-    let mut shown = rgba_to_color32(look.color);
-    let mut none = look.none;
-    let changed = if allow_none {
-        crate::color_picker::optional_color_edit_button(
-            ui,
-            &mut shown,
-            &mut none,
-            colors::none_allowed(&app.session, Slot::Stroke),
-        )
-        .changed()
-    } else {
-        let changed = crate::color_picker::color_edit_button_srgba(ui, &mut shown).changed();
-        if changed {
-            none = false;
-        }
-        changed
-    };
-    if changed {
-        let paint = if none {
+    use crate::color_panel::Paint;
+    let mut look = colors::tool_look(&app.session, Slot::Stroke);
+    look.none &= allow_none;
+    let none = allow_none.then(|| crate::color_picker::NoneSlot {
+        none: &mut look.none,
+        allowed: colors::none_allowed(&app.session, Slot::Stroke),
+    });
+    let (response, _) = crate::color_picker::edit_paint(ui, &mut look.color, None, none);
+    if response.changed() {
+        let paint = if look.none {
             Paint::None
         } else {
-            Paint::Color(unmultiplied(shown))
+            Paint::Color(look.color)
         };
         colors::set_tool_paint(&mut app.session, Slot::Stroke, &paint);
     }
 }
 
 /// The opacity of the tools' fill or stroke.
-fn tool_opacity(app: &mut EditorApp, ui: &mut Ui, slot: crate::color_panel::Slot) {
-    use crate::color_panel::Slot;
-    let mut alpha = crate::color_panel::tool_look(&app.session, slot).color.a;
-    let before = alpha;
-    opacity_control(ui, &mut alpha);
-    if alpha == before {
+fn tool_opacity(app: &mut EditorApp, ui: &mut Ui, slot: Slot, label: &str) {
+    let mut color = colors::tool_look(&app.session, slot).color;
+    if !paint::opacity(ui, label, &mut color).changed() {
         return;
     }
+    let alpha = color.a;
     match slot {
         Slot::Fill => {
             if let Some(fill) = app.session.fill_color.as_mut() {
@@ -169,36 +125,130 @@ fn tool_opacity(app: &mut EditorApp, ui: &mut Ui, slot: crate::color_panel::Slot
 }
 
 pub(super) fn fill_tool_properties(app: &mut EditorApp, ui: &mut Ui) {
-    tool_hint(
-        app,
-        ui,
+    c::note(ui,
         "Fills enclosed raw regions on the active layer. Existing fills are recolored without changing their geometry.",
     );
-    egui::Grid::new("bucket_fill_settings")
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("Fill paint");
-            tool_fill_box(app, ui, false);
-            ui.end_row();
+    let fill = colors::tool_look(&app.session, Slot::Fill);
+    paint::paint_swatch(
+        ui,
+        "Fill paint",
+        fill.color,
+        paint::caption(false, fill.gradient.as_ref()),
+        |ui| tool_fill_box(app, ui, false),
+    );
+    tool_opacity(app, ui, Slot::Fill, "Opacity");
+    c::row(ui, "Close gaps", |ui| {
+        let before = app.settings.aids.bucket_gap;
+        egui::ComboBox::from_id_source("bucket_gap")
+            .width(ui.available_width())
+            .selected_text(before.label())
+            .show_ui(ui, |ui| {
+                for gap in crate::settings::GapSize::ALL {
+                    ui.selectable_value(&mut app.settings.aids.bucket_gap, gap, gap.label());
+                }
+            })
+            .response
+            .on_hover_text("Fill outlines that are not quite closed");
+        if app.settings.aids.bucket_gap != before {
+            app.settings.save();
+        }
+    });
+}
 
-            ui.label("Opacity");
-            tool_opacity(app, ui, crate::color_panel::Slot::Fill);
-            ui.end_row();
-
-            ui.label("Close gaps");
-            let before = app.settings.aids.bucket_gap;
-            egui::ComboBox::from_id_source("bucket_gap")
-                .selected_text(before.label())
-                .show_ui(ui, |ui| {
-                    for gap in crate::settings::GapSize::ALL {
-                        ui.selectable_value(&mut app.settings.aids.bucket_gap, gap, gap.label());
-                    }
-                })
-                .response
-                .on_hover_text("Fill outlines that are not quite closed");
-            if app.settings.aids.bucket_gap != before {
-                app.settings.save();
+/// This is the same path that the gesture on the stage will produce. Pull
+/// the silhouette up to add points, or use the neighbouring exact fields.
+pub(super) fn polygon(app: &mut EditorApp, ui: &mut Ui) {
+    use egui::{vec2, Rect, Sense, Stroke};
+    use q0s_format::v2::Vec2;
+    let session = &mut app.session;
+    let w = (ui.available_width() * 0.26).clamp(46., 84.);
+    let h = c::height(ui) * 2. + ui.spacing().item_spacing.y + 1.;
+    let mut sides = session.polygon_sides.clamp(3, 32);
+    let mut inset = session.polygon_star_inset.clamp(0.1, 0.9);
+    ui.horizontal_top(|ui| {
+        let (tile, response) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+        let id = response.id.with("sides");
+        if response.drag_started() {
+            ui.data_mut(|d| d.insert_temp(id, sides));
+        }
+        if response.dragged() {
+            if let Some(dy) =
+                ui.input(|i| Some(i.pointer.press_origin()?.y - i.pointer.interact_pos()?.y))
+            {
+                let base = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(sides);
+                sides = (f32::from(base) + dy / 6.).round().clamp(3., 32.) as u8;
+                session.polygon_sides = sides;
             }
-            ui.end_row();
+        }
+        let hot = c::hover(ui, &response);
+        response
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag up or down to change the number of sides.");
+        ui.vertical(|ui| {
+            c::choices(
+                ui,
+                &mut session.polygon_star,
+                &[
+                    (
+                        false,
+                        "Polygon",
+                        Some(Mark::Tool(crate::state::Tool::Polygon)),
+                    ),
+                    (true, "Star", Some(Mark::Star)),
+                ],
+                Strip::Options,
+            );
+            if ui
+                .add(Rail::new("Sides", &mut sides, 3..=32).track(Track::Steps))
+                .changed()
+            {
+                session.polygon_sides = sides;
+            }
         });
+        if ui.is_rect_visible(tile) {
+            let painter = ui.painter();
+            let ink = c::accent(ui);
+            painter.rect_filled(tile, c::radius(ui), c::surface(ui, 0.05 + hot * 0.03));
+            let center = tile.center();
+            let radius = w.min(h) * 0.38 + hot * 1.8;
+            let origin = Vec2::new(center.x, center.y);
+            let edge = Vec2::new(center.x, center.y - radius);
+            if let Some(path) =
+                crate::tools::polygon_path(origin, edge, sides, session.polygon_star, inset)
+            {
+                let mut mesh = egui::Mesh::default();
+                let fill = ink.gamma_multiply(0.26 + hot * 0.17);
+                mesh.colored_vertex(center, fill);
+                let points: Vec<_> = path
+                    .anchors
+                    .into_iter()
+                    .map(|a| egui::pos2(a.point.x, a.point.y))
+                    .collect();
+                let n = points.len() as u32;
+                for (i, &point) in points.iter().enumerate() {
+                    mesh.colored_vertex(point, fill);
+                    mesh.add_triangle(0, i as u32 + 1, (i as u32 + 1) % n + 1);
+                }
+                painter.add(mesh);
+                let line = crate::ui::blend(ink, ui.visuals().text_color(), 0.22);
+                painter.add(egui::Shape::closed_line(
+                    points,
+                    Stroke::new(1.35_f32, line),
+                ));
+                painter.rect_filled(
+                    Rect::from_center_size(egui::pos2(edge.x, edge.y), vec2(4., 4.)),
+                    1.,
+                    ink,
+                );
+            }
+        }
+    });
+    if session.polygon_star
+        && ui
+            .add(Rail::new("Inner radius", &mut inset, 0.1..=0.9).track(Track::Taper))
+            .on_hover_text("A smaller inner radius makes sharper points.")
+            .changed()
+    {
+        session.polygon_star_inset = inset;
+    }
 }

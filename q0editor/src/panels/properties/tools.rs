@@ -4,8 +4,12 @@ mod brush;
 mod brush_library;
 mod brush_preview;
 mod eraser;
+mod gestures;
+use gestures::Gesture;
 mod shapes;
 
+use super::controls::{self as c, Mark, Rail, Strip, Track};
+use crate::ui::Icon;
 use egui::Ui;
 
 use crate::app::EditorApp;
@@ -52,15 +56,36 @@ fn tool_property_kind(tool: Tool) -> ToolPropertyKind {
     }
 }
 
+fn pending_save() -> egui::Id {
+    egui::Id::new("properties_preferences_pending")
+}
+
+/// Keep feedback live without serializing and atomically replacing the
+/// settings file for every sampled point of a drag.
+fn save_preferences(app: &EditorApp, ui: &Ui) {
+    if ui.input(|i| i.pointer.primary_down()) {
+        ui.data_mut(|d| d.insert_temp(pending_save(), true));
+    } else {
+        app.settings.save();
+    }
+}
+
+pub(super) fn finish_gesture(app: &EditorApp, ui: &Ui) {
+    if !ui.input(|i| i.pointer.primary_down())
+        && ui
+            .data_mut(|d| d.remove_temp::<bool>(pending_save()))
+            .unwrap_or(false)
+    {
+        app.settings.save();
+    }
+}
+
 pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
     // The tool's shortcut sits by its name, quietly, to change it right here.
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        crate::ui::section_title(ui, app.session.current_tool.label());
-        let command = crate::hotkeys::ShortcutCommand::for_tool(app.session.current_tool);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            crate::panels::shortcuts::chip(app, ui, command);
-        });
+    let tool = app.session.current_tool;
+    let command = crate::hotkeys::ShortcutCommand::for_tool(tool);
+    c::bar(ui, Mark::Tool(tool), tool.label(), |ui| {
+        crate::panels::shortcuts::chip(app, ui, command)
     });
 
     if matches!(
@@ -74,12 +99,13 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             | Tool::Polygon
     ) {
         if crate::object_drawing::editing(app) {
-            tool_hint(app, ui, crate::object_drawing::EDIT_HINT);
+            c::note(ui, crate::object_drawing::EDIT_HINT);
         } else {
             aid_checkbox(
                 app,
                 ui,
                 |aids| &mut aids.object_drawing,
+                Some(Mark::Icon(Icon::ObjectDrawing)),
                 "Object Drawing Mode",
                 crate::object_drawing::HINT,
             );
@@ -88,83 +114,102 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
 
     match tool_property_kind(app.session.current_tool) {
         ToolPropertyKind::Select => {
-            tool_hint(
-                app,
-                ui,
-                "Drag artwork to move it; Alt-drag artwork to duplicate. Alt-drag the anchor cross to reposition it. Double-click a line to pick every line joined to it.",
-            );
             aid_checkbox(
                 app,
                 ui,
                 |aids| &mut aids.transform_box,
+                Some(Mark::Transform),
                 "Transform box",
-                "Off: the Select tool only moves things, with no handles to catch by mistake",
+                "Hide the handles when you only want to move artwork.",
+            );
+            gestures::guide(
+                ui,
+                &[
+                    (Gesture::Move, "Drag artwork", "Move the selection"),
+                    (Gesture::Copy, "Alt + drag artwork", "Make a copy"),
+                    (Gesture::Pivot, "Alt + drag the cross", "Move the pivot"),
+                    (
+                        Gesture::Chain,
+                        "Double-click a line",
+                        "Select connected lines",
+                    ),
+                ],
             );
         }
-        ToolPropertyKind::Lasso => tool_hint(
-            app,
-            ui,
-            "Draw a loop to select contours and objects inside or touching it.",
-        ),
+        ToolPropertyKind::Lasso => {
+            gestures::guide(
+                ui,
+                &[(Gesture::Lasso, "Draw a loop", "Select inside the loop")],
+            );
+            c::note(ui, "Objects and outlines that touch the loop are included.");
+        }
         ToolPropertyKind::Text => {
             crate::text_tool::render_tool_defaults(app, ui);
-            tool_hint(
-                app,
+            c::note(
                 ui,
                 "Click the stage to add text. Click existing text to edit it.",
             );
         }
-        ToolPropertyKind::Hand => tool_hint(
-            app,
-            ui,
-            "Drag the stage to pan. Hold Space from any other tool for a temporary hand.",
-        ),
-        ToolPropertyKind::Subselect => tool_hint(
-            app,
-            ui,
-            "Edit individual vector anchors and handles. Drag over empty stage to pick many points, on several lines at once, then drag one of them to move them all. Drag a line's middle to bend it.",
-        ),
+        ToolPropertyKind::Hand => {
+            gestures::guide(ui, &[(Gesture::Pan, "Drag the stage", "Pan the view")]);
+            gestures::hint(ui, "Space", "Hold to pan with another tool active.");
+        }
+        ToolPropertyKind::Subselect => {
+            gestures::guide(
+                ui,
+                &[
+                    (Gesture::Handles, "Drag a point or handle", "Reshape a path"),
+                    (
+                        Gesture::Marquee,
+                        "Drag across empty space",
+                        "Select several points",
+                    ),
+                    (Gesture::Bend, "Drag the middle of a line", "Bend the line"),
+                ],
+            );
+            c::note(
+                ui,
+                "Drag any selected point to move them all, even across multiple lines.",
+            );
+        }
         ToolPropertyKind::Pen => {
             shapes::stroke_tool_properties(app, ui, "Pen path", true, true);
             crossing_option(app, ui);
-            tool_hint(
-                app,
+            c::note(
                 ui,
-                "Click for a corner, drag for a curve (Alt: one handle, Shift: 45°). Click the first point to close; Enter or double-click ends. Backspace takes a point back.",
+                "Click to add a corner. Drag for a curve. Click the first point to close the path.",
             );
+            gestures::hint(ui, "Alt", "Drag a single handle");
+            gestures::hint(ui, "Shift", "Snap to 45° steps");
+            gestures::hint(ui, "Backspace", "Remove the last point");
+            gestures::hint(ui, "Enter", "Finish the path, or double-click");
         }
         ToolPropertyKind::Pencil => {
             use crate::settings::PencilMode;
             shapes::stroke_tool_properties(app, ui, "Freehand line", false, true);
             let before = app.settings.pencil_mode;
-            ui.horizontal(|ui| {
-                ui.label("Mode");
-                for (mode, name, hint) in [
-                    (
-                        PencilMode::Ink,
-                        "Ink",
-                        "Keeps the line as drawn, wobbles and all",
-                    ),
-                    (
-                        PencilMode::Smooth,
-                        "Smooth",
-                        "Evens the line into smooth curves; sharp turns stay corners",
-                    ),
-                    (
-                        PencilMode::Straighten,
-                        "Straighten",
-                        "Stretches that run nearly straight become straight lines",
-                    ),
-                ] {
-                    ui.selectable_value(&mut app.settings.pencil_mode, mode, name)
-                        .on_hover_text(hint);
-                }
-            });
+            c::header(ui, Mark::Smoothing, "Line finish");
+            c::choices(
+                ui,
+                &mut app.settings.pencil_mode,
+                &[
+                    (PencilMode::Ink, "Ink", None),
+                    (PencilMode::Smooth, "Smooth", None),
+                    (PencilMode::Straighten, "Straighten", None),
+                ],
+                Strip::Options,
+            );
             let smoothed = ui
-                .add(egui::Slider::new(&mut app.settings.pencil_smoothing, 0..=100).text("Smoothing"))
-                .on_hover_text("How far the line is evened out; what you see while drawing is what you get");
-            if app.settings.pencil_mode != before || smoothed.drag_stopped() || (smoothed.changed() && !smoothed.dragged()) {
-                app.settings.save();
+                .add(
+                    Rail::new("Smoothing", &mut app.settings.pencil_smoothing, 0..=100).suffix("%"),
+                )
+                .on_hover_text(match app.settings.pencil_mode {
+                    PencilMode::Ink => "Keeps the line as drawn, wobbles and all",
+                    PencilMode::Smooth => "Evens out curves while keeping sharp turns",
+                    PencilMode::Straighten => "Straightens nearly straight sections",
+                });
+            if app.settings.pencil_mode != before || smoothed.changed() {
+                save_preferences(app, ui);
             }
         }
         ToolPropertyKind::Brush => brush::render(app, ui),
@@ -176,75 +221,55 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             crossing_option(app, ui);
         }
         ToolPropertyKind::ClosedShape => {
-            shapes::stroke_tool_properties(app, ui, "Closed shape", true, false);
+            shapes::stroke_tool_properties(app, ui, "Stroke & fill", true, false);
             middle_option(app, ui);
         }
         ToolPropertyKind::Polygon => {
-            shapes::stroke_tool_properties(app, ui, "Polygon", true, false);
-            ui.horizontal(|ui| {
-                ui.label("Style");
-                ui.selectable_value(&mut app.session.polygon_star, false, "Polygon");
-                ui.selectable_value(&mut app.session.polygon_star, true, "Star");
-            });
-            let mut sides = app.session.polygon_sides.clamp(3, 32);
-            if ui
-                .add(egui::Slider::new(&mut sides, 3..=32).text("Sides"))
-                .changed()
-            {
-                app.session.polygon_sides = sides;
-            }
-            if app.session.polygon_star {
-                let mut inset = app.session.polygon_star_inset.clamp(0.1, 0.9);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut inset, 0.1..=0.9)
-                            .fixed_decimals(2)
-                            .text("Star point size"),
-                    )
-                    .changed()
-                {
-                    app.session.polygon_star_inset = inset;
-                }
-            }
-            tool_hint(
-                app,
+            shapes::polygon(app, ui);
+            shapes::stroke_tool_properties(app, ui, "Stroke & fill", true, false);
+            c::note(
                 ui,
                 "Drag from the centre to size and turn the polygon. Hold Shift to snap the angle.",
             );
         }
         ToolPropertyKind::Fill => shapes::fill_tool_properties(app, ui),
-        ToolPropertyKind::Eyedropper => tool_hint(
-            app,
-            ui,
-            "Click vector paint to copy its fill or stroke, or anything else to take the colour shown there. Drag from the stage to pick from anywhere on screen. Shift picks into the stroke.",
-        ),
+        ToolPropertyKind::Eyedropper => {
+            c::note(ui,"Click vector artwork to copy its fill or stroke. Click elsewhere to sample the visible colour.");
+            gestures::hint(
+                ui,
+                "Drag",
+                "Start on the stage and sample anywhere on screen",
+            );
+            gestures::hint(ui, "Shift", "Pick the stroke colour");
+        }
         ToolPropertyKind::Rig => crate::rigging::render_properties(app, ui),
     }
 }
 
 fn knife_properties(app: &mut EditorApp, ui: &mut Ui) {
-    tool_hint(
-        app,
+    c::note(
         ui,
-        "Drag across shapes on this layer to cut them apart; Shift cuts straight. Fills fall into pieces you can move or delete, outlines open along the cut.",
+        "Drag across artwork to split fills and open outlines along the cut.",
     );
+    gestures::hint(ui, "Shift", "Cut a straight line");
     let mut gap = app.settings.aids.knife_gap;
     let gap_response = ui
         .add(
-            egui::Slider::new(&mut gap, 0..=24)
-                .text("Gap")
+            Rail::new("Gap", &mut gap, 0..=24)
+                .track(Track::Size)
                 .suffix(" px"),
         )
         .on_hover_text("How wide a crack the cut leaves; 0 only parts the pieces");
     update_brush_size_preview(app, &gap_response, BrushSizePreview::KnifeGap);
     if gap_response.changed() {
         app.settings.aids.knife_gap = gap;
-        app.settings.save();
+        save_preferences(app, ui);
     }
     aid_checkbox(
         app,
         ui,
         |aids| &mut aids.knife_jagged,
+        None,
         "Jagged crack",
         "Cut along a zigzag following the line drawn, for broken and cracked looks",
     );
@@ -255,6 +280,7 @@ fn middle_option(app: &mut EditorApp, ui: &mut Ui) {
         app,
         ui,
         |aids| &mut aids.from_middle,
+        None,
         "Draw from the middle",
         "The drag starts in the middle and grows both ways. Hold Alt for the same; Shift keeps it square or at 45 degrees",
     );
@@ -268,16 +294,9 @@ fn crossing_option(app: &mut EditorApp, ui: &mut Ui) {
         app,
         ui,
         |aids| &mut aids.split_crossings,
+        None,
         "Cut lines where they cross",
         "New lines and the lines they cross are cut where they meet, so each piece can be picked on its own",
-    );
-}
-
-fn tool_hint(app: &EditorApp, ui: &mut Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .color(app.settings.theme.text_dim.to_color32())
-            .small(),
     );
 }
 
@@ -286,16 +305,17 @@ fn aid_checkbox(
     app: &mut EditorApp,
     ui: &mut Ui,
     value: fn(&mut crate::settings::DrawingAids) -> &mut bool,
+    mark: Option<Mark>,
     label: &str,
     hint: &str,
 ) {
     let mut on = *value(&mut app.settings.aids);
-    if crate::ui::switch(ui, &mut on, label)
+    if c::toggle(ui, mark, label, &mut on, false)
         .on_hover_text(hint)
         .changed()
     {
         *value(&mut app.settings.aids) = on;
-        app.settings.save();
+        save_preferences(app, ui);
     }
 }
 
@@ -319,16 +339,6 @@ fn update_brush_size_preview_any(
         app.session.brush_size_preview = Some(kind);
     } else if app.session.brush_size_preview == Some(kind) {
         app.session.brush_size_preview = None;
-    }
-}
-
-fn opacity_control(ui: &mut Ui, alpha: &mut u8) {
-    let mut opacity = f32::from(*alpha) * 100.0 / 255.0;
-    if ui
-        .add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix("%"))
-        .changed()
-    {
-        *alpha = (opacity * 255.0 / 100.0).round().clamp(0.0, 255.0) as u8;
     }
 }
 

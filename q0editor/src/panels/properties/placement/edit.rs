@@ -7,7 +7,7 @@ use crate::state::{PlacementRef, Selection};
 
 use super::{Changes, PlacementEdit};
 
-pub(super) fn commit(app: &mut EditorApp, draft: PlacementEdit) {
+pub(super) fn commit(app: &mut EditorApp, ui: &egui::Ui, draft: PlacementEdit) {
     let PlacementEdit {
         reference,
         current_frame,
@@ -26,14 +26,13 @@ pub(super) fn commit(app: &mut EditorApp, draft: PlacementEdit) {
     let Changes {
         transform_dirty,
         fx_dirty,
-        wants_snapshot,
         ..
     } = changes;
     let authored_transform = active.transform;
     if !transform_dirty && !fx_dirty {
         return;
     }
-    if wants_snapshot {
+    if super::super::controls::first_change(ui) {
         app.history
             .snapshot_with_session(&app.state.project, &app.session);
     }
