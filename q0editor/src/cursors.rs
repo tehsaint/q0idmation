@@ -2642,6 +2642,7 @@ impl CursorRuntime {
         ctx: &Context,
         prefs: &CursorSettings,
         theme: &crate::settings::Theme,
+        vsync: bool,
     ) {
         if !self.hooked {
             // egui's drag and drop sets its own cursor after the frame is
@@ -2665,12 +2666,13 @@ impl CursorRuntime {
             request
         });
         let now = ctx.input(|i| i.time);
-        let (hover, primary_down, left, right) = ctx.input(|i| {
+        let (hover, primary_down, left, right, foreground) = ctx.input(|i| {
             (
                 i.pointer.hover_pos(),
                 i.pointer.primary_down(),
                 i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.button_pressed(egui::PointerButton::Secondary),
+                i.focused && i.viewport().minimized != Some(true),
             )
         });
 
@@ -2865,9 +2867,10 @@ impl CursorRuntime {
             || self.lean_speed.length() > 6.0;
         if prefs.animated && settling {
             ctx.request_repaint();
-        } else if let Some(after) = prefs.pack.idle_frame().filter(|_| prefs.animated) {
-            // Packs that move while resting draw a few frames a second.
-            ctx.request_repaint_after(after);
+        } else if prefs.animated && foreground {
+            if let Some(delay) = prefs.pack.idle_frame(vsync) {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 

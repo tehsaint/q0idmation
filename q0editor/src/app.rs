@@ -16646,8 +16646,14 @@ impl App for EditorApp {
             // that were closed.
             crate::dialog::fade_closed(ctx);
             // Last, so the pointer is the one the frame ended on.
-            self.cursor
-                .finish_frame(ctx, &self.settings.cursors, &self.settings.theme);
+            self.cursor.finish_frame(
+                ctx,
+                &self.settings.cursors,
+                &self.settings.theme,
+                self.perf
+                    .presentation_sync()
+                    .unwrap_or(self.settings.vertical_sync),
+            );
         }));
         if let Err(panic) = result {
             // The editor is going down. Put unsaved work on disk first; a

@@ -251,7 +251,7 @@ fn a_stationary_click_wakes_the_cursor_even_if_the_mouse_never_moves() {
             },
             |ctx| {
                 request(ctx, CursorKind::Link);
-                runtime.finish_frame(ctx, &prefs, &theme);
+                runtime.finish_frame(ctx, &prefs, &theme, true);
             },
         );
         assert_eq!(runtime.shown, Some(CursorKind::Link));
@@ -308,6 +308,61 @@ fn all_pointed_tools_touch_the_same_pixel_during_a_flick_or_a_press() {
             );
         }
     }
+}
+
+#[test]
+fn stationary_critters_keep_animating_even_asleep_and_stop_in_the_background() {
+    use std::time::Duration;
+
+    let ctx = Context::default();
+    let mut runtime = CursorRuntime::default();
+    let theme = crate::settings::Theme::default();
+    let mut prefs = CursorSettings {
+        pack: CursorPack::Critters,
+        ..Default::default()
+    };
+    let mut frame = |time, prefs: &CursorSettings, vsync, focused, minimized| {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            focused,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(minimized);
+        // Move once, then let the pointer rest with no further input.
+        if time == 0.0 {
+            input.events.push(egui::Event::PointerMoved(pos2(50., 50.)));
+        }
+        let out = ctx.run(input, |ctx| {
+            request(ctx, CursorKind::Arrow);
+            runtime.finish_frame(ctx, prefs, &theme, vsync);
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    frame(0., &prefs, true, true, false);
+    // egui can carry an immediate request into one more frame. Check the
+    // following frames too, after both startup and the nap transition.
+    for time in [1., 2., 3., 10., 11., 12.] {
+        assert_eq!(frame(time, &prefs, true, true, false), Duration::ZERO);
+    }
+    frame(13., &prefs, false, true, false);
+    let unsynced = frame(14., &prefs, false, true, false);
+    assert!(!unsynced.is_zero() && unsynced <= Duration::from_secs_f64(1. / 60.));
+    assert_eq!(frame(15., &prefs, true, false, false), Duration::MAX);
+    assert_eq!(frame(16., &prefs, true, true, true), Duration::MAX);
+    prefs.animated = false;
+    assert_eq!(frame(17., &prefs, true, true, false), Duration::MAX);
+    prefs.animated = true;
+    prefs.pack = CursorPack::Retro;
+    assert_eq!(
+        frame(18., &prefs, true, true, false),
+        Duration::from_millis(125)
+    );
+    prefs.pack = CursorPack::Standard;
+    assert_eq!(frame(19., &prefs, true, true, false), Duration::MAX);
 }
 
 #[test]

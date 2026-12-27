@@ -76,7 +76,7 @@ impl<'a> Pose<'a> {
         self.m.drift * 0.32 + self.m.now * 4. + self.phase
     }
 
-    /// Wings use a slower beat at rest so they read at the pack's idle rate.
+    /// Wings beat gently at rest and speed up with motion.
     pub fn flutter(&self) -> f32 {
         (self.m.now * 11. + self.m.drift * 0.082 + self.phase).sin() * (1. - self.doze)
     }

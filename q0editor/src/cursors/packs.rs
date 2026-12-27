@@ -73,12 +73,15 @@ impl CursorPack {
         matches!(self, Self::Standard | Self::Studio | Self::Critters)
     }
 
-    /// How often a resting pointer is drawn again, for packs that move
-    /// while nothing happens.
-    pub(crate) fn idle_frame(self) -> Option<Duration> {
+    /// Delay before requesting another frame when only the pointer is moving.
+    pub(super) fn idle_frame(self, vsync: bool) -> Option<Duration> {
         match self {
             Self::Retro => Some(Duration::from_millis(125)),
-            Self::Critters => Some(Duration::from_millis(50)),
+            // Breathing and blinks continue after the spring settles. Let the
+            // display pace them, including on high-refresh screens. Without
+            // vsync, cap cursor-only redraws so an idle editor cannot spin.
+            Self::Critters if vsync => Some(Duration::ZERO),
+            Self::Critters => Some(Duration::from_secs_f64(1.0 / 120.0)),
             _ => None,
         }
     }

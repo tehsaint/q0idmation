@@ -29,7 +29,6 @@ pub(super) fn jelly(c: &mut Canvas, p: &Pose) {
     drop_body(c, centre, r, c.pal.accent);
     let at = centre - centre.normalized() * 0.45;
     c.eyes(at - v(0., 0.38), 1.64, p, -centre.normalized() * 0.48);
-    c.smile(at + v(0., 1.93), 1.18, p);
     c.nap(centre + v(3.6, -6.2), p);
 }
 
