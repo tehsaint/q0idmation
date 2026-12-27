@@ -29,7 +29,7 @@ impl Field {
         ((self.pose.sy - 1.0) * 1000.0).clamp(0.0, 100000.0)
     }
 
-    pub fn on_layer(layer: &Layer, settings: ForceSettings, frame: u16) -> Option<(usize, Self)> {
+    pub fn on_layer(layer: &Layer, settings: ForceSettings, frame: u32) -> Option<(usize, Self)> {
         if layer.timeline_frame_count.is_some_and(|end| frame >= end) {
             return None;
         }
@@ -84,7 +84,7 @@ impl Field {
     }
 }
 
-pub fn fields_at(project: &ProjectV2, owner: u16, frame: u16, entered: bool) -> Vec<Field> {
+pub fn fields_at(project: &ProjectV2, owner: u16, frame: u32, entered: bool) -> Vec<Field> {
     let mut fields = Vec::new();
     if project.layer_metadata.is_empty() {
         return fields;
@@ -101,7 +101,8 @@ pub fn fields_at(project: &ProjectV2, owner: u16, frame: u16, entered: bool) -> 
             if let Some((i, field)) = Field::on_layer(layer, settings, frame) {
                 let age = frame.saturating_sub(layer.placements[i].frame);
                 let repeat = settings.options.repeat;
-                if !settings.impulse || (entered && (age == 0 || (repeat > 0 && age % repeat == 0)))
+                if !settings.impulse
+                    || (entered && (age == 0 || (repeat > 0 && age % u32::from(repeat) == 0)))
                 {
                     fields.push(field);
                 }

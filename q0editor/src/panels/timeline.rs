@@ -16,6 +16,9 @@ use crate::ui::{icon_button, icon_button_enabled, icon_toggle, FitToScreen, Icon
 
 use super::timeline_look as look;
 
+mod axis;
+use axis::FrameAxis;
+
 /// The ruler's height; it keeps it however tall the rows are.
 const RULER_H: f32 = 26.0;
 
@@ -143,7 +146,7 @@ const CELL_PAD_Y: f32 = 1.0;
 /// How many "virtual" frame slots to render past `frame_count` so the user
 /// sees there's room to extend the q0rg. They render as darker chequered
 /// cells and can hold a virtual playhead until F5/F6/F7 materialises them.
-const VIRTUAL_FRAMES_BUFFER: u16 = 500;
+const VIRTUAL_FRAMES_BUFFER: u32 = 500;
 
 /// Visible slots with one neighbour on each side for glyphs and stroke edges.
 /// Keep document coordinates unchanged: scrolling must never renumber frames.
@@ -162,17 +165,14 @@ fn visible_slots(
     start.min(count)..end.min(count)
 }
 
-fn visible_frame_slots(painter: &egui::Painter, base_x: f32, count: u16) -> std::ops::Range<u16> {
-    let clip = painter.clip_rect();
-    let range = visible_slots(
-        base_x,
-        frame_w(),
-        usize::from(count),
-        clip.left(),
-        clip.right(),
-    );
-    range.start as u16..range.end as u16
+fn ruler_label_step(last_visible: u32, width: f32) -> u32 {
+    let label_width = (last_visible.max(1).ilog10() as f32 * 6.0 + 10.0).max(22.0);
+    [5, 10, 20, 50]
+        .into_iter()
+        .find(|step| *step as f32 * width >= label_width)
+        .unwrap_or(100)
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerMoveIcon {
@@ -311,7 +311,7 @@ fn frame_selection_contains(
     selection: TimelineSelection,
     visible_layer_ids: &[u16],
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let Some(anchor) = visible_layer_ids
         .iter()
@@ -338,7 +338,7 @@ fn rig_key_frames(
     project: &q0s_format::v2::ProjectV2,
     q0rg_id: u16,
     selected_control: Option<u16>,
-) -> BTreeSet<u16> {
+) -> BTreeSet<u32> {
     let Some(rig) = q0s_format::rig::rig_for_q0rg(project, q0rg_id) else {
         return BTreeSet::new();
     };
@@ -371,7 +371,7 @@ fn rig_key_frames(
 struct RigTimelineTrack {
     layer_id: u16,
     layer_name: String,
-    frames: BTreeSet<u16>,
+    frames: BTreeSet<u32>,
 }
 
 fn rig_timeline_tracks(
@@ -426,22 +426,23 @@ fn rig_timeline_tracks(
 fn timeline_frame_scrollbar(
     ui: &mut Ui,
     theme: &Theme,
-    (label_width, viewport_width, content_width): (f32, f32, f32),
-    (playhead_x, end_x): (f32, f32),
-    offset: &mut f32,
+    (label_width, viewport_width, content_width): (f32, f32, f64),
+    (playhead_x, end_x): (f64, f64),
+    offset: &mut f64,
 ) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
     let area = Rect::from_min_size(
         pos2(row.left() + label_width, row.top()),
         vec2(viewport_width, row.height()),
     );
-    let max_scroll = (content_width - viewport_width).max(0.0);
-    let thumb_width = (viewport_width * viewport_width / content_width.max(viewport_width))
+    let view = f64::from(viewport_width);
+    let max_scroll = (content_width - view).max(0.0);
+    let thumb_width = ((view * view / content_width.max(view)) as f32)
         .clamp(24.0_f32.min(viewport_width), viewport_width);
     let travel = (viewport_width - thumb_width).max(0.0);
     let thumb_x = area.left()
         + if max_scroll > 0.0 {
-            *offset / max_scroll * travel
+            (*offset / max_scroll * f64::from(travel)) as f32
         } else {
             0.0
         };
@@ -471,7 +472,8 @@ fn timeline_frame_scrollbar(
                 ui.data(|data| data.get_temp::<f32>(response.id))
                     .unwrap_or(thumb_width * 0.5)
             };
-            *offset = ((point.x - grab - area.left()) / travel * max_scroll).clamp(0.0, max_scroll);
+            let fraction = f64::from(point.x - grab - area.left()) / f64::from(travel);
+            *offset = fraction.clamp(0.0, 1.0) * max_scroll;
         }
     }
     let held = look::fade(ui.ctx(), response.id.with("held"), response.dragged(), 0.12);
@@ -486,7 +488,8 @@ fn timeline_frame_scrollbar(
     let painter = ui.painter_at(row);
     painter.rect_filled(track, thickness * 0.5, ui.visuals().extreme_bg_color);
     // Where the playhead and the timeline's end sit along the whole strip.
-    let along = |x: f32| track.left() + x / content_width.max(1.0) * track.width();
+    let along =
+        |x: f64| track.left() + (x / content_width.max(1.0) * f64::from(track.width())) as f32;
     let end = along(end_x);
     if end < track.right() - 1.0 {
         painter.line_segment(
@@ -539,15 +542,15 @@ fn timeline_ruler(
     ui: &mut Ui,
     q0rg_idx: usize,
     label_width: f32,
-    scroll_x: f32,
-    visible_frames: u16,
+    scroll_x: f64,
+    visible_frames: u32,
 ) {
     let q0rg_id = app.state.project.q0rgs[q0rg_idx].q0rg_id;
     let frame_count = app.state.project.q0rgs[q0rg_idx].frame_count;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), RULER_H), Sense::click_and_drag());
     let label_edge_x = rect.left() + label_width;
-    let frame_base_x = label_edge_x - scroll_x;
+    let axis = FrameAxis::new(label_edge_x, rect.right(), scroll_x, frame_w());
     let painter = ui.painter_at(rect);
     let header = theme.timeline_header.to_color32();
     painter.add(crate::ui::gradient_shape(
@@ -710,8 +713,8 @@ fn timeline_ruler(
         let end = playhead
             .saturating_add(app.session.onion.after)
             .min(visible_frames.saturating_sub(1));
-        let left = frame_base_x + f32::from(start) * frame_w();
-        let right = frame_base_x + (f32::from(end) + 1.0) * frame_w();
+        let left = axis.x(start);
+        let right = axis.x(end.saturating_add(1));
         frame_painter.rect_filled(
             Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())),
             0.0,
@@ -741,10 +744,10 @@ fn timeline_ruler(
                     if app.session.onion.edit_frames {
                         app.session.timeline_cell_selection = None;
                     }
-                    let boundary = ((pointer.x - frame_base_x) / frame_w())
-                        .round()
-                        .clamp(0.0, f32::from(visible_frames))
-                        as u16;
+                    let boundary =
+                        axis.frame_at(pointer.x)
+                            .round()
+                            .clamp(0.0, f64::from(visible_frames)) as u32;
                     if past {
                         app.session.onion.before = playhead.saturating_sub(boundary.min(playhead));
                     } else {
@@ -768,27 +771,33 @@ fn timeline_ruler(
             }
         }
     }
-    let frame_slots = visible_frame_slots(&frame_painter, frame_base_x, visible_frames);
+    let frame_slots = axis.visible(frame_painter.clip_rect(), visible_frames);
     let fps = u32::from(app.state.project.meta.fps);
     let fw = frame_w();
-    // A number every fifth frame, or fewer when frames are too narrow to
-    // fit them; a tick at every frame that has room for one.
-    let every = if fw * 5.0 >= 22.0 {
-        5
-    } else if fw * 10.0 >= 22.0 {
-        10
-    } else {
-        20
-    };
+    // Leave room for all the digits at the visible end of a long timeline.
+    let last_visible = frame_slots.end.min(frame_count).max(1);
+    let every = ruler_label_step(last_visible, fw);
     let tick = theme.text_dim.to_color32();
     // Seconds every so many, so their pills never run into each other.
+    let seconds = (last_visible / fps.max(1)).max(1);
+    let pill_width = (seconds.ilog10() as f32 * 6.0 + 24.0).max(40.0);
     let seconds_every = [1_u32, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
         .into_iter()
-        .find(|every| *every as f32 * fps.max(1) as f32 * fw >= 40.0)
+        .find(|every| *every as f32 * fps.max(1) as f32 * fw >= pill_width)
         .unwrap_or(7200);
+    let clip = frame_painter.clip_rect();
+    let current = app.session.timeline_frame();
+    let half_width = (current.saturating_add(1).ilog10() + 1) as f32 * 3.0 + 7.0;
+    let counter = look::counter_center(clip, axis.center(current), half_width);
+    let fits = |label: Rect| {
+        label.left() >= clip.left()
+            && label.right() <= clip.right()
+            && counter
+                .is_none_or(|x| label.right() < x - half_width || label.left() > x + half_width)
+    };
     for f in frame_slots.clone() {
-        let x = frame_base_x + f32::from(f) * fw;
-        let frame = u32::from(f) + 1;
+        let x = axis.x(f);
+        let frame = f + 1;
         if f >= frame_count {
             continue;
         }
@@ -810,32 +819,35 @@ fn timeline_ruler(
                 pos2(x + fw * 0.5, rect.top() + 6.0),
                 galley.size() + vec2(8.0, 0.0),
             );
-            frame_painter.rect_filled(
-                pill,
-                pill.height() * 0.5,
-                theme.accent.to_color32().gamma_multiply(0.24),
-            );
-            frame_painter.galley(
-                pill.center() - galley.size() * 0.5,
-                galley,
-                theme.text.to_color32(),
-            );
+            if fits(pill) {
+                frame_painter.rect_filled(
+                    pill,
+                    pill.height() * 0.5,
+                    theme.accent.to_color32().gamma_multiply(0.24),
+                );
+                frame_painter.galley(
+                    pill.center() - galley.size() * 0.5,
+                    galley,
+                    theme.text.to_color32(),
+                );
+            }
         }
         if frame.is_multiple_of(every) || f == 0 {
-            frame_painter.text(
-                pos2(x + fw * 0.5, rect.top() + 15.0),
-                Align2::CENTER_CENTER,
-                format!("{frame}"),
-                FontId::proportional(10.0),
-                theme.text_dim.to_color32(),
-            );
+            let color = theme.text_dim.to_color32();
+            let galley =
+                frame_painter.layout_no_wrap(format!("{frame}"), FontId::proportional(10.0), color);
+            let label =
+                Rect::from_center_size(pos2(x + fw * 0.5, rect.top() + 15.0), galley.size());
+            if fits(label) {
+                frame_painter.galley(label.min, galley, color);
+            }
         }
     }
     for (key, label) in &app.state.project.runtime.frame_labels {
         if key.q0rg_id != q0rg_id || !frame_slots.contains(&key.frame) {
             continue;
         }
-        let x = frame_base_x + f32::from(key.frame) * frame_w() + 1.0;
+        let x = axis.x(key.frame) + 1.0;
         let y = rect.top() + 2.0;
         let color = theme.accent.to_color32();
         frame_painter.line_segment([pos2(x, y), pos2(x, y + 9.0)], Stroke::new(1.3_f32, color));
@@ -850,9 +862,9 @@ fn timeline_ruler(
             egui::Id::new(("frame_label_hover", q0rg_id, key.frame)),
             Sense::hover(),
         )
-        .on_hover_text(format!("{label}\nframe {}", u32::from(key.frame) + 1));
+        .on_hover_text(format!("{label}\nframe {}", key.frame + 1));
     }
-    let edge_x = frame_base_x + f32::from(frame_count) * frame_w();
+    let edge_x = axis.x(frame_count);
     for offset in [0.0, 7.0, 14.0, 21.0] {
         frame_painter.line_segment(
             [
@@ -892,9 +904,8 @@ fn timeline_ruler(
             };
             let last = visible_frames.saturating_sub(1);
             if past == 0.0 || !response.dragged() {
-                let frame = ((pos.x - frame_base_x) / frame_w()).floor();
-                if frame >= 0.0 && frame < f32::from(visible_frames) {
-                    app.session.set_timeline_frame(frame as u16, frame_count);
+                if let Some(frame) = axis.hit(pos.x, visible_frames) {
+                    app.session.set_timeline_frame(frame, frame_count);
                 }
             } else {
                 let dt = ui.input(|input| input.unstable_dt).clamp(0.0, 0.1);
@@ -904,15 +915,14 @@ fn timeline_ruler(
                     + edge_scrub_rate(past.abs()) * dt;
                 let steps = carry.floor();
                 carry -= steps;
-                let steps = steps as u16;
+                let steps = steps as u32;
                 // From the frame at that edge, the last one wholly in sight.
                 let playhead = app.session.timeline_frame();
                 let next = if past < 0.0 {
-                    let edge = (scroll_x / frame_w()).ceil() as u16;
+                    let edge = axis.frame_at(label_edge_x).ceil() as u32;
                     playhead.min(edge).saturating_sub(steps)
                 } else {
-                    let edge =
-                        ((scroll_x + frames_right - label_edge_x) / frame_w()).floor() as u16;
+                    let edge = axis.frame_at(frames_right).floor() as u32;
                     playhead
                         .max(edge.saturating_sub(1))
                         .saturating_add(steps)
@@ -936,13 +946,12 @@ fn timeline_ruler(
                 && (ui.rect_contains_pointer(frame_painter.clip_rect())
                     || body.is_some_and(|body| ui.rect_contains_pointer(body)))
         })
-        .map(|pos| ((pos.x - frame_base_x) / frame_w()).floor())
-        .filter(|frame| *frame >= 0.0 && *frame < f32::from(visible_frames));
+        .and_then(|pos| axis.hit(pos.x, visible_frames));
     let ghost_id = egui::Id::new(("timeline_ghost_frame", q0rg_id));
     let ghost = look::fade(
         ui.ctx(),
         ghost_id,
-        hover_frame.is_some_and(|frame| frame as u16 != playhead)
+        hover_frame.is_some_and(|frame| frame != playhead)
             && !response.dragged()
             && !app.session.playing,
         0.12,
@@ -950,13 +959,13 @@ fn timeline_ruler(
     if let Some(frame) = hover_frame {
         ui.data_mut(|data| data.insert_temp(ghost_id, frame));
     }
-    if let Some(frame) = ui.data(|data| data.get_temp::<f32>(ghost_id)) {
-        let x = frame_base_x + (look::glide(ui.ctx(), ghost_id, frame, 0.08) + 0.5) * frame_w();
+    if let Some(frame) = ui.data(|data| data.get_temp::<u32>(ghost_id)) {
+        let x = axis.position(axis.glide(ui.ctx(), ghost_id, frame, 0.08) + 0.5);
         look::paint_ghost_head(
             &frame_painter,
             x,
             rect,
-            format!("{}", frame as u32 + 1),
+            format!("{}", frame + 1),
             (
                 theme.panel.to_color32(),
                 theme.text_dim.to_color32(),
@@ -965,12 +974,12 @@ fn timeline_ruler(
             ghost * 0.9,
         );
     }
-    let playhead_x = frame_base_x + (shown_playhead(ui.ctx(), app, q0rg_id) + 0.5) * frame_w();
+    let playhead_x = axis.position(shown_playhead(ui.ctx(), app, q0rg_id, axis) + 0.5);
     look::paint_playhead_head(
         &frame_painter,
         playhead_x,
         rect,
-        format!("{}", u32::from(playhead) + 1),
+        format!("{}", playhead + 1),
         theme.playhead.to_color32(),
     );
 }
@@ -1002,11 +1011,11 @@ fn body_frames_id(q0rg_id: u16) -> egui::Id {
 
 /// Where the playhead shows, in frames. It glides to a new frame when
 /// clicked or stepped there; while playing it keeps exact time.
-fn shown_playhead(ctx: &egui::Context, app: &EditorApp, q0rg_id: u16) -> f32 {
-    look::glide(
+fn shown_playhead(ctx: &egui::Context, app: &EditorApp, q0rg_id: u16, axis: FrameAxis) -> f64 {
+    axis.glide(
         ctx,
         egui::Id::new(("timeline_playhead_glide", q0rg_id)),
-        f32::from(app.session.timeline_frame()),
+        app.session.timeline_frame(),
         if app.session.playing { 0.0 } else { 0.12 },
     )
 }
@@ -1015,9 +1024,9 @@ fn shown_playhead(ctx: &egui::Context, app: &EditorApp, q0rg_id: u16) -> f32 {
 #[derive(Clone, Copy)]
 struct Playhead {
     /// The frame it is on.
-    frame: u16,
+    frame: u32,
     /// Where it shows while it glides there, in frames.
-    shown: f32,
+    shown: f64,
 }
 
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
@@ -1126,8 +1135,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     let camera_row_count = usize::from(camera_row_enabled);
 
     let available_frames_width = (ui.available_width() - label_width - 12.0).max(frame_w());
-    let frame_strip_width = f32::from(visible_frames) * frame_w();
-    let max_scroll = (frame_strip_width - available_frames_width).max(0.0);
+    let step = f64::from(frame_w());
+    let frame_strip_width = f64::from(visible_frames) * step;
+    let max_scroll = (frame_strip_width - f64::from(available_frames_width)).max(0.0);
     app.session.timeline_horizontal_scroll = app
         .session
         .timeline_horizontal_scroll
@@ -1137,7 +1147,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     // of sight past the edge.
     let follow_id = egui::Id::new(("timeline_followed_frame", q0rg_id));
     let playhead = app.session.timeline_frame();
-    let followed = ui.data(|data| data.get_temp::<u16>(follow_id));
+    let followed = ui.data(|data| data.get_temp::<u32>(follow_id));
     if followed.is_some_and(|frame| frame != playhead)
         && app.session.timeline_scroll_to_frame.is_none()
     {
@@ -1146,13 +1156,13 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     ui.data_mut(|data| data.insert_temp(follow_id, playhead));
     if let Some((target_q0rg, target)) = app.session.timeline_scroll_to_frame.take() {
         if target_q0rg == q0rg_id {
-            let x = f32::from(target.min(visible_frames.saturating_sub(1))) * frame_w();
+            let x = f64::from(target.min(visible_frames.saturating_sub(1))) * step;
             let scroll = &mut app.session.timeline_horizontal_scroll;
             if x < *scroll {
                 *scroll = x;
             }
-            if x + frame_w() > *scroll + available_frames_width {
-                *scroll = x + frame_w() - available_frames_width;
+            if x + step > *scroll + f64::from(available_frames_width) {
+                *scroll = x + step - f64::from(available_frames_width);
             }
             *scroll = scroll.clamp(0.0, max_scroll);
         }
@@ -1162,8 +1172,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         &theme,
         (label_width, available_frames_width, frame_strip_width),
         (
-            (f32::from(app.session.timeline_frame()) + 0.5) * frame_w(),
-            f32::from(frame_count) * frame_w(),
+            (f64::from(app.session.timeline_frame()) + 0.5) * step,
+            f64::from(frame_count) * step,
         ),
         &mut app.session.timeline_horizontal_scroll,
     );
@@ -1196,7 +1206,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             let rect = Rect::from_min_max(body_rect.min - vec2(0.0, rows_h()), body_rect.max);
             let clip = ui.clip_rect().intersect(body_rect);
             let label_edge_x = rect.min.x + label_width;
-            let frame_base_x = label_edge_x - scroll_x;
+            let axis = FrameAxis::new(label_edge_x, rect.right(), scroll_x, frame_w());
             let frame_clip = Rect::from_min_max(pos2(label_edge_x, clip.top()), clip.max);
             ui.data_mut(|data| data.insert_temp(body_frames_id(q0rg_id), frame_clip));
             let painter = ui.painter_at(frame_clip);
@@ -1211,7 +1221,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             // distance from the names), and that frame stays put under the
             // pointer all the way there.
             let zoom_id = egui::Id::new(("timeline_zoom", q0rg_id));
-            let mut zooming = ui.data(|data| data.get_temp::<(f32, f32, f32)>(zoom_id));
+            let mut zooming = ui.data(|data| data.get_temp::<(f32, f64, f32)>(zoom_id));
             let zoom = ui.input(|input| input.zoom_delta());
             if zoom != 1.0 {
                 if let Some(pointer) = response.hover_pos().filter(|pos| pos.x >= label_edge_x) {
@@ -1223,7 +1233,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     );
                     zooming = Some((
                         new,
-                        (pointer.x - frame_base_x) / old,
+                        axis.frame_at(pointer.x),
                         pointer.x - label_edge_x,
                     ));
                 }
@@ -1236,7 +1246,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             );
             if let Some((aim, frame, offset)) = zooming {
                 app.settings.timeline_frame_width = width;
-                app.session.timeline_horizontal_scroll = (frame * width - offset).max(0.0);
+                app.session.timeline_horizontal_scroll = (frame * f64::from(width) - f64::from(offset)).max(0.0);
+                if width != frame_w() {
+                    ui.ctx().request_repaint();
+                }
                 app.session.timeline_sizes_changed = Some(std::time::Instant::now());
                 if width == aim {
                     zooming = None;
@@ -1244,7 +1257,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             }
             ui.data_mut(|data| match zooming {
                 Some(zooming) => data.insert_temp(zoom_id, zooming),
-                None => data.remove::<(f32, f32, f32)>(zoom_id),
+                None => data.remove::<(f32, f64, f32)>(zoom_id),
             });
             if response.hovered() {
                 let delta = ui.input(|input| {
@@ -1254,7 +1267,11 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         input.smooth_scroll_delta.x
                     }
                 });
-                app.session.timeline_horizontal_scroll = (scroll_x - delta).clamp(0.0, max_scroll);
+                // A simultaneous zoom already computed the scroll for the new width.
+                if delta != 0.0 && width == frame_w() {
+                    app.session.timeline_horizontal_scroll = (scroll_x - f64::from(delta)).clamp(0.0, max_scroll);
+                    ui.ctx().request_repaint();
+                }
                 ui.input_mut(|input| {
                     if input.modifiers.shift {
                         input.smooth_scroll_delta.y = 0.0;
@@ -1285,7 +1302,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             if splitter.drag_stopped() || splitter.double_clicked() {
                 app.settings.save();
             }
-            let frame_slots = visible_frame_slots(&painter, frame_base_x, visible_frames);
+            let frame_slots = axis.visible(painter.clip_rect(), visible_frames);
             let layer_rows_y = rect.min.y + rows_h() * (camera_row_count as f32 + 1.0);
             let layer_row_slots =
                 visible_layer_rows(layer_rows_y, layer_count, clip.top(), clip.bottom());
@@ -1320,7 +1337,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             label_painter.rect_filled(rect, 0.0, theme.window.to_color32());
 
             for f in frame_slots.clone() {
-                let x = frame_base_x + f32::from(f) * frame_w();
+                let x = axis.x(f);
                 let color = if f % 5 == 0 {
                     if f >= frame_count {
                         theme.empty_beyond_5.to_color32()
@@ -1338,7 +1355,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             // End-of-q0rg marker: dashed amber bar at the right edge of the
             // last real frame so the user can see exactly where `frame_count`
             // ends without confusing it with the solid theme-coloured playhead.
-            let edge_x = frame_base_x + (frame_count as f32) * frame_w();
+            let edge_x = axis.x(frame_count);
             let edge_color = Color32::from_rgb(0xC8, 0x95, 0x30);
             let mut y = rect.min.y + ((clip.top() - rect.min.y).max(0.0) / 7.0).floor() * 7.0;
             while edge_x >= clip.left()
@@ -1355,7 +1372,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 
             let playhead = Playhead {
                 frame: app.session.timeline_frame(),
-                shown: shown_playhead(ui.ctx(), app, q0rg_id),
+                shown: shown_playhead(ui.ctx(), app, q0rg_id, axis),
             };
             if camera_row_enabled {
                 let row_y = rect.min.y + rows_h();
@@ -1368,7 +1385,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     frame_count,
                     visible_frames,
                     label_width,
-                    frame_base_x,
+                    axis,
                     &painter,
                     playhead,
                 );
@@ -1407,9 +1424,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 
             // Layer rows
             let mut click_layer: Option<u16> = None;
-            let mut click_frame: Option<u16> = None;
+            let mut click_frame: Option<u32> = None;
             let mut click_label_layer: Option<u16> = None;
-            let mut open_frame_script: Option<(u16, u16, u16)> = None;
+            let mut open_frame_script: Option<(u16, u16, u32)> = None;
             let mut started_layer_drag: Option<(u16, TimelineLayerSelection)> = None;
             let mut flag_paints: Vec<Action> = Vec::new();
             for (li, layer_index) in visible_layer_indices
@@ -1469,7 +1486,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 draw_empty_cells(
                     &painter,
                     &theme,
-                    frame_base_x,
+                    axis,
                     row_y,
                     layer_frame_count,
                     visible_frames,
@@ -1752,7 +1769,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         &painter,
                         &theme,
                         layer,
-                        frame_base_x,
+                        axis,
                         row_y,
                         frame_count,
                         is_current_layer,
@@ -1767,7 +1784,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         q0rg_id,
                         layer,
                         AudioWaveformLayout {
-                            base_x: frame_base_x,
+                            axis,
                             row_y,
                             frame_count: layer_frame_count,
                         },
@@ -1779,18 +1796,15 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         q0rg_id,
                         layer.layer_id,
                         AudioWaveformLayout {
-                            base_x: frame_base_x,
+                            axis,
                             row_y,
                             frame_count: layer_frame_count,
                         },
                     );
                 } else {
-                    let folder_strip = Rect::from_min_size(
-                        pos2(frame_base_x, row_y + CELL_PAD_Y),
-                        vec2(
-                            (layer_frame_count as f32) * frame_w(),
-                            row_h() - CELL_PAD_Y * 2.0,
-                        ),
+                    let folder_strip = Rect::from_min_max(
+                        pos2(axis.x(0), row_y + CELL_PAD_Y),
+                        pos2(axis.x(layer_frame_count), row_y + row_h() - CELL_PAD_Y),
                     );
                     painter.rect_filled(
                         folder_strip.shrink(0.5),
@@ -1808,11 +1822,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 if !is_folder && response.double_clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         if row_rect.contains(pos) && !label_rect.contains(pos) {
-                            let rel_x = pos.x - (frame_base_x);
-                            if pos.x >= label_edge_x && rel_x >= 0.0 {
-                                let frame = (rel_x / frame_w()).floor() as u16;
-                                if frame < frame_count
-                                    && app.state.project.runtime.frame_scripts.iter().any(
+                            if let Some(frame) = axis.hit(pos.x, frame_count) {
+                                if app.state.project.runtime.frame_scripts.iter().any(
                                         |script| {
                                             script.q0rg_id == q0rg_id
                                                 && script.layer_id == layer.layer_id
@@ -1948,12 +1959,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                 app.queue(Action::ToggleLayerFolder(q0rg_id, row_layer_id));
                                 click_frame = None;
                             }
-                            let rel_x = pos.x - (frame_base_x);
-                            if pos.x >= label_edge_x && rel_x >= 0.0 {
-                                let f = (rel_x / frame_w()).floor() as i32;
-                                if f >= 0 && f < visible_frames as i32 {
-                                    click_frame = Some(f as u16);
-                                }
+                            if pos.x >= label_edge_x {
+                                click_frame = axis.hit(pos.x, visible_frames);
                             } else if response.double_clicked() {
                                 begin_layer_rename(app, q0rg_id, row_layer_id);
                             }
@@ -1991,14 +1998,14 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     label_painter.rect_filled(mark, 1.5, accent);
                 }
                 if !on_camera && !folder_layer_ids.contains(&app.session.current_layer_id) {
-                    let frame = look::glide(
+                    let frame = axis.glide(
                         ui.ctx(),
                         mark_id.with("frame"),
-                        f32::from(app.session.current_frame),
+                        app.session.current_frame,
                         if app.session.playing { 0.0 } else { 0.12 },
                     );
                     let cell = Rect::from_min_size(
-                        pos2(frame_base_x + frame * frame_w(), layer_rows_y + top),
+                        pos2(axis.position(frame), layer_rows_y + top),
                         vec2(frame_w(), height),
                     )
                     .shrink(0.75);
@@ -2057,7 +2064,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 draw_empty_cells(
                     &painter,
                     &theme,
-                    frame_base_x,
+                    axis,
                     row_y,
                     frame_count,
                     visible_frames,
@@ -2108,7 +2115,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 if let Some(selection) = selection {
                     let selected_rect = Rect::from_min_size(
                         pos2(
-                            frame_base_x + f32::from(selection.frame) * frame_w(),
+                            axis.x(selection.frame),
                             row_y + CELL_PAD_Y,
                         ),
                         vec2(frame_w(), row_h() - CELL_PAD_Y * 2.0),
@@ -2124,7 +2131,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         continue;
                     }
                     let center = pos2(
-                        frame_base_x + (f32::from(*frame) + 0.5) * frame_w(),
+                        axis.center(*frame),
                         row_y + row_h() * 0.5,
                     );
                     let radius = 4.0_f32;
@@ -2151,7 +2158,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     .on_hover_text(format!(
                         "rig key on {}\nframe {}",
                         track.layer_name,
-                        u32::from(*frame) + 1
+                        (*frame) + 1
                     ));
                 }
             }
@@ -2225,17 +2232,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     .and_then(|_| egui::DragAndDrop::payload::<LibraryDragPayload>(ui.ctx()))
             });
             let library_drop_cell = drop_pos.and_then(|position| {
-                if position.x < label_edge_x {
-                    return None;
-                }
-                timeline_cell_at_with_label_width(
-                    rect.translate(vec2(-scroll_x, 0.0)),
-                    position,
-                    frame_count,
-                    &layer_ids,
-                    &folder_layer_ids,
-                    camera_row_count,
-                    label_width,
+                timeline_cell_at_axis(
+                    rect, position, frame_count, &layer_ids, &folder_layer_ids, camera_row_count, axis,
                 )
             });
             if library_payload.is_some() {
@@ -2247,7 +2245,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     {
                         let cell = Rect::from_min_size(
                             pos2(
-                                frame_base_x + frame as f32 * frame_w(),
+                                axis.x(frame),
                                 layer_rows_y + layer_top(row),
                             ),
                             vec2(frame_w(), layer_height(row)),
@@ -2289,7 +2287,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 &painter,
                 &app.online.markers(app.active_project_tab_id(), q0rg_id),
                 &layer_ids,
-                frame_base_x,
+                |frame| axis.x(frame),
                 layer_rows_y,
                 &layer_row_tops(),
                 frame_w(),
@@ -2299,7 +2297,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 row_accent,
                 app.session.timeline_selection,
                 &layer_ids,
-                frame_base_x,
+                axis,
                 layer_rows_y,
                 visible_frames,
             );
@@ -2310,7 +2308,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         row_accent,
                         cells,
                         &layer_ids,
-                        frame_base_x,
+                        axis,
                         layer_rows_y,
                         visible_frames,
                     );
@@ -2322,10 +2320,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             // trail over the frames it just left.
             if let Some(frame) = pointer
                 .filter(|pos| pos.x >= label_edge_x)
-                .map(|pos| ((pos.x - frame_base_x) / frame_w()).floor())
-                .filter(|frame| *frame >= 0.0 && *frame < f32::from(visible_frames))
+                .and_then(|pos| axis.hit(pos.x, visible_frames))
             {
-                let x = frame_base_x + frame * frame_w();
+                let x = axis.x(frame);
                 painter.rect_filled(
                     Rect::from_min_max(
                         pos2(x, rect.min.y),
@@ -2335,7 +2332,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     theme.text.to_color32().gamma_multiply(0.03),
                 );
             }
-            let playhead_x = frame_base_x + (playhead.shown + 0.5) * frame_w();
+            let playhead_x = axis.position(playhead.shown + 0.5);
             let playhead_color = theme.playhead.to_color32();
             painter.rect_filled(
                 Rect::from_min_max(
@@ -2364,8 +2361,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 if !row.contains(pos) || pos.x < label_edge_x {
                     return None;
                 }
-                let frame = ((pos.x - (frame_base_x)) / frame_w()).floor() as i32;
-                (frame >= 0 && frame < i32::from(visible_frames)).then_some(frame as u16)
+                axis.hit(pos.x, visible_frames)
             });
             let pointer_on_camera_row = response
                 .interact_pointer_pos()
@@ -2379,16 +2375,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             });
             let rig_track_pointer_cell = response.interact_pointer_pos().and_then(|pos| {
                 let track_index = rig_track_pointer_row?;
-                if pos.x < label_edge_x {
-                    return None;
-                }
-                let relative_x = pos.x - frame_base_x;
-                if relative_x < 0.0 {
-                    return None;
-                }
-                let frame = (relative_x / frame_w()).floor() as i32;
-                (frame >= 0 && frame < i32::from(visible_frames))
-                    .then_some((track_index, frame as u16))
+                Some((track_index, axis.hit(pos.x, visible_frames)?))
             });
             let rig_drop_cell = ui
                 .input(|input| input.pointer.latest_pos())
@@ -2398,16 +2385,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         return None;
                     }
                     let track_index = (relative_y / row_h()).floor() as usize;
-                    if pos.x < label_edge_x {
-                        return None;
-                    }
-                    let relative_x = pos.x - frame_base_x;
-                    if relative_x < 0.0 || track_index >= rig_track_count {
-                        return None;
-                    }
-                    let frame = (relative_x / frame_w()).floor() as i32;
-                    (frame >= 0 && frame < i32::from(visible_frames))
-                        .then_some((rig_tracks[track_index].layer_id, frame as u16))
+                    Some((rig_tracks.get(track_index)?.layer_id, axis.hit(pos.x, visible_frames)?))
                 });
 
             if camera_row_enabled && pointer_on_camera_row && response.clicked() {
@@ -2512,7 +2490,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         .unwrap_or_default();
                     let preview = Rect::from_min_size(
                         pos2(
-                            frame_base_x + f32::from(target_frame) * frame_w(),
+                            axis.x(target_frame),
                             rig_rows_y + row_h() * track_index as f32 + CELL_PAD_Y,
                         ),
                         vec2(frame_w(), row_h() - CELL_PAD_Y * 2.0),
@@ -2556,7 +2534,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         });
                         let pressed = ui
                             .input(|input| input.pointer.press_origin())
-                            .map(|pos| ((pos.x - frame_base_x) / frame_w()).floor().max(0.0) as u16)
+                            .map(|pos| axis.frame_at(pos.x).floor() as u32)
                             .unwrap_or(frame);
                         let extend = ui.input(|input| input.modifiers.shift);
                         if inside_existing && existing_has_key && !extend {
@@ -2599,7 +2577,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 
             let camera_pointer_frame = if app.session.camera_frame_drag.is_some() {
                 let grab = ui
-                    .data(|data| data.get_temp::<u16>(camera_grab_id(q0rg_id)))
+                    .data(|data| data.get_temp::<u32>(camera_grab_id(q0rg_id)))
                     .unwrap_or_default();
                 camera_pointer_frame.map(|frame| frame.saturating_sub(grab))
             } else {
@@ -2613,12 +2591,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     .last_frame()
                     .saturating_sub(drag.selection.first_frame())
                     .saturating_add(1);
-                let preview = Rect::from_min_size(
-                    pos2(
-                        frame_base_x + f32::from(target_frame) * frame_w(),
-                        rect.min.y + row_h() + CELL_PAD_Y,
-                    ),
-                    vec2(f32::from(width) * frame_w(), row_h() - CELL_PAD_Y * 2.0),
+                let preview = Rect::from_min_max(
+                    pos2(axis.x(target_frame), rect.min.y + row_h() + CELL_PAD_Y),
+                    pos2(axis.x(target_frame.saturating_add(width)), rect.min.y + 2.0 * row_h() - CELL_PAD_Y),
                 );
                 painter.rect_filled(preview, 3.0, theme.accent.to_color32().gamma_multiply(0.18));
                 painter.rect_stroke(
@@ -2729,40 +2704,13 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 }
             }
 
-            let frame_drop_cell =
-                ui.input(|input| input.pointer.latest_pos())
-                    .and_then(|position| {
-                        if position.x < label_edge_x {
-                            return None;
-                        }
-                        timeline_cell_at_with_label_width(
-                            rect.translate(vec2(-scroll_x, 0.0)),
-                            position,
-                            visible_frames,
-                            &layer_ids,
-                            &folder_layer_ids,
-                            camera_row_count,
-                            label_width,
-                        )
-                    });
-
-            // Sound clips are grabbed, not selected: the middle moves one,
-            // its ends trim it.
-            let cell_at = |position: egui::Pos2| {
-                (position.x >= label_edge_x)
-                    .then(|| {
-                        timeline_cell_at_with_label_width(
-                            rect.translate(vec2(-scroll_x, 0.0)),
-                            position,
-                            visible_frames,
-                            &layer_ids,
-                            &folder_layer_ids,
-                            camera_row_count,
-                            label_width,
-                        )
-                    })
-                    .flatten()
+            // Frame dragging and audio editing use the same scrolled cell grid.
+            let cell_at = |position| {
+                timeline_cell_at_axis(
+                    rect, position, visible_frames, &layer_ids, &folder_layer_ids, camera_row_count, axis,
+                )
             };
+            let frame_drop_cell = ui.input(|input| input.pointer.latest_pos()).and_then(cell_at);
             let clip_under = |app: &crate::app::EditorApp, position: egui::Pos2| {
                 let (layer_id, frame) = cell_at(position)?;
                 let row = layer_ids.iter().position(|id| *id == layer_id)?;
@@ -2792,9 +2740,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     .find(|(_, lane)| *lane == rel_lane)
                     .or_else(|| matching.last())
                     .map(|(clip, _)| *clip)?;
-                let left = frame_base_x + f32::from(clip.start_frame) * frame_w();
-                let right = frame_base_x
-                    + f32::from(clip.end_frame_exclusive.min(frame_count)) * frame_w();
+                let left = axis.x(clip.start_frame);
+                let right = axis.x(clip.end_frame_exclusive.min(frame_count));
                 let edge = (frame_w() * 0.45).min((right - left) * 0.3);
                 let mode = if position.x - left <= edge {
                     crate::state::AudioClipDragMode::TrimStart
@@ -2842,9 +2789,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     let clip = crate::audio::audio_clip_ref(&app.state.project, drag.clip_idx)?;
                     let source = *app.state.project.audio_clips.get(drag.clip_idx)?;
                     let pointer = ui.input(|input| input.pointer.latest_pos())?;
-                    let boundary = ((pointer.x - frame_base_x) / frame_w())
-                        .round()
-                        .clamp(0.0, f32::from(u16::MAX)) as u16;
+                    let boundary = axis.frame_at(pointer.x).round() as u32;
                     let length = clip.end_frame_exclusive - clip.start_frame;
                     Some(match drag.mode {
                         crate::state::AudioClipDragMode::Move => {
@@ -2875,11 +2820,11 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 if let Some(row) = layer_ids.iter().position(|id| *id == layer_id) {
                     let preview = Rect::from_min_max(
                         pos2(
-                            frame_base_x + f32::from(start) * frame_w(),
+                            axis.x(start),
                             layer_rows_y + layer_top(row),
                         ),
                         pos2(
-                            frame_base_x + f32::from(end) * frame_w(),
+                            axis.x(end),
                             layer_rows_y + layer_top(row + 1),
                         ),
                     )
@@ -2920,10 +2865,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             let pressed = ui
                                 .input(|input| input.pointer.press_origin())
                                 .and_then(|pos| {
-                                    let frame = ((pos.x - frame_base_x) / frame_w()).floor();
+                                    let frame = axis.hit(pos.x, visible_frames)?;
                                     let row = layer_row_at(pos.y - layer_rows_y);
-                                    (frame >= 0.0 && row >= 0)
-                                        .then_some((frame as u16, row as usize))
+                                    (row >= 0).then_some((frame, row as usize))
                                 })
                                 .unwrap_or_else(|| {
                                     (
@@ -2976,7 +2920,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             // the pointer.
             let frame_drop_cell = if app.session.timeline_frame_drag.is_some() {
                 let (frames, rows) = ui
-                    .data(|data| data.get_temp::<(u16, usize)>(frame_grab_id(q0rg_id)))
+                    .data(|data| data.get_temp::<(u32, usize)>(frame_grab_id(q0rg_id)))
                     .unwrap_or_default();
                 frame_drop_cell.and_then(|(layer_id, frame)| {
                     let row = layer_ids.iter().position(|id| *id == layer_id)?;
@@ -3009,15 +2953,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             )
                             .map(|(a, b)| a.abs_diff(b) + 1)
                             .unwrap_or(1);
-                        let preview = Rect::from_min_size(
-                            pos2(
-                                frame_base_x + target_frame as f32 * frame_w(),
-                                layer_rows_y + layer_top(target_row),
-                            ),
-                            vec2(
-                                width as f32 * frame_w(),
-                                layer_top(target_row + source_rows) - layer_top(target_row),
-                            ),
+                        let preview = Rect::from_min_max(
+                            pos2(axis.x(target_frame), layer_rows_y + layer_top(target_row)),
+                            pos2(axis.x(target_frame.saturating_add(width)), layer_rows_y + layer_top(target_row + source_rows)),
                         )
                         .shrink(1.0);
                         painter.rect_filled(
@@ -3099,13 +3037,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             }
             if response.secondary_clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let rel_x = pos.x - (frame_base_x);
-                    let clicked_frame = if rel_x >= 0.0 {
-                        let frame = (rel_x / frame_w()).floor() as i32;
-                        (frame >= 0 && frame < visible_frames as i32).then_some(frame as u16)
-                    } else {
-                        None
-                    };
+                    let clicked_frame = axis.hit(pos.x, visible_frames);
                     if let Some(frame) = clicked_frame {
                         app.session.set_timeline_frame(frame, frame_count);
                     }
@@ -4041,7 +3973,7 @@ fn rig_timeline_context_menu(app: &mut EditorApp, ui: &mut Ui) {
     );
     ui.separator();
     ui.label(
-        egui::RichText::new(format!("frame {}", u32::from(selection.frame) + 1))
+        egui::RichText::new(format!("frame {}", selection.frame + 1))
             .strong()
             .small(),
     );
@@ -4085,10 +4017,10 @@ fn draw_camera_layer_row(
     theme: &Theme,
     rect: Rect,
     row_y: f32,
-    frame_count: u16,
-    visible_frames: u16,
+    frame_count: u32,
+    visible_frames: u32,
     label_width: f32,
-    frame_base_x: f32,
+    axis: FrameAxis,
     frame_painter: &egui::Painter,
     playhead: Playhead,
 ) {
@@ -4104,7 +4036,7 @@ fn draw_camera_layer_row(
     draw_empty_cells(
         frame_painter,
         theme,
-        frame_base_x,
+        axis,
         row_y,
         camera_frames,
         visible_frames,
@@ -4186,7 +4118,7 @@ fn draw_camera_layer_row(
         frame_painter,
         theme,
         app.camera(),
-        frame_base_x,
+        axis,
         row_y,
         camera_frames,
         selected,
@@ -4202,14 +4134,8 @@ fn draw_camera_layer_row(
             let accent = timeline_selection_color(theme);
             let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 54);
             let selected_rect = Rect::from_min_max(
-                pos2(
-                    frame_base_x + f32::from(first) * frame_w(),
-                    row_y + CELL_PAD_Y,
-                ),
-                pos2(
-                    frame_base_x + (f32::from(last) + 1.0) * frame_w(),
-                    row_y + row_h() - CELL_PAD_Y,
-                ),
+                pos2(axis.x(first), row_y + CELL_PAD_Y),
+                pos2(axis.x(last.saturating_add(1)), row_y + row_h() - CELL_PAD_Y),
             );
             frame_painter.rect_filled(selected_rect, 3.0, fill);
             frame_painter.rect_stroke(selected_rect, 3.0, Stroke::new(1.2_f32, accent));
@@ -4222,9 +4148,9 @@ fn draw_camera_spans(
     painter: &egui::Painter,
     theme: &Theme,
     camera: &q0s_format::v2::CameraTrack,
-    base_x: f32,
+    axis: FrameAxis,
     row_y: f32,
-    frame_count: u16,
+    frame_count: u32,
     is_current_layer: bool,
     (q0rg_id, playhead): (u16, Playhead),
 ) {
@@ -4239,7 +4165,7 @@ fn draw_camera_spans(
         egui::Id::new(("timeline_camera_keys", q0rg_id)),
         &keyframes,
     );
-    let frame_slots = visible_frame_slots(painter, base_x, frame_count);
+    let frame_slots = axis.visible(painter.clip_rect(), frame_count);
     if frame_slots.is_empty() {
         return;
     }
@@ -4278,8 +4204,8 @@ fn draw_camera_spans(
             .find(|key| key.frame == keyframe)
             .and_then(|key| key.tween.to_frame())
             .is_some();
-        let x0 = base_x + f32::from(keyframe) * frame_w();
-        let x1 = base_x + (f32::from(span_end) + 1.0) * frame_w();
+        let x0 = axis.x(keyframe);
+        let x1 = axis.x(span_end.saturating_add(1));
         look::paint_span(
             painter,
             Rect::from_min_max(pos2(x0, cell_top), pos2(x1, cell_bot)),
@@ -4289,7 +4215,7 @@ fn draw_camera_spans(
         );
     }
     let mid_y = row_y + row_h() * 0.5;
-    let bead_x = base_x + (playhead.shown + 0.5) * frame_w();
+    let bead_x = axis.position(playhead.shown + 0.5);
     for key in &camera.keys {
         let Some(to_frame) = key.tween.to_frame() else {
             continue;
@@ -4299,10 +4225,7 @@ fn draw_camera_spans(
         }
         look::paint_tween_arrow(
             painter,
-            (
-                base_x + (f32::from(key.frame) + 0.5) * frame_w() + 4.0,
-                base_x + (f32::from(to_frame) + 0.5) * frame_w() - 4.0,
-            ),
+            (axis.center(key.frame) + 4.0, axis.center(to_frame) - 4.0),
             mid_y,
             tween_arrow,
             (playhead.frame > key.frame && playhead.frame < to_frame).then_some(bead_x),
@@ -4316,10 +4239,7 @@ fn draw_camera_spans(
         look::paint_key(
             painter,
             &look::Key {
-                center: pos2(
-                    base_x + (f32::from(keyframe) + 0.5) * frame_w(),
-                    key_y(row_y),
-                ),
+                center: pos2(axis.center(keyframe), key_y(row_y)),
                 radius: key_radius(),
                 blank: false,
                 color: keyframe_color,
@@ -4780,11 +4700,11 @@ fn bar_playback(app: &mut EditorApp, ui: &mut Ui) {
         let max = frame_count
             .saturating_add(VIRTUAL_FRAMES_BUFFER)
             .saturating_sub(1);
-        let mut displayed_frame = u32::from(app.session.timeline_frame()) + 1;
+        let mut displayed_frame = app.session.timeline_frame() + 1;
         if ui
             .add(
                 egui::DragValue::new(&mut displayed_frame)
-                    .clamp_range(1..=u32::from(max) + 1)
+                    .clamp_range(1..=max + 1)
                     .prefix("frame ")
                     .speed(0.25),
             )
@@ -4792,12 +4712,12 @@ fn bar_playback(app: &mut EditorApp, ui: &mut Ui) {
             .changed()
         {
             app.session
-                .set_timeline_frame((displayed_frame - 1) as u16, frame_count);
+                .set_timeline_frame(displayed_frame - 1, frame_count);
         }
     }
 }
 
-fn current_frame_count(app: &EditorApp) -> u16 {
+fn current_frame_count(app: &EditorApp) -> u32 {
     app.state
         .project
         .q0rgs
@@ -4826,22 +4746,16 @@ fn bar_view(app: &mut EditorApp, theme: &Theme, ui: &mut Ui) {
             },
             |ui| {
                 ui.checkbox(&mut range.0, "Loop selected range");
-                let mut first = u32::from(range.1.min(frame_count.saturating_sub(1))) + 1;
-                let mut last = u32::from(range.2.min(frame_count.saturating_sub(1))) + 1;
+                let mut first = range.1.min(frame_count.saturating_sub(1)) + 1;
+                let mut last = range.2.min(frame_count.saturating_sub(1)) + 1;
                 ui.horizontal(|ui| {
                     ui.label("From");
-                    ui.add(
-                        egui::DragValue::new(&mut first)
-                            .clamp_range(1..=u32::from(frame_count.max(1))),
-                    );
+                    ui.add(egui::DragValue::new(&mut first).clamp_range(1..=frame_count.max(1)));
                     ui.label("to");
-                    ui.add(
-                        egui::DragValue::new(&mut last)
-                            .clamp_range(first..=u32::from(frame_count.max(1))),
-                    );
+                    ui.add(egui::DragValue::new(&mut last).clamp_range(first..=frame_count.max(1)));
                 });
-                range.1 = (first - 1) as u16;
-                range.2 = (last.max(first) - 1) as u16;
+                range.1 = first - 1;
+                range.2 = last.max(first) - 1;
                 let selected = app
                     .session
                     .timeline_cell_selection
@@ -4900,10 +4814,7 @@ fn bar_view(app: &mut EditorApp, theme: &Theme, ui: &mut Ui) {
             if !labels.is_empty() {
                 ui.separator();
                 for (frame, label) in labels {
-                    if ui
-                        .button(format!("{}  {label}", u32::from(frame) + 1))
-                        .clicked()
-                    {
+                    if ui.button(format!("{}  {label}", frame + 1)).clicked() {
                         app.session.set_timeline_frame(frame, frame_count);
                         ui.close_menu();
                     }
@@ -4975,7 +4886,7 @@ fn bar_view(app: &mut EditorApp, theme: &Theme, ui: &mut Ui) {
         );
         ui.add(
             egui::DragValue::new(&mut app.session.onion.before)
-                .clamp_range(0..=u16::MAX)
+                .clamp_range(0..=u32::MAX)
                 .speed(0.1),
         )
         .on_hover_text("Frames to ghost before current");
@@ -4986,7 +4897,7 @@ fn bar_view(app: &mut EditorApp, theme: &Theme, ui: &mut Ui) {
         );
         ui.add(
             egui::DragValue::new(&mut app.session.onion.after)
-                .clamp_range(0..=u16::MAX)
+                .clamp_range(0..=u32::MAX)
                 .speed(0.1),
         )
         .on_hover_text("Frames to ghost after current");
@@ -5287,7 +5198,7 @@ fn render_frame_label_dialog(app: &mut EditorApp, ctx: &egui::Context) {
     let mut open = true;
     let mut submit = false;
     let mut cancel = false;
-    crate::dialog::Dialog::new(format!("frame {} label", u32::from(edit.frame) + 1))
+    crate::dialog::Dialog::new(format!("frame {} label", edit.frame + 1))
         .id(egui::Id::new("timeline_frame_label_dialog"))
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
@@ -5314,12 +5225,7 @@ fn render_frame_label_dialog(app: &mut EditorApp, ctx: &egui::Context) {
                         .runtime
                         .resolve_frame_label(edit.q0rg_id, name)
                         .filter(|frame| *frame != edit.frame)
-                        .map(|frame| {
-                            format!(
-                                "this label is already used on frame {}",
-                                u32::from(frame) + 1
-                            )
-                        })
+                        .map(|frame| format!("this label is already used on frame {}", frame + 1))
                 });
             ui.label("names belong to this symbol. update script targets after renaming.");
             if let Some(error) = &error {
@@ -5642,13 +5548,13 @@ fn draw_camera_icon(painter: &egui::Painter, rect: Rect, foreground: Color32, ac
 fn draw_empty_cells(
     painter: &egui::Painter,
     theme: &Theme,
-    base_x: f32,
+    axis: FrameAxis,
     row_y: f32,
-    frame_count: u16,
-    visible_frames: u16,
+    frame_count: u32,
+    visible_frames: u32,
     is_current_layer: bool,
 ) {
-    let slots = visible_frame_slots(painter, base_x, visible_frames);
+    let slots = axis.visible(painter.clip_rect(), visible_frames);
     if slots.is_empty() {
         return;
     }
@@ -5658,7 +5564,7 @@ fn draw_empty_cells(
     let beyond_5 = theme.empty_beyond_5.to_color32();
     let mut beyond_batch = look::RowMesh::default();
     for f in slots.clone().filter(|f| *f >= frame_count && f % 5 == 4) {
-        let x = base_x + f32::from(f) * fw;
+        let x = axis.x(f);
         beyond_batch.push_rect(
             Rect::from_min_max(pos2(x, top), pos2(x + fw, bottom)),
             beyond_5,
@@ -5673,16 +5579,13 @@ fn draw_empty_cells(
     } else {
         theme.empty_inside.to_color32()
     };
-    let strip = Rect::from_min_max(
-        pos2(base_x, top),
-        pos2(base_x + f32::from(frame_count) * fw, bottom),
-    );
+    let strip = Rect::from_min_max(pos2(axis.x(0), top), pos2(axis.x(frame_count), bottom));
     painter.rect_filled(strip, (strip.height() * 0.2).clamp(1.5, 3.5), inside);
     let fifth = look::mix(inside, theme.text.to_color32(), 0.05);
     let grid = theme.timeline_grid.to_color32().gamma_multiply(0.7);
     let mut grid_batch = look::RowMesh::default();
     for f in slots.filter(|f| *f < frame_count) {
-        let x = base_x + f32::from(f) * fw;
+        let x = axis.x(f);
         if f % 5 == 4 && f + 1 < frame_count {
             grid_batch.push_rect(
                 Rect::from_min_max(pos2(x, top), pos2(x + fw, bottom)),
@@ -5708,7 +5611,7 @@ fn draw_frame_script_markers(
     layout: AudioWaveformLayout,
 ) {
     let color = theme.accent.to_color32();
-    let frame_slots = visible_frame_slots(painter, layout.base_x, layout.frame_count);
+    let frame_slots = layout.axis.visible(painter.clip_rect(), layout.frame_count);
     for script in &project.runtime.frame_scripts {
         if script.q0rg_id != q0rg_id
             || script.layer_id != layer_id
@@ -5716,7 +5619,7 @@ fn draw_frame_script_markers(
         {
             continue;
         }
-        let x = layout.base_x + f32::from(script.frame) * frame_w() + frame_w() * 0.5;
+        let x = layout.axis.center(script.frame);
         painter.text(
             pos2(x, layout.row_y + 3.0),
             Align2::CENTER_TOP,
@@ -5729,9 +5632,9 @@ fn draw_frame_script_markers(
 
 #[derive(Debug, Clone, Copy)]
 struct AudioWaveformLayout {
-    base_x: f32,
+    axis: FrameAxis,
     row_y: f32,
-    frame_count: u16,
+    frame_count: u32,
 }
 
 fn draw_audio_waveforms(
@@ -5744,7 +5647,7 @@ fn draw_audio_waveforms(
     layout: AudioWaveformLayout,
 ) {
     let AudioWaveformLayout {
-        base_x,
+        axis,
         row_y,
         frame_count,
     } = layout;
@@ -5765,8 +5668,8 @@ fn draw_audio_waveforms(
         if end <= clip.start_frame {
             continue;
         }
-        let left = base_x + f32::from(clip.start_frame) * frame_w();
-        let right = base_x + f32::from(end) * frame_w();
+        let left = axis.x(clip.start_frame);
+        let right = axis.x(end);
         let lane_top = inner_top + lane as f32 * (lane_height + lane_gap);
         let lane_bottom = (lane_top + lane_height).min(row_y + row_h() - 2.0);
         let rect = Rect::from_min_max(pos2(left + 0.5, lane_top), pos2(right - 0.5, lane_bottom));
@@ -5844,7 +5747,7 @@ fn draw_audio_waveforms(
         let source_samples =
             waveform.samples_per_channel as f64 * 48_000.0 / f64::from(waveform.sample_rate.max(1));
         let sample_at_x = |x: f32| -> f64 {
-            f64::from(((x - base_x) / frame_w() - f32::from(clip.start_frame)).max(0.0)) * 48_000.0
+            (axis.frame_at(x) - f64::from(clip.start_frame)).max(0.0) * 48_000.0
                 / f64::from(project.meta.fps.max(1))
         };
         let length =
@@ -5897,8 +5800,8 @@ fn draw_audio_waveforms(
 
 #[derive(Clone)]
 struct LayerSpanSummary {
-    keys: Vec<(u16, u8)>,
-    arrows: Vec<(u16, u16, bool)>,
+    keys: Vec<(u32, u8)>,
+    arrows: Vec<(u32, u32, bool)>,
 }
 
 const FLAG_HAS_ART: u8 = 1;
@@ -5907,9 +5810,9 @@ const FLAG_HAS_SHAPE_TWEEN: u8 = 4;
 
 fn build_layer_span_summary(
     layer: &q0s_format::v2::Layer,
-    layer_frame_count: u16,
+    layer_frame_count: u32,
 ) -> LayerSpanSummary {
-    let mut frame_flags: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
+    let mut frame_flags: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let mut arrows = std::collections::BTreeSet::new();
     for &frame in &layer.explicit_keyframes {
         if frame < layer_frame_count {
@@ -5932,7 +5835,7 @@ fn build_layer_span_summary(
             *frame_flags.entry(frame).or_insert(0) |= flags;
         }
     }
-    let mut keys: Vec<(u16, u8)> = frame_flags.into_iter().collect();
+    let mut keys: Vec<(u32, u8)> = frame_flags.into_iter().collect();
     keys.sort_unstable_by_key(|&(frame, _)| frame);
     LayerSpanSummary {
         keys,
@@ -5945,9 +5848,9 @@ fn draw_layer_spans(
     painter: &egui::Painter,
     theme: &Theme,
     layer: &q0s_format::v2::Layer,
-    base_x: f32,
+    axis: FrameAxis,
     row_y: f32,
-    frame_count: u16,
+    frame_count: u32,
     is_current_layer: bool,
     (q0rg_id, playhead): (u16, Playhead),
     cache_key: Option<(u64, u64)>,
@@ -5956,7 +5859,7 @@ fn draw_layer_spans(
         .timeline_frame_count
         .unwrap_or(frame_count)
         .min(frame_count);
-    let frame_slots = visible_frame_slots(painter, base_x, layer_frame_count);
+    let frame_slots = axis.visible(painter.clip_rect(), layer_frame_count);
     if frame_slots.is_empty() {
         return;
     }
@@ -5974,7 +5877,7 @@ fn draw_layer_spans(
         );
         let cached = painter.ctx().data(|data| {
             data.get_temp::<(
-                (u64, u64, u16, usize, usize),
+                (u64, u64, u32, usize, usize),
                 std::sync::Arc<LayerSpanSummary>,
             )>(id)
         });
@@ -6002,7 +5905,7 @@ fn draw_layer_spans(
     let key_before_start = vis_start.checked_sub(1).map(|idx| summary.keys[idx]);
     let key_after_end = summary.keys.get(vis_end).copied();
     let visible_slice = &summary.keys[vis_start..vis_end];
-    let visible_keys: Vec<u16> = visible_slice.iter().map(|&(frame, _)| frame).collect();
+    let visible_keys: Vec<u32> = visible_slice.iter().map(|&(frame, _)| frame).collect();
     let pops = look::key_pops(
         painter.ctx(),
         egui::Id::new(("timeline_keys", q0rg_id, layer.layer_id)),
@@ -6050,8 +5953,8 @@ fn draw_layer_spans(
         }
         let has_tween = (flags & FLAG_HAS_TWEEN) != 0;
         let has_shape_tween = (flags & FLAG_HAS_SHAPE_TWEEN) != 0;
-        let x0 = base_x + f32::from(keyframe) * frame_w();
-        let x1 = base_x + (f32::from(span_end) + 1.0) * frame_w();
+        let x0 = axis.x(keyframe);
+        let x1 = axis.x(span_end.saturating_add(1));
         // Each keyframe starts its own block, so two neighbouring keys never
         // fuse into one long cell.
         look::paint_span_batched(
@@ -6072,17 +5975,14 @@ fn draw_layer_spans(
     span_batch.flush(painter);
 
     let mid_y = row_y + row_h() * 0.5;
-    let bead_x = base_x + (playhead.shown + 0.5) * frame_w();
+    let bead_x = axis.position(playhead.shown + 0.5);
     for &(from_frame, to_frame, is_shape) in &summary.arrows {
         if from_frame >= frame_slots.end || to_frame < frame_slots.start {
             continue;
         }
         look::paint_tween_arrow(
             painter,
-            (
-                base_x + (f32::from(from_frame) + 0.5) * frame_w() + 4.0,
-                base_x + (f32::from(to_frame) + 0.5) * frame_w() - 4.0,
-            ),
+            (axis.center(from_frame) + 4.0, axis.center(to_frame) - 4.0),
             mid_y,
             if is_shape {
                 shape_tween_arrow
@@ -6106,10 +6006,7 @@ fn draw_layer_spans(
             &mut key_batch,
             painter,
             &look::Key {
-                center: pos2(
-                    base_x + (f32::from(keyframe) + 0.5) * frame_w(),
-                    key_y(row_y),
-                ),
+                center: pos2(axis.center(keyframe), key_y(row_y)),
                 radius: key_radius(),
                 blank,
                 color: keyframe_color,
@@ -6128,7 +6025,7 @@ fn draw_layer_spans(
 }
 
 #[cfg(test)]
-fn visible_keyframes(layer: &q0s_format::v2::Layer, frame_count: u16) -> Vec<u16> {
+fn visible_keyframes(layer: &q0s_format::v2::Layer, frame_count: u32) -> Vec<u32> {
     layer
         .keyframe_frames()
         .into_iter()
@@ -6140,7 +6037,7 @@ fn symbols_on_layer_at_frame(
     project: &q0s_format::v2::ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Selection {
     if !project.layer_is_visible(q0rg_id, layer_id) || project.layer_is_locked(q0rg_id, layer_id) {
         return Selection::None;
@@ -6185,15 +6082,15 @@ fn symbols_on_layer_at_frame(
 }
 
 #[cfg(test)]
-fn keyframe_separator_frames(keyframes: &[u16]) -> impl Iterator<Item = u16> + '_ {
+fn keyframe_separator_frames(keyframes: &[u32]) -> impl Iterator<Item = u32> + '_ {
     keyframes.iter().copied().filter(|frame| *frame > 0)
 }
 
 fn timeline_selection_bounds(
     selection: TimelineSelection,
     layer_ids: &[u16],
-    frame_count: u16,
-) -> Option<(usize, usize, u16, u16)> {
+    frame_count: u32,
+) -> Option<(usize, usize, u32, u32)> {
     if frame_count == 0 {
         return None;
     }
@@ -6221,39 +6118,32 @@ fn timeline_selection_bounds(
 fn timeline_cell_at(
     rect: Rect,
     pos: egui::Pos2,
-    frame_count: u16,
+    frame_count: u32,
     layer_ids: &[u16],
     folder_layer_ids: &[u16],
     camera_row_count: usize,
-) -> Option<(u16, u16)> {
-    timeline_cell_at_with_label_width(
+) -> Option<(u16, u32)> {
+    timeline_cell_at_axis(
         rect,
         pos,
         frame_count,
         layer_ids,
         folder_layer_ids,
         camera_row_count,
-        LAYER_LABEL_W,
+        FrameAxis::new(rect.left() + LAYER_LABEL_W, rect.right(), 0.0, frame_w()),
     )
 }
 
-fn timeline_cell_at_with_label_width(
+fn timeline_cell_at_axis(
     rect: Rect,
     pos: egui::Pos2,
-    frame_count: u16,
+    frame_count: u32,
     layer_ids: &[u16],
     folder_layer_ids: &[u16],
     camera_row_count: usize,
-    label_width: f32,
-) -> Option<(u16, u16)> {
-    let rel_x = pos.x - (rect.min.x + label_width);
-    if rel_x < 0.0 {
-        return None;
-    }
-    let frame = (rel_x / frame_w()).floor() as i32;
-    if frame < 0 || frame >= i32::from(frame_count) {
-        return None;
-    }
+    axis: FrameAxis,
+) -> Option<(u16, u32)> {
+    let frame = axis.hit(pos.x, frame_count)?;
     let row = layer_row_at(pos.y - rect.min.y - rows_h() * (camera_row_count as f32 + 1.0)) as i32;
     if row < 0 {
         return None;
@@ -6262,7 +6152,7 @@ fn timeline_cell_at_with_label_width(
         .get(row as usize)
         .copied()
         .filter(|layer_id| !folder_layer_ids.contains(layer_id))
-        .map(|layer_id| (layer_id, frame as u16))
+        .map(|layer_id| (layer_id, frame))
 }
 
 fn draw_timeline_selection(
@@ -6270,9 +6160,9 @@ fn draw_timeline_selection(
     accent: Color32,
     selection: Option<TimelineSelection>,
     layer_ids: &[u16],
-    base_x: f32,
+    axis: FrameAxis,
     first_row_y: f32,
-    frame_count: u16,
+    frame_count: u32,
 ) {
     let Some(selection) = selection else {
         return;
@@ -6288,11 +6178,11 @@ fn draw_timeline_selection(
     // One rounded band over every selected row, not a box per row.
     let selected = Rect::from_min_max(
         pos2(
-            base_x + f32::from(first_frame) * frame_w(),
+            axis.x(first_frame),
             first_row_y + layer_top(first_layer) + CELL_PAD_Y,
         ),
         pos2(
-            base_x + (f32::from(last_frame) + 1.0) * frame_w(),
+            axis.x(last_frame.saturating_add(1)),
             first_row_y + layer_top(last_layer + 1) - CELL_PAD_Y,
         ),
     );
@@ -6303,11 +6193,11 @@ fn draw_timeline_selection(
 fn draw_timeline_cell_selection(
     painter: &egui::Painter,
     accent: Color32,
-    cells: &[(u16, u16)],
+    cells: &[(u16, u32)],
     layer_ids: &[u16],
-    base_x: f32,
+    axis: FrameAxis,
     first_row_y: f32,
-    frame_count: u16,
+    frame_count: u32,
 ) {
     let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
     let stroke = Stroke::new(1.25_f32, accent);
@@ -6319,10 +6209,7 @@ fn draw_timeline_cell_selection(
             continue;
         };
         let rect = Rect::from_min_size(
-            pos2(
-                base_x + f32::from(frame) * frame_w(),
-                first_row_y + layer_top(row) + CELL_PAD_Y,
-            ),
+            pos2(axis.x(frame), first_row_y + layer_top(row) + CELL_PAD_Y),
             vec2(frame_w(), layer_height(row) - CELL_PAD_Y * 2.0),
         );
         painter.rect_filled(rect, 2.5, fill);
@@ -6473,6 +6360,130 @@ mod tests {
         assert_eq!(app.session.current_frame, 4);
     }
 
+    fn timeline_pass(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 300.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| render(app, ui));
+            },
+        )
+    }
+
+    #[test]
+    fn far_timeline_labels_ruler_and_row_clicks_share_the_same_cells() {
+        let mut app = EditorApp::default();
+        let ctx = egui::Context::default();
+        app.settings.timeline_frame_width = 12.0;
+        app.settings.timeline_layer_width = 176;
+        app.state.project.q0rgs[0].frame_count = u32::MAX;
+        app.state.project.meta.fps = 240;
+        app.session.current_frame = u32::MAX - 255;
+        let q = app.session.current_q0rg_id;
+        let first = 2_605_900_000;
+        app.session.timeline_horizontal_scroll = f64::from(first) * 12.0;
+        timeline_pass(&mut app, &ctx, vec![]);
+        let out = timeline_pass(&mut app, &ctx, vec![]);
+        let body = ctx
+            .data(|data| data.get_temp::<Rect>(body_frames_id(q)))
+            .unwrap();
+        let mut labels = 0;
+        for shape in out.shapes {
+            let egui::Shape::Text(text) = shape.shape else {
+                continue;
+            };
+            let Ok(number) = text.galley.text().parse::<u32>() else {
+                continue;
+            };
+            if (first + 1..first + 190).contains(&number) {
+                let center = text.pos.x + text.galley.size().x * 0.5;
+                let expected = body.left() + ((number - first) as f32 - 0.5) * 12.0;
+                assert!(
+                    (center - expected).abs() < 1.0,
+                    "frame {number} at {center}, expected {expected}"
+                );
+                labels += 1;
+            }
+        }
+        assert!(labels >= 9, "missing ruler labels: {labels}");
+
+        for (offset, y) in [
+            (20, body.top() - RULER_H * 0.5),
+            (21, body.top() + row_h() * 0.5),
+        ] {
+            let pos = pos2(body.left() + (offset as f32 + 0.5) * 12.0, y);
+            for pressed in [true, false] {
+                timeline_pass(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.session.current_frame, first + offset);
+        }
+
+        app.session.current_frame = u32::MAX - 1;
+        let out = timeline_pass(&mut app, &ctx, vec![]);
+        assert!(
+            out.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return false;
+                };
+                text.galley.text() == "4294967295"
+                    && text.pos.x > 2400.0
+                    && text.pos.x + text.galley.size().x <= shape.clip_rect.right()
+            }),
+            "the final frame's counter must fit inside the ruler"
+        );
+        let end = f64::from(u32::MAX) * 12.0;
+        let right = app.session.timeline_horizontal_scroll + 2560.0 - body.left() as f64 - 12.0;
+        assert!((right - end).abs() < 0.01);
+    }
+
+    #[test]
+    fn zoom_preserves_the_frame_under_the_pointer_far_from_zero() {
+        let mut app = EditorApp::default();
+        let ctx = egui::Context::default();
+        app.settings.timeline_motion = false;
+        app.settings.timeline_frame_width = 12.0;
+        app.state.project.q0rgs[0].frame_count = u32::MAX;
+        app.session.timeline_horizontal_scroll = 4_000_000_000.0 * 12.0 + 3.5;
+        timeline_pass(&mut app, &ctx, vec![]);
+        let body = ctx
+            .data(|d| d.get_temp::<Rect>(body_frames_id(app.session.current_q0rg_id)))
+            .unwrap();
+        let pos = body.center();
+        let under_pointer = |app: &EditorApp| {
+            (app.session.timeline_horizontal_scroll + f64::from(pos.x - body.left()))
+                / f64::from(app.settings.timeline_frame_width)
+        };
+        let before = under_pointer(&app);
+        timeline_pass(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), egui::Event::Zoom(1.5)],
+        );
+        assert_eq!(app.settings.timeline_frame_width, 18.0);
+        assert!((under_pointer(&app) - before).abs() < 0.00001);
+    }
+
     #[test]
     fn scrubbing_past_an_edge_crawls_near_it_and_speeds_up_further_out() {
         // Just past the edge: a few frames a second, not one a repaint.
@@ -6520,8 +6531,15 @@ mod tests {
     }
 
     #[test]
+    fn ruler_leaves_space_for_long_frame_numbers_at_minimum_zoom() {
+        assert_eq!(ruler_label_step(100, 12.0), 5);
+        assert_eq!(ruler_label_step(1_000_000, 4.0), 20);
+        assert_eq!(ruler_label_step(u32::MAX, 4.0), 20);
+    }
+
+    #[test]
     fn timeline_cell_paint_work_depends_on_viewport_not_movie_length() {
-        fn paint_count(frames: u16, base_x: f32) -> usize {
+        fn paint_count(frames: u32, base_x: f32) -> usize {
             let ctx = egui::Context::default();
             let output = ctx.run(Default::default(), |ctx| {
                 let painter = ctx
@@ -6530,7 +6548,7 @@ mod tests {
                 draw_empty_cells(
                     &painter,
                     &Theme::default(),
-                    base_x,
+                    FrameAxis::new(0.0, 600.0, -f64::from(base_x), frame_w()),
                     0.0,
                     frames,
                     frames,
@@ -6540,12 +6558,70 @@ mod tests {
             output.shapes.len()
         }
         let short = paint_count(100, 0.0);
-        let long = paint_count(u16::MAX, 0.0);
-        let scrolled = paint_count(u16::MAX, -12_000.0);
+        let long = paint_count(1_000_000, 0.0);
+        let scrolled = paint_count(1_000_000, -11_990_400.0);
         // The strip, then at most a hairline and a tint per visible cell.
         assert!(short > 0 && short <= 1 + 52 * 2, "visible cells: {short}");
         assert_eq!(short, long);
-        assert!(scrolled <= 1 + 53 * 2, "scrolled cells: {scrolled}");
+        assert!(
+            scrolled > 0 && scrolled <= 1 + 53 * 2,
+            "scrolled cells: {scrolled}"
+        );
+    }
+
+    #[test]
+    fn billion_frame_tweens_only_draw_the_visible_part_in_every_style() {
+        let mut start = placement(0);
+        start.tween = Tween::Linear {
+            to_frame: u32::MAX - 1,
+        };
+        let layer = Layer {
+            layer_id: 1,
+            timeline_frame_count: None,
+            name: "layer".into(),
+            explicit_keyframes: vec![],
+            placements: vec![start, placement(u32::MAX - 1)],
+        };
+        let ctx = egui::Context::default();
+        for style in crate::settings::TimelineStyle::ALL {
+            let output = ctx.run(Default::default(), |ctx| {
+                look::set_style(style);
+                let painter = ctx
+                    .layer_painter(egui::LayerId::background())
+                    .with_clip_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, row_h())));
+                let axis = FrameAxis::new(0.0, 600.0, 3_000_000_000.0 * 12.0, 12.0);
+                let frame = 3_000_000_010;
+                draw_layer_spans(
+                    &painter,
+                    &Theme::default(),
+                    &layer,
+                    axis,
+                    0.0,
+                    u32::MAX,
+                    false,
+                    (
+                        1,
+                        Playhead {
+                            frame,
+                            shown: f64::from(frame),
+                        },
+                    ),
+                    None,
+                );
+            });
+            let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let vertices: usize = meshes
+                .iter()
+                .map(|primitive| match &primitive.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert!(
+                (1..20_000).contains(&vertices),
+                "{style:?} drew {vertices} vertices"
+            );
+        }
     }
 
     #[test]
@@ -6566,7 +6642,7 @@ mod tests {
                 &painter,
                 &Theme::default(),
                 &layer,
-                -1200.0,
+                FrameAxis::new(0.0, 600.0, 1200.0, frame_w()),
                 0.0,
                 500,
                 false,
@@ -6585,7 +6661,7 @@ mod tests {
         )), "a held frame must fill the viewport even if its key is offscreen");
     }
 
-    fn placement(frame: u16) -> Placement {
+    fn placement(frame: u32) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,

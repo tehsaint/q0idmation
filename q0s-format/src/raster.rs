@@ -43,7 +43,7 @@ mod video;
 pub fn rasterize_q0rg_frame(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -65,7 +65,7 @@ pub fn rasterize_q0rg_frame(
 pub fn rasterize_q0rg_frame_with_rig_overrides(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -89,7 +89,7 @@ pub fn rasterize_q0rg_frame_with_rig_overrides(
 pub fn rasterize_q0rg_frame_with_runtime_overrides(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -288,7 +288,7 @@ pub(crate) fn vector_local_bounds(
 pub(crate) fn q0rg_local_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     scene_state: &RuntimeSceneState,
 ) -> Option<(Vec2, Vec2)> {
     let bounds = q0rg_stage_bounds(
@@ -309,7 +309,7 @@ pub(crate) fn q0rg_local_bounds(
 /// The video frame shown `elapsed_frames` into a placement.
 pub(crate) fn video_frame(
     video: &crate::v2::Q0vAsset,
-    elapsed_frames: u16,
+    elapsed_frames: u32,
     fps: u16,
 ) -> Option<std::sync::Arc<BitmapAsset>> {
     video::frame(video, elapsed_frames, fps)
@@ -322,7 +322,7 @@ pub(crate) fn rasterize_asset_alone(
     transform: Affine,
     w: u32,
     h: u32,
-    elapsed_frames: u16,
+    elapsed_frames: u32,
 ) -> Vec<u8> {
     let mut buffer = vec![0u8; w as usize * h as usize * 4];
     let mut context = AssetRasterContext {
@@ -348,7 +348,7 @@ pub(crate) fn rasterize_asset_alone(
 pub fn runtime_instance_matrix(
     project: &ProjectV2,
     owner: u16,
-    frame: u16,
+    frame: u32,
     instance: u32,
     scene: &RuntimeSceneState,
 ) -> Option<crate::three::Mat4> {
@@ -399,9 +399,9 @@ fn placement_target_stage_bounds(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     resolved_fx: PlacementFx,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     depth: u8,
     scene_state: &RuntimeSceneState,
@@ -417,7 +417,7 @@ fn placement_target_stage_bounds(
     let rig_pose = rig.map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene_state
                 .rig_overrides
                 .get(&host_q0rg_id)
@@ -485,7 +485,7 @@ fn placement_target_stage_bounds(
 fn q0rg_stage_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     depth: u8,
     scene_state: &RuntimeSceneState,
@@ -511,7 +511,7 @@ fn q0rg_stage_bounds(
     let rig_pose = rig.map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene_state
                 .rig_overrides
                 .get(&q0rg_id)
@@ -701,7 +701,7 @@ impl RuntimeBoundsCache {
 pub fn runtime_instance_metrics(
     project: &ProjectV2,
     owner: u16,
-    frame: u16,
+    frame: u32,
     instance: u32,
     scene: &RuntimeSceneState,
 ) -> Option<RuntimeInstanceMetrics> {
@@ -711,7 +711,7 @@ pub fn runtime_instance_metrics(
 pub fn runtime_instance_metrics_with_cache(
     project: &ProjectV2,
     owner: u16,
-    frame: u16,
+    frame: u32,
     instance: u32,
     scene: &RuntimeSceneState,
     cache: &RuntimeBoundsCache,
@@ -726,9 +726,9 @@ pub fn placement_instance_metrics_with_cache(
     project: &ProjectV2,
     owner: u16,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     fx: PlacementFx,
-    local_frame: u16,
+    local_frame: u32,
     affine: Affine,
     scene: &RuntimeSceneState,
     cache: &RuntimeBoundsCache,
@@ -768,9 +768,9 @@ pub fn placement_contains_point_with_cache(
     project: &ProjectV2,
     owner: u16,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     fx: PlacementFx,
-    local_frame: u16,
+    local_frame: u32,
     affine: Affine,
     point_in_owner: Vec2,
     scene: &RuntimeSceneState,
@@ -796,9 +796,9 @@ fn placement_target_contains_point(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     resolved_fx: PlacementFx,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     point: Vec2,
     depth: u8,
@@ -815,7 +815,7 @@ fn placement_target_contains_point(
     let rig_pose = rig.map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene_state
                 .rig_overrides
                 .get(&host_q0rg_id)
@@ -926,7 +926,7 @@ fn placement_target_contains_point(
 fn q0rg_contains_point(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     point: Vec2,
     depth: u8,
@@ -954,7 +954,7 @@ fn q0rg_contains_point(
     let rig_pose = rig.map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene_state
                 .rig_overrides
                 .get(&q0rg_id)
@@ -1007,7 +1007,7 @@ fn q0rg_contains_point(
 fn runtime_instance_metrics_impl(
     project: &ProjectV2,
     host_q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene_state: &RuntimeSceneState,
     cache: Option<&RuntimeBoundsCache>,
@@ -1049,7 +1049,7 @@ fn runtime_instance_metrics_impl(
 pub fn runtime_instance_follow(
     project: &ProjectV2,
     owner: u16,
-    frame: u16,
+    frame: u32,
     instance: u32,
     scene: &RuntimeSceneState,
     cache: Option<&RuntimeBoundsCache>,
@@ -1078,7 +1078,7 @@ pub fn runtime_instance_follow(
 struct FoundInstance<'p> {
     placement: &'p Placement,
     active: ActivePlacementState,
-    local_frame: u16,
+    local_frame: u32,
     /// Where it is placed, after rigs and scripts.
     affine: Affine,
 }
@@ -1086,7 +1086,7 @@ struct FoundInstance<'p> {
 fn find_runtime_instance<'p>(
     project: &'p ProjectV2,
     host_q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene_state: &RuntimeSceneState,
     cache: Option<&RuntimeBoundsCache>,
@@ -1113,7 +1113,7 @@ fn find_runtime_instance<'p>(
     let rig_pose = rig.map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene_state
                 .rig_overrides
                 .get(&host_q0rg_id)
@@ -1214,7 +1214,7 @@ pub fn rasterize_placement_fx_scaled_cropped(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed_stage_transform: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1240,7 +1240,7 @@ pub fn rasterize_placement_fx_scaled_cropped_with_runtime_state(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed_stage_transform: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1291,7 +1291,7 @@ pub fn rasterize_placement_fx_tile(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1332,7 +1332,7 @@ pub fn rasterize_placement_outer_fx_scaled_cropped(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1357,7 +1357,7 @@ fn rasterize_placement_fx_tile_with_runtime_state(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed_stage_transform: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1438,7 +1438,7 @@ fn rasterize_placement_fx_tile_with_runtime_state(
             .get(&host_q0rg_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        crate::rig::evaluate_rig(rig, f32::from(local_frame), overrides)
+        crate::rig::evaluate_rig(rig, local_frame as f32, overrides)
     });
     let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
     render_placement_target(
@@ -1493,7 +1493,7 @@ fn rasterize_placement_outer_fx_tile(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed_stage_transform: Affine,
     fx: PlacementFx,
     w: u32,
@@ -1592,7 +1592,7 @@ fn rasterize_placement_outer_fx_tile(
         .saturating_mul(4);
     let mut source = vec![0u8; len];
     let rig = crate::rig::rig_for_q0rg(project, host_q0rg_id);
-    let rig_pose = rig.map(|rig| crate::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+    let rig_pose = rig.map(|rig| crate::rig::evaluate_rig(rig, local_frame as f32, &[]));
     let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
     render_placement_target(
         project,
@@ -1765,7 +1765,7 @@ impl<'a> FrameRasterizer<'a> {
     pub fn render_scaled(
         &self,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         w: u32,
         h: u32,
         ss: u32,
@@ -1801,7 +1801,7 @@ struct CachedFxTileKey {
     q0rg_id: u16,
     layer_id: u16,
     placement_index: usize,
-    target_frame: u16,
+    target_frame: u32,
     composed_bits: [u32; 6],
     fx_hash: u64,
     tile_rect: (u32, u32, u32, u32),
@@ -1915,7 +1915,7 @@ impl FrameRasterCache {
         &self,
         q0rg_id: u16,
         layer: &crate::v2::Layer,
-        frame: u16,
+        frame: u32,
     ) -> Vec<ActivePlacementState> {
         if let Some(timeline) = self.timelines.get(&(q0rg_id, layer.layer_id)) {
             active_placement_states_with(layer, frame, timeline)
@@ -2003,7 +2003,7 @@ impl AppearanceTiles {
 pub fn rasterize_q0rg_frame_scaled(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2025,7 +2025,7 @@ pub fn rasterize_q0rg_frame_scaled(
 pub fn rasterize_q0rg_frame_scaled_with_rig_overrides(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2049,7 +2049,7 @@ pub fn rasterize_q0rg_frame_scaled_with_rig_overrides(
 pub fn rasterize_q0rg_frame_with_runtime_state(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2087,7 +2087,7 @@ fn raster_stage_scale(project: &ProjectV2, w: u32, h: u32) -> Affine {
 pub fn rasterize_q0rg_frame_with_root_transform(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2115,7 +2115,7 @@ pub fn rasterize_q0rg_frame_with_root_transform(
 fn rasterize_root_transform(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2180,7 +2180,7 @@ impl MaskEditingPreview<'_> {
 pub fn rasterize_q0rg_frame_with_mask_preview(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2212,7 +2212,7 @@ pub fn rasterize_q0rg_frame_with_mask_preview(
 fn rasterize_frame_impl(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     w: u32,
     h: u32,
     ss: u32,
@@ -2432,7 +2432,7 @@ fn downscale_box(src: &[u8], sw: u32, dw: u32, dh: u32, ss: u32) -> Vec<u8> {
 fn render_to_buffer(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     buffer: &mut [u8],
     w: u32,
@@ -2473,7 +2473,7 @@ fn render_to_buffer(
             .get(&q0rg_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        crate::rig::evaluate_rig(rig, f32::from(local_frame), overrides)
+        crate::rig::evaluate_rig(rig, local_frame as f32, overrides)
     });
     let rig_pose = crate::parenting::merge_into(project, q0rg_id, local_frame, rig_pose);
     // only rasterize mask layers that are referenced by a visible layer and
@@ -2651,7 +2651,7 @@ fn render_to_buffer(
 pub fn frame_lighting(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     scene_state: &RuntimeSceneState,
 ) -> Option<crate::lighting::FrameLighting> {
     frame_lighting_with(project, q0rg_id, frame, scene_state, None)
@@ -2661,7 +2661,7 @@ pub fn frame_lighting(
 pub fn frame_lighting_with(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     scene_state: &RuntimeSceneState,
     bounds: Option<&RuntimeBoundsCache>,
 ) -> Option<crate::lighting::FrameLighting> {
@@ -2865,7 +2865,7 @@ fn render_layer_contents(
     project: &ProjectV2,
     q0rg_id: u16,
     layer: &crate::v2::Layer,
-    local_frame: u16,
+    local_frame: u32,
     parent: Affine,
     buffer: &mut [u8],
     w: u32,
@@ -3093,7 +3093,7 @@ fn render_layer_contents(
                                 .is_some_and(|a| {
                                     !matches!(a, Asset::Q0v(_) | Asset::Model(_) | Asset::Rig(_))
                                 });
-                            is_static.then_some(0u16)?
+                            is_static.then_some(0u32)?
                         }
                         Target::Q0rg(child_id)
                             if child_id != q0rg_id && !c.dynamic_q0rgs.contains(&child_id) =>
@@ -3272,7 +3272,7 @@ fn fx_tile(
     q0rg_id: u16,
     placement: &Placement,
     active: &ActivePlacementState,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     depth: u8,
     rig_overrides: &crate::rig::RigRuntimeOverrides,
@@ -3357,7 +3357,7 @@ fn render_masked_layer_contents(
     project: &ProjectV2,
     q0rg_id: u16,
     layer: &crate::v2::Layer,
-    local_frame: u16,
+    local_frame: u32,
     parent: Affine,
     buffer: &mut [u8],
     w: u32,
@@ -3534,9 +3534,9 @@ fn render_placement_target(
     host_q0rg_id: u16,
     smooth_bitmaps: bool,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     resolved_fx: PlacementFx,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     buffer: &mut [u8],
     w: u32,
@@ -4395,7 +4395,7 @@ fn composite_fx_tile_into_rect(
 pub struct ActivePlacementState {
     pub index: usize,
     /// Origin of this continuous symbol/video track, independent of F6 keys.
-    pub playback_start_frame: u16,
+    pub playback_start_frame: u32,
     pub transform: Transform2D,
     pub fx: PlacementFx,
 }
@@ -4405,12 +4405,12 @@ pub struct ActivePlacementState {
 /// keeps one per layer and builds a new one when the layer changes.
 #[derive(Debug, Clone)]
 pub struct LayerTimeline {
-    starts: Vec<u16>,
+    starts: Vec<u32>,
     /// Sorted unique union of `explicit_keyframes` and placement frames, for O(log K) held-key lookup.
-    keyframes: Vec<u16>,
+    keyframes: Vec<u32>,
     /// `(frame, placement_index)` sorted by `(frame, placement_index)`, for O(log P) placement lookup.
-    placements_by_frame: Vec<(u16, usize)>,
-    destinations: HashMap<(u16, u8, u16), Vec<usize>>,
+    placements_by_frame: Vec<(u32, usize)>,
+    destinations: HashMap<(u32, u8, u16), Vec<usize>>,
 }
 
 impl LayerTimeline {
@@ -4452,8 +4452,8 @@ fn target_key(target: Target) -> (u8, u16) {
 
 /// Every placement by keyframe and target, in placement order: where tweens
 /// go to.
-fn tween_destinations(layer: &crate::v2::Layer) -> HashMap<(u16, u8, u16), Vec<usize>> {
-    let mut destinations: HashMap<(u16, u8, u16), Vec<usize>> = HashMap::new();
+fn tween_destinations(layer: &crate::v2::Layer) -> HashMap<(u32, u8, u16), Vec<usize>> {
+    let mut destinations: HashMap<(u32, u8, u16), Vec<usize>> = HashMap::new();
     for (index, placement) in layer.placements.iter().enumerate() {
         let (kind, id) = target_key(placement.target);
         destinations
@@ -4466,7 +4466,7 @@ fn tween_destinations(layer: &crate::v2::Layer) -> HashMap<(u16, u8, u16), Vec<u
 
 pub fn active_placement_states_at(
     layer: &crate::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<ActivePlacementState> {
     active_placement_states_in(layer, frame, None, true)
 }
@@ -4477,7 +4477,7 @@ pub fn active_placement_states_at(
 /// every key of the layer, which on a long timeline is most of the cost.
 pub fn active_placement_motion_at(
     layer: &crate::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<ActivePlacementState> {
     active_placement_states_in(layer, frame, None, false)
 }
@@ -4486,7 +4486,7 @@ pub fn active_placement_motion_at(
 /// `layer`.
 pub fn active_placement_states_with(
     layer: &crate::v2::Layer,
-    frame: u16,
+    frame: u32,
     timeline: &LayerTimeline,
 ) -> Vec<ActivePlacementState> {
     active_placement_states_in(layer, frame, Some(timeline), true)
@@ -4494,7 +4494,7 @@ pub fn active_placement_states_with(
 
 fn active_placement_states_in(
     layer: &crate::v2::Layer,
-    frame: u16,
+    frame: u32,
     timeline: Option<&LayerTimeline>,
     with_playback_starts: bool,
 ) -> Vec<ActivePlacementState> {
@@ -4553,7 +4553,7 @@ fn active_placement_states_in(
     // A first-key hold has no earlier segment to look up, even if the layer
     // contains thousands of future keys. The editor indexes other keys once.
     let built_starts;
-    let playback_starts: Option<&[u16]> = if keyframe == 0 || !with_playback_starts {
+    let playback_starts: Option<&[u32]> = if keyframe == 0 || !with_playback_starts {
         None
     } else if let Some(timeline) = timeline {
         Some(&timeline.starts)
@@ -4625,8 +4625,8 @@ fn active_placement_states_in(
                             )
                         })
                         .and_then(|target_index| layer.placements.get(target_index));
-                    let denominator = f32::from(to_frame - keyframe);
-                    let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
+                    let denominator = (to_frame - keyframe) as f32;
+                    let raw_t = (((frame - keyframe) as f32) / denominator).clamp(0.0, 1.0);
                     let t = placement.tween.easing().sample(raw_t);
                     let target_fx = target.map(|candidate| candidate.fx).unwrap_or(placement.fx);
                     (
@@ -4647,7 +4647,7 @@ fn active_placement_states_in(
         .collect()
 }
 
-pub fn active_placements_at(layer: &crate::v2::Layer, frame: u16) -> Vec<(usize, Transform2D)> {
+pub fn active_placements_at(layer: &crate::v2::Layer, frame: u32) -> Vec<(usize, Transform2D)> {
     active_placement_motion_at(layer, frame)
         .into_iter()
         .map(|active| (active.index, active.transform))
@@ -4699,8 +4699,8 @@ fn q0rg_has_matching_layer_fx(
     false
 }
 
-pub fn q0rg_frame_has_placement_fx(project: &ProjectV2, q0rg_id: u16, frame: u16) -> bool {
-    fn recurse(project: &ProjectV2, q0rg_id: u16, frame: u16, depth: u8) -> bool {
+pub fn q0rg_frame_has_placement_fx(project: &ProjectV2, q0rg_id: u16, frame: u32) -> bool {
+    fn recurse(project: &ProjectV2, q0rg_id: u16, frame: u32, depth: u8) -> bool {
         if depth > MAX_Q0RG_NESTING_DEPTH {
             return false;
         }
@@ -4743,7 +4743,7 @@ struct AssetRasterContext<'a> {
     buffer: &'a mut [u8],
     width: u32,
     height: u32,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
     cache: Option<&'a FrameRasterCache>,
 }
@@ -6766,7 +6766,7 @@ mod resolver_tests {
         assert_eq!(destination[3], 255);
     }
 
-    fn placement(frame: u16, asset: u16, tx: f32, tween: Tween) -> Placement {
+    fn placement(frame: u32, asset: u16, tx: f32, tween: Tween) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,
@@ -6869,7 +6869,7 @@ mod resolver_tests {
         assert!((active[1].1.tx - 150.0).abs() < 1.0e-5);
     }
 
-    fn active_placement_states_reference(layer: &Layer, frame: u16) -> Vec<ActivePlacementState> {
+    fn active_placement_states_reference(layer: &Layer, frame: u32) -> Vec<ActivePlacementState> {
         let Some(keyframe) = layer
             .keyframe_frames()
             .into_iter()
@@ -6900,8 +6900,8 @@ mod resolver_tests {
                             to_frame,
                         )
                         .map(|i| &layer.placements[i]);
-                        let denominator = f32::from(to_frame - keyframe);
-                        let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
+                        let denominator = (to_frame - keyframe) as f32;
+                        let raw_t = (((frame - keyframe) as f32) / denominator).clamp(0.0, 1.0);
                         let t = placement.tween.easing().sample(raw_t);
                         let target_fx =
                             target.map(|candidate| candidate.fx).unwrap_or(placement.fx);

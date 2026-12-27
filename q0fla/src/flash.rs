@@ -1436,7 +1436,7 @@ impl Converter {
         } else {
             vec![up]
         };
-        let frame_count = state_frames.len() as u16;
+        let frame_count = state_frames.len() as u32;
 
         let mut depths: BTreeSet<u16> = BTreeSet::new();
         for frame_records in &state_frames {
@@ -1452,7 +1452,7 @@ impl Converter {
                 for (rec_depth, placement) in frame_records {
                     if *rec_depth == depth {
                         let mut p = placement.clone();
-                        p.frame = frame_idx as u16;
+                        p.frame = frame_idx as u32;
                         p.instance_id = self.alloc_instance();
                         placements.push(p);
                     }
@@ -1693,7 +1693,7 @@ impl Converter {
             self.project.q0rgs.push(Q0rg {
                 q0rg_id,
                 name,
-                frame_count: sprite.num_frames.max(1),
+                frame_count: u32::from(sprite.num_frames.max(1)),
                 script: String::new(),
                 layers: vec![Layer {
                     layer_id: 1,
@@ -1925,14 +1925,14 @@ impl Converter {
     fn timeline(&mut self, q0rg_id: u16, name: &str, tags: &[Tag<'_>], num_frames: u16) -> Q0rg {
         let mut live: BTreeMap<u16, Shown> = BTreeMap::new();
         let mut live_masks: BTreeMap<u16, u16> = BTreeMap::new();
-        let mut changes: BTreeMap<u16, Vec<(u16, Option<Shown>)>> = BTreeMap::new();
+        let mut changes: BTreeMap<u16, Vec<(u32, Option<Shown>)>> = BTreeMap::new();
         let mut dirty: BTreeSet<u16> = BTreeSet::new();
-        let mut frame: u16 = 0;
+        let mut frame: u32 = 0;
         let mut labels = Vec::new();
-        let mut scripts: Vec<(u16, Translation)> = Vec::new();
-        let mut starts: Vec<(u16, swf::StartSound)> = Vec::new();
+        let mut scripts: Vec<(u32, Translation)> = Vec::new();
+        let mut starts: Vec<(u32, swf::StartSound)> = Vec::new();
         let mut stream: Option<swf::SoundStreamHead> = None;
-        let mut blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut blocks: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut vcam_keys: Vec<CameraKey> = Vec::new();
         let mut saw_vcam = false;
         let default_cam = CameraState::identity_for_stage(
@@ -1950,11 +1950,11 @@ impl Converter {
                 }
             };
         let flush_dirty =
-            |frame: u16,
+            |frame: u32,
              dirty: &mut BTreeSet<u16>,
              live: &BTreeMap<u16, Shown>,
              live_masks: &BTreeMap<u16, u16>,
-             changes: &mut BTreeMap<u16, Vec<(u16, Option<Shown>)>>,
+             changes: &mut BTreeMap<u16, Vec<(u32, Option<Shown>)>>,
              vcams: &HashMap<CharacterId, (f32, f32, f32, f32)>,
              characters: &HashMap<CharacterId, Target>| {
                 for depth in std::mem::take(dirty) {
@@ -2077,7 +2077,7 @@ impl Converter {
             );
             frame = frame.saturating_add(1);
         }
-        let frame_count = num_frames.max(frame).max(1);
+        let frame_count = u32::from(num_frames).max(frame).max(1);
         if q0rg_id == MAIN && saw_vcam {
             vcam_keys.retain(|key| key.frame < frame_count);
             if !vcam_keys.is_empty() {
@@ -2288,7 +2288,7 @@ impl Converter {
         // Frame code on a layer of its own, as Flash authors keep it.
         if !scripts.is_empty() {
             let layer_id = layers.len() as u16 + 1;
-            let mut by_frame: BTreeMap<u16, Vec<Translation>> = BTreeMap::new();
+            let mut by_frame: BTreeMap<u32, Vec<Translation>> = BTreeMap::new();
             for (at, translation) in scripts {
                 by_frame
                     .entry(at.min(frame_count - 1))
@@ -2381,7 +2381,7 @@ impl Converter {
             let frames = ((sound.samples as f64 / f64::from(sound.rate.max(1)))
                 * f64::from(self.project.meta.fps))
             .ceil()
-            .clamp(1.0, f64::from(u16::MAX)) as u16;
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
             self.project.audio_clips.push(AudioClip {
                 q0rg_id,
                 layer_id: sounds_layer,
@@ -2438,11 +2438,11 @@ impl Converter {
         layer_id: u16,
         name: &str,
         head: &swf::SoundStreamHead,
-        blocks: &[(u16, Vec<u8>)],
-        frame_count: u16,
+        blocks: &[(u32, Vec<u8>)],
+        frame_count: u32,
     ) -> bool {
         let mut added = false;
-        let mut runs: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+        let mut runs: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         for (at, block) in blocks {
             // MP3 blocks open with a sample count and a seek offset.
             let data: &[u8] = if head.stream_format.compression == AudioCompression::Mp3 {
@@ -2463,7 +2463,7 @@ impl Converter {
         }
         if head.stream_format.compression != AudioCompression::Mp3 {
             // ADPCM and PCM blocks decode on their own; join their samples.
-            let mut joined: Vec<(u16, u16, Vec<i16>)> = Vec::new();
+            let mut joined: Vec<(u32, u32, Vec<i16>)> = Vec::new();
             for (start, _, bytes) in runs {
                 let pcm: Vec<i16> = match head.stream_format.compression {
                     AudioCompression::Adpcm => decode_adpcm(
@@ -2544,9 +2544,9 @@ impl Converter {
         q0v: Vec<u8>,
         _samples: u64,
         _rate: u32,
-        start: u16,
-        end: u16,
-        frame_count: u16,
+        start: u32,
+        end: u32,
+        frame_count: u32,
     ) -> bool {
         let Some(asset_id) = self.alloc_asset() else {
             return false;

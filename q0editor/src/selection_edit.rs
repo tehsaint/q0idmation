@@ -565,7 +565,7 @@ pub fn paste_payload(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     payload: &ClipboardPayload,
     offset: Vec2,
 ) -> PasteResult {
@@ -576,7 +576,7 @@ pub fn paste_payload_with_depth(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     payload: &ClipboardPayload,
     offset: Vec2,
     source_depths: &[usize],
@@ -601,7 +601,7 @@ pub(crate) fn paste_validated_payload_with_depth(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     payload: &ClipboardPayload,
     offset: Vec2,
     source_depths: &[usize],
@@ -874,7 +874,7 @@ pub fn remove_materialized_paths_and_objects(
     project: &mut ProjectV2,
     paths: &[PathRef],
     objects: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) -> bool {
     if paths.is_empty() && objects.is_empty() {
         return false;
@@ -1004,7 +1004,7 @@ pub fn remove_raw_area_and_objects(
     bounds_min: Vec2,
     bounds_max: Vec2,
     clip_region: Option<&MultiPolygon<f64>>,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let clip = crate::tools::selection_clip_region(
         (bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y),

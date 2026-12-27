@@ -957,7 +957,7 @@ fn drawings(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(usize, u16, Affine)> {
     let Some(layer) = project
         .q0rgs
@@ -1016,7 +1016,7 @@ pub(crate) fn part_strokes_at_edited_fills(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     edited: &std::collections::BTreeSet<u16>,
 ) -> std::collections::BTreeSet<u16> {
     let mut changed = std::collections::BTreeSet::new();
@@ -1260,7 +1260,7 @@ pub fn cut_at_crossings(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_id: u16,
     new_path: usize,
 ) -> bool {
@@ -1274,7 +1274,7 @@ pub fn cut_line_at_crossings(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_id: u16,
     new_path: usize,
 ) -> Option<Vec<usize>> {
@@ -1445,7 +1445,7 @@ pub(crate) fn stage_lines(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(Vec<Vec2>, f32)> {
     drawings(project, q0rg_id, layer_id, frame)
         .into_iter()
@@ -1546,7 +1546,7 @@ impl Settled {
 /// the keyframe and taken the undo step.
 pub(crate) fn settle_edited_lines(
     project: &mut ProjectV2,
-    frame: u16,
+    frame: u32,
     lines: &[PathRef],
 ) -> Settled {
     let mut settled = Settled::default();
@@ -1704,7 +1704,7 @@ struct Line {
     bounds: (f32, f32, f32, f32),
 }
 
-fn lines_on(project: &ProjectV2, q0rg_id: u16, layer_id: u16, frame: u16) -> Vec<Line> {
+fn lines_on(project: &ProjectV2, q0rg_id: u16, layer_id: u16, frame: u32) -> Vec<Line> {
     let Some(layer) = project
         .q0rgs
         .iter()
@@ -1784,7 +1784,7 @@ fn touching(a: &Line, b: &Line) -> bool {
 /// Every line on the layer of `start` joined to it, directly or through
 /// other lines, as a selection: whole lines, and every side of a filled
 /// shape's outline.
-pub fn connected_selection(project: &ProjectV2, frame: u16, start: PathRef) -> Option<Selection> {
+pub fn connected_selection(project: &ProjectV2, frame: u32, start: PathRef) -> Option<Selection> {
     let lines = lines_on(project, start.q0rg_id, start.layer_id, frame);
     let first = lines.iter().position(|line| line.reference == start)?;
     let mut picked = vec![false; lines.len()];

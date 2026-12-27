@@ -286,7 +286,7 @@ fn paint_curve(painter: &egui::Painter, rect: egui::Rect, easing: Easing, color:
 pub(crate) fn render_tween_extras(
     app: &mut EditorApp,
     ui: &mut Ui,
-    records: &[(TweenRef, u16, Tween)],
+    records: &[(TweenRef, u32, Tween)],
     common_easing: Option<Easing>,
 ) -> Option<Easing> {
     let dim = app.settings.theme.text_dim.to_color32();
@@ -456,7 +456,7 @@ fn motion_path(
     app: &EditorApp,
     layer: &Layer,
     source_index: usize,
-) -> Vec<(u16, q0s_format::v2::Vec2)> {
+) -> Vec<(u32, q0s_format::v2::Vec2)> {
     let Some(source) = layer.placements.get(source_index) else {
         return Vec::new();
     };
@@ -482,13 +482,13 @@ fn motion_path(
         .min()
         .unwrap_or(to_frame);
     let easing = source.tween.easing();
-    let duration = f32::from(to_frame.saturating_sub(source.frame));
+    let duration = to_frame.saturating_sub(source.frame) as f32;
     (source.frame..=to_frame.min(source.frame.saturating_add(600)))
         .filter_map(|frame| {
             let transform = if frame == to_frame {
                 destination?.transform
             } else if frame < stop {
-                let progress = f32::from(frame - source.frame) / duration;
+                let progress = ((frame - source.frame) as f32) / duration;
                 q0s_format::motion_tween::interpolate(
                     source,
                     destination.unwrap_or(source),
@@ -589,7 +589,7 @@ mod tests {
         use q0s_format::v2::{Placement, Target, Transform2D, Vec2};
         let app = EditorApp::default();
         let mut layer = crate::state::default_project().q0rgs[0].layers[0].clone();
-        let key = |frame: u16, x: f32| Placement {
+        let key = |frame: u32, x: f32| Placement {
             frame,
             instance_id: 0,
             target: Target::Asset(10),

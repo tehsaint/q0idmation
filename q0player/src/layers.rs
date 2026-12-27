@@ -36,7 +36,7 @@ pub struct WindowInfo {
 pub(crate) struct LayerHost<'a> {
     pub project: &'a ProjectV2,
     pub owner: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub scene: &'a RuntimeSceneState,
     pub cache: &'a mut CollisionCache,
 }

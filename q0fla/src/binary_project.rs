@@ -326,7 +326,7 @@ impl Converter<'_> {
             .map(|(i, id)| (*id, (i + 1) as u16))
             .collect::<HashMap<_, _>>();
         let mut layers = Vec::new();
-        let mut length = 1_u16;
+        let mut length = 1_u32;
         for node_id in layer_ids {
             let Kind::Layer(info) = &self.archive.nodes[node_id].kind else {
                 unreachable!()
@@ -363,7 +363,7 @@ impl Converter<'_> {
                     .layer_metadata
                     .insert(LayerKey::new(q0rg_id, layer_id), metadata);
             }
-            let mut frame = 0_u16;
+            let mut frame = 0_u32;
             if info.kind == 3 {
                 layer.explicit_keyframes.clear();
                 layer.timeline_frame_count = Some(0);
@@ -384,7 +384,7 @@ impl Converter<'_> {
                 if info.kind != 3 {
                     self.frame_content(child, frame, &mut layer)?;
                 }
-                frame = frame.checked_add(span).ok_or_else(|| {
+                frame = frame.checked_add(u32::from(span)).ok_or_else(|| {
                     ImportError::Invalid(format!(
                         "{}: layer timeline exceeds q1s frame range",
                         self.owner
@@ -414,7 +414,7 @@ impl Converter<'_> {
     fn frame_content(
         &mut self,
         id: usize,
-        frame: u16,
+        frame: u32,
         layer: &mut Layer,
     ) -> Result<(), ImportError> {
         let node = &self.archive.nodes[id];
@@ -444,7 +444,7 @@ impl Converter<'_> {
     fn place(
         &mut self,
         id: usize,
-        frame: u16,
+        frame: u32,
         layer: &mut Layer,
         parent: Affine,
         depth: usize,

@@ -178,9 +178,9 @@ impl PhysicsData {
 pub struct PhysicsScene {
     pub q0rg_id: u16,
     /// Bodies start where the timeline has them on this frame...
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// ...and every later frame up to this one is simulated and keyed.
-    pub end_frame: u16,
+    pub end_frame: u32,
     /// Stage pixels per second squared; positive y points down.
     pub gravity: [f32; 2],
     /// Slowing every body feels from the air, per second.
@@ -776,7 +776,8 @@ pub const MAX_LINK_SEGMENTS: u8 = 64;
 
 /// Writes the physics block. `extended` adds what q1s v41 knows: live
 /// worlds, body bounds, liquids and links.
-pub(crate) fn write(out: &mut Vec<u8>, data: &PhysicsData, extended: bool) -> Result<(), Error> {
+pub(crate) fn write(out: &mut Vec<u8>, data: &PhysicsData, version: u16) -> Result<(), Error> {
+    let extended = version >= crate::v2::Q1S_VERSION_PARTICLES;
     let count = u16::try_from(data.scenes.len())
         .ok()
         .filter(|count| *count != LAYOUT_MARK)
@@ -788,8 +789,8 @@ pub(crate) fn write(out: &mut Vec<u8>, data: &PhysicsData, extended: bool) -> Re
     out.extend_from_slice(&count.to_le_bytes());
     for scene in &data.scenes {
         out.extend_from_slice(&scene.q0rg_id.to_le_bytes());
-        out.extend_from_slice(&scene.start_frame.to_le_bytes());
-        out.extend_from_slice(&scene.end_frame.to_le_bytes());
+        crate::v2::write_frame(out, scene.start_frame, version)?;
+        crate::v2::write_frame(out, scene.end_frame, version)?;
         for value in [scene.gravity[0], scene.gravity[1], scene.air_drag] {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -954,7 +955,8 @@ pub(crate) fn write(out: &mut Vec<u8>, data: &PhysicsData, extended: bool) -> Re
     Ok(())
 }
 
-pub(crate) fn read(c: &mut Cursor<'_>, extended: bool) -> Result<PhysicsData, Error> {
+pub(crate) fn read(c: &mut Cursor<'_>, version: u16) -> Result<PhysicsData, Error> {
+    let extended = version >= crate::v2::Q1S_VERSION_PARTICLES;
     let mut data = PhysicsData::default();
     let mut layout = 1;
     let mut scenes = c.read_u16()?;
@@ -968,8 +970,8 @@ pub(crate) fn read(c: &mut Cursor<'_>, extended: bool) -> Result<PhysicsData, Er
     for _ in 0..scenes {
         data.scenes.push(PhysicsScene {
             q0rg_id: c.read_u16()?,
-            start_frame: c.read_u16()?,
-            end_frame: c.read_u16()?,
+            start_frame: c.read_frame(version)?,
+            end_frame: c.read_frame(version)?,
             gravity: [c.read_f32()?, c.read_f32()?],
             air_drag: c.read_f32()?,
             substeps: c.read_u8()?,
@@ -1139,9 +1141,12 @@ mod tests {
         data.bodies.push(body);
         assert!(data.uses_v41());
         let mut bytes = Vec::new();
-        write(&mut bytes, &data, true).unwrap();
+        write(&mut bytes, &data, crate::v2::Q1S_VERSION_PARTICLES).unwrap();
         let mut cursor = Cursor::new(&bytes);
-        assert_eq!(read(&mut cursor, true).unwrap(), data);
+        assert_eq!(
+            read(&mut cursor, crate::v2::Q1S_VERSION_PARTICLES).unwrap(),
+            data
+        );
         assert_eq!(cursor.remaining(), 0);
     }
 
@@ -1162,9 +1167,12 @@ mod tests {
             .push(PhysicsLink::new(1, 4, LinkKind::Hinge, 0, 8));
         assert!(data.uses_v41());
         let mut bytes = Vec::new();
-        write(&mut bytes, &data, true).unwrap();
+        write(&mut bytes, &data, crate::v2::Q1S_VERSION_PARTICLES).unwrap();
         let mut cursor = Cursor::new(&bytes);
-        assert_eq!(read(&mut cursor, true).unwrap(), data);
+        assert_eq!(
+            read(&mut cursor, crate::v2::Q1S_VERSION_PARTICLES).unwrap(),
+            data
+        );
         assert_eq!(cursor.remaining(), 0);
     }
 
@@ -1174,12 +1182,15 @@ mod tests {
         data.scenes.push(PhysicsScene::new(1));
         data.bodies.push(PhysicsBody::new(1, 7));
         let mut bytes = Vec::new();
-        write(&mut bytes, &data, true).unwrap();
+        write(&mut bytes, &data, crate::v2::Q1S_VERSION_PARTICLES).unwrap();
         // The same block as layout 2 wrote it: its version byte, no links.
         bytes[2] = 2;
         bytes.truncate(bytes.len() - 2);
         let mut cursor = Cursor::new(&bytes);
-        assert_eq!(read(&mut cursor, true).unwrap(), data);
+        assert_eq!(
+            read(&mut cursor, crate::v2::Q1S_VERSION_PARTICLES).unwrap(),
+            data
+        );
         assert_eq!(cursor.remaining(), 0);
     }
 
@@ -1200,7 +1211,7 @@ mod tests {
         bytes.extend_from_slice(&[0, 1, 0, 0]);
         bytes.extend_from_slice(&0u16.to_le_bytes());
         let mut cursor = Cursor::new(&bytes);
-        let data = read(&mut cursor, true).unwrap();
+        let data = read(&mut cursor, crate::v2::Q1S_VERSION_PARTICLES).unwrap();
         assert_eq!(cursor.remaining(), 0);
         assert_eq!(data.bodies[0].shape, ColliderShape::Circle);
         assert_eq!(data.bodies[0].mass, 2.0);

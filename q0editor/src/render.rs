@@ -1012,7 +1012,7 @@ struct RenderLookup<'a> {
     project: &'a ProjectV2,
     index: Arc<RenderIndex>,
     linear_fallback: bool,
-    rig_poses: RefCell<HashMap<(u16, u16), Rc<q0s_format::rig::RigPose>>>,
+    rig_poses: RefCell<HashMap<(u16, u32), Rc<q0s_format::rig::RigPose>>>,
     shape_tween_validation: OnceCell<Rc<()>>,
 }
 
@@ -1080,10 +1080,10 @@ impl<'a> RenderLookup<'a> {
     fn resolve_q0rg_playback_frame(
         &self,
         child_q0rg_id: u16,
-        parent_frame: u16,
-        placement_frame: u16,
+        parent_frame: u32,
+        placement_frame: u32,
         playback: q0s_format::v2::Q0rgPlayback,
-    ) -> u16 {
+    ) -> u32 {
         let frame_count = self
             .q0rg(child_q0rg_id)
             .map(|q0rg| q0rg.frame_count)
@@ -1118,7 +1118,7 @@ impl<'a> RenderLookup<'a> {
             })
     }
 
-    fn rig_pose(&self, q0rg_id: u16, local_frame: u16) -> Option<Rc<q0s_format::rig::RigPose>> {
+    fn rig_pose(&self, q0rg_id: u16, local_frame: u32) -> Option<Rc<q0s_format::rig::RigPose>> {
         let key = (q0rg_id, local_frame);
         if let Some(pose) = self.rig_poses.borrow().get(&key).cloned() {
             return Some(pose);
@@ -1126,7 +1126,7 @@ impl<'a> RenderLookup<'a> {
         // The rig's pose with parented layers bound too (see q0s_format::parenting).
         let rig = self
             .rig(q0rg_id)
-            .map(|rig| q0s_format::rig::evaluate_rig(rig, f32::from(local_frame), &[]));
+            .map(|rig| q0s_format::rig::evaluate_rig(rig, local_frame as f32, &[]));
         let pose = Rc::new(q0s_format::parenting::merge_into(
             self.project,
             q0rg_id,
@@ -1143,7 +1143,7 @@ struct FxPlacementKey {
     host_q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    local_frame: u16,
+    local_frame: u32,
     width: u32,
     height: u32,
     linear_affine_bits: [u32; 4],
@@ -1162,7 +1162,7 @@ struct FxPlacementTexture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MaskFrameKey {
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     width: u32,
     height: u32,
     scale_x_bits: u32,
@@ -1196,7 +1196,7 @@ struct CachedMaskFrame {
 #[derive(Clone)]
 struct MaskRasterArgs {
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     width: u32,
     height: u32,
     background: [u8; 4],
@@ -1401,8 +1401,8 @@ struct CachedShapeTweenFrame {
 }
 
 struct CachedShapeTween {
-    key: (u16, u16, u16, u16),
-    endpoints: Vec<(usize, u16, Transform2D, VectorAsset)>,
+    key: (u16, u16, u32, u32),
+    endpoints: Vec<(usize, u32, Transform2D, VectorAsset)>,
     plan: q0s_format::shape_tween::LayerMorphPlan,
     validated_for: std::rc::Weak<()>,
     frames: VecDeque<CachedShapeTweenFrame>,
@@ -1454,7 +1454,7 @@ pub struct TextureCache {
     vector_bounds_by_asset: HashMap<u16, Option<(f32, f32, f32, f32)>>,
     vector_bounds_revision: Option<(u64, u64)>,
     pub(crate) library_frame_previews:
-        HashMap<(u16, u16), crate::panels::library::LibraryFramePreview>,
+        HashMap<(u16, u32), crate::panels::library::LibraryFramePreview>,
     pub(crate) library_frame_preview_revision: Option<(u64, u64)>,
     pub(crate) library_frame_preview_budget: Option<(u64, std::time::Instant)>,
     render_index: Option<Arc<RenderIndex>>,
@@ -1463,13 +1463,13 @@ pub struct TextureCache {
     active_placement_indexes_revision: Option<(u64, u64)>,
     placement_bounds_cache: Option<ScopedPlacementBoundsCache>,
     runtime_bounds_cache: Option<((u64, u64), Arc<q0s_format::raster::RuntimeBoundsCache>)>,
-    rig_pose_cache: HashMap<(u16, u16), Option<Rc<q0s_format::rig::RigPose>>>,
+    rig_pose_cache: HashMap<(u16, u32), Option<Rc<q0s_format::rig::RigPose>>>,
     rig_pose_cache_revision: Option<(u64, u64)>,
     stage_traversal_stats: StageTraversalStats,
     stage_work_timings: StageWorkTimings,
     pub(crate) video_playback_active: bool,
     pub(crate) video_scrubbing_active: bool,
-    last_paused_stage_frame: Option<(u16, u16, std::time::Instant)>,
+    last_paused_stage_frame: Option<(u16, u32, std::time::Instant)>,
     video_prefetch: crate::video_preview::VideoPrefetch,
     active_q0v_clip: HashMap<usize, ActiveVideoClipTexture>,
     by_q0v_frame: HashMap<(usize, u32), CachedVideoTexture>,
@@ -1588,7 +1588,7 @@ impl TextureCache {
         lookup: &RenderLookup<'_>,
         q0rg_id: u16,
         layer: &q0s_format::v2::Layer,
-        frame: u16,
+        frame: u32,
     ) -> Option<Rc<ShapeTweenGeometry>> {
         use q0s_format::shape_tween::{prepare_layer_morph, span_at};
 
@@ -1741,7 +1741,7 @@ impl TextureCache {
     pub(crate) fn update_video_scrubbing(
         &mut self,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         playing: bool,
         timeline_scrubbing: bool,
     ) {
@@ -1773,7 +1773,7 @@ impl TextureCache {
     fn video_texture(
         &mut self,
         video: &Q0vAsset,
-        elapsed_host_frames: u16,
+        elapsed_host_frames: u32,
         host_fps: u16,
         ctx: &Context,
     ) -> Option<(TextureHandle, [f32; 2])> {
@@ -1798,10 +1798,9 @@ impl TextureCache {
         let cached_media = self.q0v_media.get(&source)?;
         debug_assert_eq!(Arc::as_ptr(&cached_media.source) as usize, source);
         let media = cached_media.media.as_ref()?;
-        let frame_index = media.spec.video_frame_for_host_frame(
-            u32::from(elapsed_host_frames),
-            u32::from(host_fps.max(1)),
-        )?;
+        let frame_index = media
+            .spec
+            .video_frame_for_host_frame(elapsed_host_frames, u32::from(host_fps.max(1)))?;
         let size = [media.spec.width as f32, media.spec.height as f32];
         let key = (source, frame_index as u32);
         let paint_frame = ctx.frame_nr();
@@ -2334,7 +2333,7 @@ impl TextureCache {
         revision: (u64, u64),
         q0rg_id: u16,
         layer: &q0s_format::v2::Layer,
-        frame: u16,
+        frame: u32,
     ) -> Vec<q0s_format::raster::ActivePlacementState> {
         if layer
             .timeline_frame_count
@@ -2361,7 +2360,7 @@ impl TextureCache {
         project: &ProjectV2,
         revision: (u64, u64),
         q0rg_id: u16,
-        local_frame: u16,
+        local_frame: u32,
     ) -> Option<Rc<q0s_format::rig::RigPose>> {
         self.render_index(project, Some(revision));
         if self.rig_pose_cache_revision != Some(revision) {
@@ -2663,7 +2662,7 @@ impl TextureCache {
         &mut self,
         q0rg_id: u16,
         layer: &q0s_format::v2::Layer,
-        frame: u16,
+        frame: u32,
     ) -> Arc<Vec<q0s_format::raster::ActivePlacementState>> {
         if layer
             .timeline_frame_count
@@ -4755,7 +4754,7 @@ fn target_screen_bounds_with_fx(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     target: Target,
-    child_frame: Option<u16>,
+    child_frame: Option<u32>,
     transform: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -5350,7 +5349,7 @@ fn linear_affine_bits(affine: Affine) -> [u32; 4] {
 }
 #[derive(Clone)]
 struct FxPlacementSnapshot {
-    frame: u16,
+    frame: u32,
     target: Target,
     tween: Tween,
     transform: Transform2D,
@@ -5361,7 +5360,7 @@ struct FxPlacementSnapshot {
 struct FxLayerSnapshot {
     layer_id: u16,
     name: String,
-    explicit_keyframes: Vec<u16>,
+    explicit_keyframes: Vec<u32>,
     placements: Vec<FxPlacementSnapshot>,
 }
 
@@ -5369,7 +5368,7 @@ struct FxLayerSnapshot {
 struct FxQ0rgSnapshot {
     q0rg_id: u16,
     name: String,
-    frame_count: u16,
+    frame_count: u32,
     script: String,
     layers: Vec<FxLayerSnapshot>,
 }
@@ -5744,7 +5743,7 @@ fn collect_vector_asset_group_primitives(
     lookup: &RenderLookup<'_>,
     asset_id: u16,
     smooth_bitmaps: bool,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     transform: Affine,
     view: &StageView,
     textures: &mut TextureCache,
@@ -6008,7 +6007,7 @@ fn collect_vector_q0rg_group_primitives(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     textures: &mut TextureCache,
@@ -6122,8 +6121,8 @@ fn try_render_gpu_vector_filter_placement(
     lookup: &RenderLookup<'_>,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
-    playback_start_frame: u16,
+    local_frame: u32,
+    playback_start_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -6293,8 +6292,8 @@ fn try_render_direct_vector_opacity_placement(
     lookup: &RenderLookup<'_>,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
-    playback_start_frame: u16,
+    local_frame: u32,
+    playback_start_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -6385,8 +6384,8 @@ fn try_render_gpu_vector_blend_placement(
     lookup: &RenderLookup<'_>,
     host_q0rg_id: u16,
     placement: &Placement,
-    local_frame: u16,
-    playback_start_frame: u16,
+    local_frame: u32,
+    playback_start_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -6458,7 +6457,7 @@ fn render_fx_placement(
     layer_id: u16,
     placement_idx: usize,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -6710,7 +6709,7 @@ pub(crate) struct OnionGhosts<'a> {
 
 /// One ghosted frame: which root layers it shows, and in what tint.
 pub(crate) struct OnionFrame {
-    pub(crate) frame: u16,
+    pub(crate) frame: u32,
     pub(crate) tint: Color32,
     pub(crate) layers: HashSet<u16>,
 }
@@ -6787,7 +6786,7 @@ impl<'a> StageRenderPass<'a> {
         &mut self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
     ) {
         q0glblend::Stage3d::paint_free_view_paper(
@@ -6805,7 +6804,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -6822,7 +6821,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -6851,7 +6850,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -6882,7 +6881,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -7298,7 +7297,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -7311,7 +7310,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -7336,7 +7335,7 @@ impl<'a> StageRenderPass<'a> {
         &self,
         painter: &Painter,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         view: &StageView,
         textures: &mut TextureCache,
         ctx: &Context,
@@ -7394,7 +7393,7 @@ fn needs_software_layer_effects(project: &ProjectV2, q0rg_id: u16) -> bool {
 fn q0rg_contains_mask(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     visited: &mut std::collections::HashSet<u16>,
     depth: u8,
     textures: &mut TextureCache,
@@ -7468,7 +7467,7 @@ fn q0rg_contains_mask(
 fn mask_layer_is_blank(
     q0rg: &Q0rg,
     mask_layer_id: u16,
-    frame: u16,
+    frame: u32,
     textures: &mut TextureCache,
 ) -> bool {
     q0rg.layers
@@ -7485,7 +7484,7 @@ fn mask_layer_has_active_art(
     project: &ProjectV2,
     q0rg: &Q0rg,
     mask_layer_id: u16,
-    frame: u16,
+    frame: u32,
     textures: &mut TextureCache,
 ) -> bool {
     let Some(mask_layer) = q0rg
@@ -7536,7 +7535,7 @@ fn q0rg_group_supported_for_gpu_masks(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     visited: &mut HashSet<u16>,
 ) -> bool {
@@ -7682,7 +7681,7 @@ fn q0rg_masks_supported_by_gpu(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     visited: &mut HashSet<u16>,
     textures: &mut TextureCache,
@@ -7698,7 +7697,7 @@ fn gpu_mask_subtree_supported(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     visited: &mut HashSet<u16>,
     textures: &mut TextureCache,
@@ -7804,7 +7803,7 @@ fn gpu_mask_sources(
     project: &ProjectV2,
     q0rg: &Q0rg,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     textures: &mut TextureCache,
 ) -> Vec<u16> {
     if !layer_has_mask_assignment(project, q0rg.q0rg_id, layer_id) {
@@ -7825,7 +7824,7 @@ fn q0rg_masks_supported_by_gpu(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     visited: &mut HashSet<u16>,
     textures: &mut TextureCache,
@@ -8014,7 +8013,7 @@ fn collect_gpu_mask_placement_primitives(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     placement: &Placement,
     active: &q0s_format::raster::ActivePlacementState,
     parent: Affine,
@@ -8092,7 +8091,7 @@ fn collect_gpu_masked_layer(
     lookup: &RenderLookup<'_>,
     q0rg: &Q0rg,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     textures: &mut TextureCache,
@@ -8219,7 +8218,7 @@ pub fn render_stage(
     painter: &Painter,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     view: &StageView,
     textures: &mut TextureCache,
     ctx: &Context,
@@ -8242,7 +8241,7 @@ struct OutlineKey {
     revision: (u64, u64),
     artwork: u64,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     layers: Option<Vec<u16>>,
     hidden: Vec<(u16, u16)>,
 }
@@ -8263,7 +8262,7 @@ pub(crate) fn render_stage_outline(
     painter: &Painter,
     render_pass: &StageRenderPass<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     view: &StageView,
     hidden_mask_art_layers: &HashSet<(u16, u16)>,
     artwork: Option<u64>,
@@ -8285,7 +8284,7 @@ pub(crate) fn render_stage_outline_layers(
     painter: &Painter,
     render_pass: &StageRenderPass<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     view: &StageView,
     layer_ids: &HashSet<u16>,
     hidden_mask_art_layers: &HashSet<(u16, u16)>,
@@ -8306,7 +8305,7 @@ pub(crate) fn render_stage_outline_layers(
 fn stage_outlines(
     render_pass: &StageRenderPass<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     layer_ids: Option<&HashSet<u16>>,
     hidden_mask_art_layers: &HashSet<(u16, u16)>,
     artwork: Option<u64>,
@@ -8427,7 +8426,7 @@ fn collect_q0rg_outline(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     depth: u8,
     root_layer_filter: Option<&HashSet<u16>>,
@@ -8593,7 +8592,7 @@ pub(crate) fn render_stage_with_revision(
     painter: &Painter,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     view: &StageView,
     textures: &mut TextureCache,
     ctx: &Context,
@@ -8612,7 +8611,7 @@ pub fn render_stage_tinted(
     painter: &Painter,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     view: &StageView,
     textures: &mut TextureCache,
     ctx: &Context,
@@ -8643,7 +8642,7 @@ fn render_q0rg(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     textures: &mut TextureCache,
@@ -8701,7 +8700,7 @@ fn render_q0rg_with_vector_batch(
     project: &ProjectV2,
     lookup: &RenderLookup<'_>,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     textures: &mut TextureCache,
@@ -9710,7 +9709,7 @@ fn render_q0rg_with_vector_batch(
 fn layer_shape_morph(
     lookup: &RenderLookup<'_>,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Option<q0s_format::shape_tween::LayerMorph> {
     q0s_format::shape_tween::layer_morph(layer, frame, |asset_id| match lookup.asset(asset_id) {
         Some(Asset::Vector(vector)) => Some(vector),
@@ -9723,7 +9722,7 @@ fn layer_shape_morph(
 /// visual state and bake it into a new keyframe placement.
 pub fn active_placements_at(
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(usize, Transform2D)> {
     resolve_layer_at_frame(layer, frame)
         .into_iter()
@@ -9737,7 +9736,7 @@ pub fn active_placements_at(
 pub fn active_transform_for_placement(
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<Transform2D> {
     q0s_format::raster::active_placement_motion_at(layer, frame)
         .into_iter()
@@ -9750,7 +9749,7 @@ pub fn active_transform_for_placement(
 pub fn active_state_for_placement(
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(Transform2D, PlacementFx)> {
     resolve_layer_at_frame(layer, frame)
         .into_iter()
@@ -9760,7 +9759,7 @@ pub fn active_state_for_placement(
 
 /// Latest keyframe at or before `frame` on `layer`, or `None` when `frame` is
 /// past the layer's timeline length or precedes every keyframe.
-pub(crate) fn layer_active_keyframe_at(layer: &q0s_format::v2::Layer, frame: u16) -> Option<u16> {
+pub(crate) fn layer_active_keyframe_at(layer: &q0s_format::v2::Layer, frame: u32) -> Option<u32> {
     if layer
         .timeline_frame_count
         .is_some_and(|frame_count| frame >= frame_count)
@@ -9779,7 +9778,7 @@ pub(crate) fn layer_active_keyframe_at(layer: &q0s_format::v2::Layer, frame: u16
 pub fn placement_is_active_at(
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let Some(placement) = layer.placements.get(placement_idx) else {
         return false;
@@ -9792,7 +9791,7 @@ pub fn placement_is_active_at(
 
 struct Resolved<'a> {
     placement: &'a Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     interp: Transform2D,
     fx: PlacementFx,
     /// Index of the active placement within `layer.placements` — exposed so
@@ -9807,7 +9806,7 @@ struct Resolved<'a> {
 /// as a whole. This is deliberately not keyed by asset id: raw graphics produce
 /// new assets as they are edited, and multiple instances may legitimately share
 /// one asset inside the same keyframe.
-fn resolve_layer_at_frame(layer: &q0s_format::v2::Layer, frame: u16) -> Vec<Resolved<'_>> {
+fn resolve_layer_at_frame(layer: &q0s_format::v2::Layer, frame: u32) -> Vec<Resolved<'_>> {
     q0s_format::raster::active_placement_states_at(layer, frame)
         .into_iter()
         .filter_map(|active| {
@@ -9827,12 +9826,12 @@ fn resolve_layer_at_frame(layer: &q0s_format::v2::Layer, frame: u16) -> Vec<Reso
 
 struct LayerFrameIndex {
     placement_count: usize,
-    playback_starts: Option<Vec<u16>>,
+    playback_starts: Option<Vec<u32>>,
     explicit_keyframe_count: usize,
-    keyframes: Vec<u16>,
-    placements_by_frame: Vec<(u16, usize)>,
-    tween_destinations: HashMap<(u16, u8, u16), Vec<usize>>,
-    resolved_frame: Option<(u16, Arc<Vec<q0s_format::raster::ActivePlacementState>>)>,
+    keyframes: Vec<u32>,
+    placements_by_frame: Vec<(u32, usize)>,
+    tween_destinations: HashMap<(u32, u8, u16), Vec<usize>>,
+    resolved_frame: Option<(u32, Arc<Vec<q0s_format::raster::ActivePlacementState>>)>,
 }
 
 impl LayerFrameIndex {
@@ -9851,8 +9850,8 @@ impl LayerFrameIndex {
         let mut has_any_tween = false;
         let mut needs_playback_starts = q0v_assets.is_none();
         let mut placements_sorted = true;
-        let mut last_placement_frame = 0u16;
-        let mut last_pushed_keyframe: Option<u16> = keyframes.last().copied();
+        let mut last_placement_frame = 0u32;
+        let mut last_pushed_keyframe: Option<u32> = keyframes.last().copied();
         for (index, placement) in layer.placements.iter().enumerate() {
             if placement.frame < last_placement_frame {
                 placements_sorted = false;
@@ -9881,7 +9880,7 @@ impl LayerFrameIndex {
         if !placements_sorted {
             placements_by_frame.sort_by_key(|&(frame, _)| frame);
         }
-        let mut tween_destinations: HashMap<(u16, u8, u16), Vec<usize>> = HashMap::new();
+        let mut tween_destinations: HashMap<(u32, u8, u16), Vec<usize>> = HashMap::new();
         if has_any_tween {
             for (index, placement) in layer.placements.iter().enumerate() {
                 let (kind, id) = Self::target_key(placement.target);
@@ -9919,7 +9918,7 @@ impl LayerFrameIndex {
     fn resolve_shared(
         &mut self,
         layer: &q0s_format::v2::Layer,
-        frame: u16,
+        frame: u32,
         q0v_assets: Option<&HashSet<u16>>,
     ) -> Arc<Vec<q0s_format::raster::ActivePlacementState>> {
         if !self.matches_structure(layer) {
@@ -9942,7 +9941,7 @@ impl LayerFrameIndex {
     fn resolve_uncached(
         &self,
         layer: &q0s_format::v2::Layer,
-        frame: u16,
+        frame: u32,
     ) -> Vec<q0s_format::raster::ActivePlacementState> {
         let keyframe_count = self
             .keyframes
@@ -10015,8 +10014,8 @@ impl LayerFrameIndex {
                                 )
                             })
                             .and_then(|target_index| layer.placements.get(target_index));
-                        let denominator = f32::from(to_frame - keyframe);
-                        let raw_t = (f32::from(frame - keyframe) / denominator).clamp(0.0, 1.0);
+                        let denominator = (to_frame - keyframe) as f32;
+                        let raw_t = (((frame - keyframe) as f32) / denominator).clamp(0.0, 1.0);
                         let t = placement.tween.easing().sample(raw_t);
                         let target_fx = destination
                             .map(|candidate| candidate.fx)
@@ -10057,7 +10056,7 @@ fn render_asset(
     ctx: &Context,
     tint: Color32,
     dynamic_instance_id: Option<u32>,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
 ) {
     render_asset_color(
@@ -10089,7 +10088,7 @@ fn render_asset_color(
     tint: Color32,
     color_transform: q0glblend::ColorTransform,
     dynamic_instance_id: Option<u32>,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
 ) {
     match asset {
@@ -11761,7 +11760,7 @@ pub(crate) fn q0rg_frame_bbox_cached(
     textures: &mut TextureCache,
     revision: (u64, u64),
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     let mut bounds_cache = textures.take_placement_bounds_cache(project, revision);
     let result = (|| {
@@ -11819,7 +11818,7 @@ pub(crate) fn q0rg_frame_bbox_cached(
 pub fn q0rg_frame_bbox(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
     let local_frame = if q0rg.frame_count > 0 {
@@ -11866,7 +11865,7 @@ pub fn render_target_preview(
     painter: &Painter,
     project: &ProjectV2,
     target: Target,
-    frame: u16,
+    frame: u32,
     transform: Transform2D,
     view: &StageView,
     textures: &mut TextureCache,
@@ -11883,7 +11882,7 @@ pub(crate) fn render_target_preview_with_revision(
     painter: &Painter,
     project: &ProjectV2,
     target: Target,
-    frame: u16,
+    frame: u32,
     transform: Transform2D,
     view: &StageView,
     textures: &mut TextureCache,
@@ -12161,8 +12160,8 @@ pub(crate) fn placement_shown_frame(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
-) -> Option<u16> {
+    frame: u32,
+) -> Option<u32> {
     let Target::Q0rg(child_id) = layer.placements.get(placement_idx)?.target else {
         return None;
     };
@@ -12196,7 +12195,7 @@ pub(crate) fn placement_shown_local_bbox(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     let target = layer.placements.get(placement_idx)?.target;
     match (
@@ -12216,7 +12215,7 @@ pub(crate) fn placement_shown_local_bbox(
 pub(crate) fn placement_frame_bbox(
     project: &ProjectV2,
     placement: &Placement,
-    shown_frame: u16,
+    shown_frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     placement_frame_bbox_at_depth(project, placement, shown_frame, Q0RG_RECURSION_LIMIT)
 }
@@ -12224,7 +12223,7 @@ pub(crate) fn placement_frame_bbox(
 fn placement_frame_bbox_at_depth(
     project: &ProjectV2,
     placement: &Placement,
-    shown_frame: u16,
+    shown_frame: u32,
     depth: u8,
 ) -> Option<(f32, f32, f32, f32)> {
     let Target::Q0rg(child_id) = placement.target else {
@@ -12447,7 +12446,7 @@ pub(crate) fn placement_3d_stage_projection(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
     override_local_affine: Option<Affine>,
     local_2d_bounds: Option<(f32, f32, f32, f32)>,
 ) -> Option<Placement3dStageProjection> {
@@ -12498,7 +12497,7 @@ pub(crate) fn placement_3d_stage_projection(
 pub(crate) struct ResolvedPlacement {
     pub local_affine: Affine,
     pub fx: PlacementFx,
-    pub playback_start_frame: u16,
+    pub playback_start_frame: u32,
 }
 
 /// `placement_3d_stage_projection` for a placement already worked out at
@@ -12508,7 +12507,7 @@ pub(crate) fn resolved_placement_3d_stage_projection(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
     resolved: ResolvedPlacement,
     local_2d_bounds: Option<(f32, f32, f32, f32)>,
 ) -> Option<Placement3dStageProjection> {
@@ -12589,7 +12588,7 @@ pub(crate) fn resolved_placement_3d_stage_projection(
         let world = q0s_format::three::draw::pose_model(
             &model.data,
             &space,
-            f32::from(elapsed),
+            elapsed as f32,
             project.meta.fps,
             track,
         );
@@ -12663,7 +12662,7 @@ pub(crate) fn resolved_placement_3d_stage_projection(
 fn q0rg_shown_bbox(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
 ) -> Option<(f32, f32, f32, f32)> {
     if depth == 0 {
@@ -12735,7 +12734,7 @@ pub(crate) struct PlacementBoundsCache {
     q0rg_static_body_bounds: HashMap<(u16, u8), bool>,
     /// What a symbol shows at one frame: (symbol, frame, depth).
     #[allow(clippy::type_complexity)]
-    q0rg_frame_bounds: HashMap<(u16, u16, u8), Option<(f32, f32, f32, f32)>>,
+    q0rg_frame_bounds: HashMap<(u16, u32, u8), Option<(f32, f32, f32, f32)>>,
     /// Whether a rig poses anything in a symbol or the symbols inside it.
     q0rg_rigged: HashMap<(u16, u8), bool>,
     asset_outlines: HashMap<u16, Vec<Vec2>>,
@@ -12812,7 +12811,7 @@ impl PlacementBoundsCache {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         self.q0rg_frame_bbox(project, q0rg_id, frame, Q0RG_RECURSION_LIMIT)
     }
@@ -12880,7 +12879,7 @@ impl PlacementBoundsCache {
         q0rg_id: u16,
         layer_id: u16,
         placement_idx: usize,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         let layer = self.layer(project, q0rg_id, layer_id)?;
         let target = layer.placements.get(placement_idx)?.target;
@@ -12900,7 +12899,7 @@ impl PlacementBoundsCache {
         &mut self,
         project: &ProjectV2,
         placement: &Placement,
-        shown_frame: u16,
+        shown_frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         self.placement_frame_bbox_at_depth(project, placement, shown_frame, Q0RG_RECURSION_LIMIT)
     }
@@ -12909,7 +12908,7 @@ impl PlacementBoundsCache {
         &mut self,
         project: &ProjectV2,
         placement: &Placement,
-        shown_frame: u16,
+        shown_frame: u32,
         depth: u8,
     ) -> Option<(f32, f32, f32, f32)> {
         let Target::Q0rg(child_id) = placement.target else {
@@ -12939,7 +12938,7 @@ impl PlacementBoundsCache {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         depth: u8,
     ) -> Option<(f32, f32, f32, f32)> {
         if depth == 0 {
@@ -14761,7 +14760,7 @@ mod tests {
             edit_transform: q0s_format::transform::Affine::IDENTITY,
         };
         let mut cache = TextureCache::default();
-        let mut painted = |frame: u16| {
+        let mut painted = |frame: u32| {
             let ctx = Context::default();
             let output = ctx.run(
                 egui::RawInput {
@@ -14955,7 +14954,7 @@ mod tests {
             }),
             stroke: None,
         }));
-        let square_at = |frame: u16, tx: f32| Placement {
+        let square_at = |frame: u32, tx: f32| Placement {
             pivot: None,
             instance_id: 0,
             frame,
@@ -16974,7 +16973,7 @@ mod tests {
         );
     }
 
-    fn test_placement(frame: u16, asset_id: u16, tx: f32, tween: Tween) -> Placement {
+    fn test_placement(frame: u32, asset_id: u16, tx: f32, tween: Tween) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,
@@ -18270,7 +18269,7 @@ mod tests {
                 stroke: None,
             })
         };
-        let placement = |frame: u16, asset_id: u16, tx: f32| Placement {
+        let placement = |frame: u32, asset_id: u16, tx: f32| Placement {
             pivot: None,
             instance_id: 0,
             frame,

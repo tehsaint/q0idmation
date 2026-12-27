@@ -51,13 +51,13 @@ fn migrate_one_scene_v1_to_v2_preserves_data() {
     let v2_scene = &v2.q0rgs[0];
     let v1_scene = &v1.scenes[0];
     assert_eq!(v2_scene.q0rg_id, v1_scene.scene_id);
-    assert_eq!(v2_scene.frame_count, v1_scene.frame_count);
+    assert_eq!(v2_scene.frame_count, u32::from(v1_scene.frame_count));
     assert_eq!(v2_scene.script, "");
     assert_eq!(v2_scene.layers.len(), v1_scene.layers.len());
 
     let v2_p = &v2_scene.layers[0].placements[0];
     let v1_p = &v1_scene.layers[0].placements[0];
-    assert_eq!(v2_p.frame, v1_p.frame);
+    assert_eq!(v2_p.frame, u32::from(v1_p.frame));
     match v2_p.target {
         Target::Asset(id) => assert_eq!(id, v1_p.asset_id),
         Target::Q0rg(_) => panic!("v1 placements must target Asset"),

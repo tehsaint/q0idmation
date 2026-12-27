@@ -14,7 +14,7 @@ pub(super) fn render(
     app: &mut EditorApp,
     ui: &mut Ui,
     draft: &mut PlacementEdit,
-    source_frame: u16,
+    source_frame: u32,
     source_pivot: Option<Vec2>,
 ) {
     let rig_bound = draft.rig_bound;
@@ -101,7 +101,7 @@ pub(super) fn render(
 fn rotation_pivot(
     app: &mut EditorApp,
     reference: PlacementRef,
-    current_frame: u16,
+    current_frame: u32,
     transform: Transform2D,
     source_pivot: Option<Vec2>,
 ) -> Vec2 {

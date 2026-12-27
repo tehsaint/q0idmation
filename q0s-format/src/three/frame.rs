@@ -48,7 +48,7 @@ impl SceneLook {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
     ) -> Affine {
         if self.orthographic || !project.camera_on(q0rg_id) {
             return Affine::IDENTITY;
@@ -132,7 +132,7 @@ impl FlatCut {
 pub fn scene_look(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     anchor: impl FnMut(u32) -> Option<Mat4>,
 ) -> SceneLook {
     let (width, height) = (project.meta.stage_width, project.meta.stage_height);
@@ -177,7 +177,7 @@ pub fn project_uses_3d(project: &ProjectV2) -> bool {
 
 /// The liquids of `q0rg_id` showing on `frame`, each with the layer it is
 /// drawn with.
-pub fn liquid_items(project: &ProjectV2, q0rg_id: u16, frame: u16) -> Vec<(u16, DrawItem)> {
+pub fn liquid_items(project: &ProjectV2, q0rg_id: u16, frame: u32) -> Vec<(u16, DrawItem)> {
     project
         .runtime
         .scene3d
@@ -212,7 +212,7 @@ pub fn model_items(
     matrix: &Mat4,
     space: &Space3d,
     elapsed_frames: f32,
-    pose: Option<(u16, u32, u16)>,
+    pose: Option<(u16, u32, u32)>,
     opacity: f32,
     out: &mut Vec<DrawItem>,
 ) {
@@ -415,7 +415,7 @@ pub fn asset_image(
     project: &ProjectV2,
     asset: &Asset,
     scale: f32,
-    elapsed_frames: u16,
+    elapsed_frames: u32,
 ) -> Option<(Arc<Image>, [f32; 4])> {
     match asset {
         Asset::Bitmap(bitmap) => {
@@ -511,7 +511,7 @@ pub fn asset_plane(
     asset: &Asset,
     matrix: Mat4,
     view: &View3d,
-    elapsed_frames: u16,
+    elapsed_frames: u32,
     opacity: f32,
     lit: bool,
     layered: bool,
@@ -535,7 +535,7 @@ pub fn asset_plane(
 pub fn symbol_plane(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     matrix: Mat4,
     view: &View3d,
     opacity: f32,

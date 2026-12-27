@@ -16,7 +16,7 @@ use super::Changes;
 fn active_placement_at_frame(
     project: &ProjectV2,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
 ) -> Option<(&Placement, ActivePlacementState)> {
     let layer = project
         .q0rgs

@@ -33,3 +33,14 @@ resolve the same source frames, including across unchanged keyframes.
 
 Projects with a custom speed use q1s version 37 / q0s version 36. Older files
 load at their original 1x rate.
+
+## Long timelines
+
+Stage and symbol timelines can contain up to 4,294,967,295 frames. Empty spans
+and held drawings only need keys where the content changes. Baking a simulation
+or exporting a movie still takes work for each generated frame.
+
+The editor uses q1s version 57 when a timeline length, frame position, duration
+or count of timeline records exceeds 65,535. Earlier projects keep the previous
+format selection when all their values fit. Use an updated editor for v57
+projects and an updated player for q0s movies that contain a v57 project.

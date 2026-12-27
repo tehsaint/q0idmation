@@ -71,7 +71,7 @@ impl Morphs {
         };
         Some(Q0rgPlayback {
             mode: Q0rgPlaybackMode::SingleFrame,
-            single_frame: index as u16,
+            single_frame: index as u32,
             ..Q0rgPlayback::default()
         })
     }
@@ -221,7 +221,7 @@ impl Converter {
             self.note("a large shape tween was sampled to stay within the drawing budget");
         }
         let ratios = self.morphs.ratios[&shape.id].clone();
-        let frame_count = ratios.len() as u16;
+        let frame_count = ratios.len() as u32;
         let mut placements = Vec::new();
         for (frame, ratio) in ratios.into_iter().enumerate() {
             for group in interpolate(&start, &end, ratio) {
@@ -229,7 +229,7 @@ impl Converter {
                     placements.push(Placement {
                         pivot: None,
                         instance_id: 0,
-                        frame: frame as u16,
+                        frame: frame as u32,
                         target,
                         transform: Transform2D::IDENTITY,
                         tween: Tween::None,
@@ -252,7 +252,7 @@ impl Converter {
             }],
         });
         self.layers += 1;
-        self.keyframes += usize::from(frame_count);
+        self.keyframes += frame_count as usize;
         self.file_under(LibraryItemReference::Q0rg(q0rg_id), "Morphs");
         self.characters.insert(shape.id, Target::Q0rg(q0rg_id));
     }

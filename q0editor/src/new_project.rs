@@ -276,15 +276,15 @@ fn choices(ui: &mut Ui, draft: &mut NewProjectSpec, colors: &Colors) {
     label(ui, "Duration");
     let fps = draft.fps.max(1);
     let wide = width >= 420.;
-    let exact = if draft.frame_count % fps == 0 {
-        draft.frame_count / fps
+    let exact = if draft.frame_count % u32::from(fps) == 0 {
+        (draft.frame_count / u32::from(fps)).try_into().unwrap_or(0)
     } else {
         0
     };
     let presets = |ui: &mut Ui, draft: &mut NewProjectSpec| {
         let w = if wide { width - 226. } else { width };
         if let Some(length) = options(ui, w, &[1, 2, 5, 10], " s", exact, colors) {
-            draft.frame_count = length * fps;
+            draft.frame_count = u32::from(length) * u32::from(fps);
         }
     };
     if !wide {
@@ -300,7 +300,7 @@ fn choices(ui: &mut Ui, draft: &mut NewProjectSpec, colors: &Colors) {
             .add_sized(
                 [94., 31.],
                 egui::DragValue::new(&mut time)
-                    .clamp_range(step..=u16::MAX as f64 * step)
+                    .clamp_range(step..=u32::MAX as f64 * step)
                     .speed(step)
                     .max_decimals(3)
                     .suffix(" s"),
@@ -312,7 +312,7 @@ fn choices(ui: &mut Ui, draft: &mut NewProjectSpec, colors: &Colors) {
         ui.add_sized(
             [116., 31.],
             egui::DragValue::new(&mut draft.frame_count)
-                .clamp_range(1..=u16::MAX)
+                .clamp_range(1..=u32::MAX)
                 .suffix(" frames"),
         );
     });
@@ -323,8 +323,8 @@ fn choices(ui: &mut Ui, draft: &mut NewProjectSpec, colors: &Colors) {
     }
 }
 
-fn frames_for_seconds(time: f64, fps: u16) -> u16 {
-    ((time * fps as f64).round() as u16).max(1)
+fn frames_for_seconds(time: f64, fps: u16) -> u32 {
+    ((time * fps as f64).round() as u32).max(1)
 }
 
 fn choice(ui: &Ui, r: Rect, name: &str, active: bool, colors: &Colors) -> egui::Response {
@@ -455,7 +455,7 @@ fn swatch(ui: &mut Ui, name: &str, rgb: [u8; 3], chosen: bool, colors: &Colors) 
 #[derive(Clone, Copy, Default)]
 struct Playback {
     start: Option<f64>,
-    frame: u16,
+    frame: u32,
     sample: bool,
 }
 
@@ -564,11 +564,11 @@ fn preview(ui: &mut Ui, r: Rect, draft: &NewProjectSpec, colors: &Colors) {
         playback.sample = true;
         playback.frame = (((pos.x - strip.left()) / strip.width()).clamp(0., 1.)
             * (count - 1) as f32)
-            .round() as u16;
+            .round() as u32;
     }
     if let Some(start) = playback.start {
         let frame = (now - start).max(0.) * fps;
-        playback.frame = (frame % count as f64) as u16;
+        playback.frame = (frame % count as f64) as u32;
         if count > 1 && ui.is_rect_visible(r) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(
@@ -664,7 +664,7 @@ mod tests {
     fn duration_rounds_to_representable_whole_frames() {
         assert_eq!(frames_for_seconds(1.5, 25), 38);
         assert_eq!(frames_for_seconds(0., 24), 1);
-        assert_eq!(frames_for_seconds(400., 240), u16::MAX);
+        assert_eq!(frames_for_seconds(400., 240), 96_000);
     }
 
     #[test]

@@ -135,7 +135,7 @@ fn main() {
         println!("  stage rendered in {:?}", started.elapsed());
         if let Some(debug) = std::env::var("DEBUG_FRAME")
             .ok()
-            .and_then(|v| v.parse::<u16>().ok())
+            .and_then(|v| v.parse::<u32>().ok())
         {
             list_big(project, entry, debug);
         }
@@ -279,7 +279,7 @@ fn contact_sheets(project: &ProjectV2, out: &Path, stem: &str) {
 }
 
 /// The stage area what `q0rg_id` shows on `frame` covers.
-fn frame_bounds(project: &ProjectV2, q0rg_id: u16, frame: u16) -> Option<[f32; 4]> {
+fn frame_bounds(project: &ProjectV2, q0rg_id: u16, frame: u32) -> Option<[f32; 4]> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let mut bounds: Option<[f32; 4]> = None;
     for layer in &q0rg.layers {
@@ -310,7 +310,7 @@ fn frame_bounds(project: &ProjectV2, q0rg_id: u16, frame: u16) -> Option<[f32; 4
 }
 
 /// The biggest things on `frame`, by area, with where they are.
-fn list_big(project: &ProjectV2, q0rg_id: u16, frame: u16) {
+fn list_big(project: &ProjectV2, q0rg_id: u16, frame: u32) {
     let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) else {
         return;
     };

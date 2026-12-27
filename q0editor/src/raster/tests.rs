@@ -40,7 +40,7 @@ fn paint_line(app: &mut EditorApp, from: (f32, f32), to: (f32, f32)) -> CanvasRe
     canvas
 }
 
-fn placements_on(app: &EditorApp, frame: u16) -> Vec<u16> {
+fn placements_on(app: &EditorApp, frame: u32) -> Vec<u16> {
     let q0rg = app
         .state
         .project

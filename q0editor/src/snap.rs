@@ -162,7 +162,7 @@ impl SnapScene {
     pub fn build(
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         leave: &Leave,
         stage: Option<[f32; 2]>,
     ) -> Self {
@@ -173,7 +173,7 @@ impl SnapScene {
     fn build_with_bounds(
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         leave: &Leave,
         stage: Option<[f32; 2]>,
         bounds: &mut PlacementBoundsCache,
@@ -313,7 +313,7 @@ fn object_grips(
     bounds: &mut PlacementBoundsCache,
     placement: &Placement,
     transform: Transform2D,
-    shown: Option<u16>,
+    shown: Option<u32>,
 ) -> Vec<Vec2> {
     let affine = Affine::from_transform(transform);
     let mut grips = vec![affine.apply(placement.pivot.unwrap_or(Vec2::new(0.0, 0.0)))];
@@ -350,7 +350,7 @@ struct SceneKey {
     document: u64,
     revision: u64,
     q0rg: u16,
-    frame: u16,
+    frame: u32,
     leave: Leave,
 }
 
@@ -512,7 +512,7 @@ pub fn end_move() {
 /// anchors and the corners and middle of objects.
 fn leave_grips(
     project: &ProjectV2,
-    frame: u16,
+    frame: u32,
     leave: &Leave,
     bounds: &mut PlacementBoundsCache,
 ) -> Vec<Vec2> {

@@ -1217,7 +1217,7 @@ impl QirRunning {
                         if let Some(player) = self.player.as_ref() {
                             if let Some(project) = player.project_v2() {
                                 let q0rg_id = project.meta.entry_q0rg_id;
-                                let frame = player.current_frame() as u16;
+                                let frame = player.current_frame() as u32;
                                 let scene_started = Instant::now();
                                 crate::ui::render::paint_v2_frame_with_runtime_overrides(
                                     &painter,

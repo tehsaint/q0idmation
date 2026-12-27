@@ -61,7 +61,7 @@ const ALONG: f32 = 0.6;
 pub(crate) fn shape_of(
     project: &ProjectV2,
     textures: &mut TextureCache,
-    frame: u16,
+    frame: u32,
     picked: &Picked,
 ) -> Option<Shape> {
     let start = match picked {
@@ -170,7 +170,7 @@ fn drawings_on(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(usize, Affine, &VectorAsset)> {
     let Some(layer) = project
         .q0rgs
@@ -197,7 +197,7 @@ fn drawings_on(
 }
 
 /// The lines on a layer at a frame.
-fn lines_on(project: &ProjectV2, q0rg_id: u16, layer_id: u16, frame: u16) -> Vec<Line> {
+fn lines_on(project: &ProjectV2, q0rg_id: u16, layer_id: u16, frame: u32) -> Vec<Line> {
     let mut lines = Vec::new();
     for (placement_idx, affine, vector) in drawings_on(project, q0rg_id, layer_id, frame) {
         let Some(stroke) = vector.stroke else {
@@ -235,7 +235,7 @@ fn regions_on(
     project: &ProjectV2,
     textures: &mut TextureCache,
     at: PathRef,
-    frame: u16,
+    frame: u32,
     wanted: impl Fn(usize, Bounds) -> bool,
 ) -> Vec<Region> {
     let mut regions = Vec::new();

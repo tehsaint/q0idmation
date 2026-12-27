@@ -113,7 +113,7 @@ pub(super) fn finish_placement_edit(
     app: &mut EditorApp,
     reference: PlacementRef,
     new_idx: usize,
-    frame: u16,
+    frame: u32,
     changes: Changes,
     topology_changed: bool,
 ) {
@@ -169,7 +169,7 @@ fn propagate_manual_q0rg_playback(
     q0rg_id: u16,
     layer_id: u16,
     selected_placement_idx: usize,
-    frame: u16,
+    frame: u32,
     playback: q0s_format::v2::Q0rgPlayback,
 ) {
     let Some(layer) = project
@@ -214,7 +214,7 @@ fn propagate_manual_q0rg_playback(
         .take(selected_placement_idx)
         .filter(|placement| placement.frame == frame && placement.target == target)
         .count();
-    let mut positions = std::collections::BTreeMap::<u16, usize>::new();
+    let mut positions = std::collections::BTreeMap::<u32, usize>::new();
     for placement in &mut layer.placements {
         if placement.frame < frame || placement.target != target {
             continue;
@@ -244,7 +244,7 @@ fn store_rotation_pivot(
 pub(super) fn apply_placement_edit_at_frame(
     app: &mut EditorApp,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
     transform: q0s_format::v2::Transform2D,
     fx: PlacementFx,
 ) -> Option<usize> {

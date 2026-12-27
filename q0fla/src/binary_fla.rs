@@ -240,7 +240,7 @@ fn empty_layer(layer_id: u16, name: &str) -> Layer {
 
 fn add_shapes_to_layer(
     shapes: Vec<RecoveredShape>,
-    frame: u16,
+    frame: u32,
     owner: &str,
     layer: &mut Layer,
     project: &mut ProjectV2,

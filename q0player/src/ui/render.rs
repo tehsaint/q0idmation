@@ -50,7 +50,7 @@ struct FxPlacementKey {
     host_q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    local_frame: u16,
+    local_frame: u32,
     width: u32,
     height: u32,
     affine_bits: [u32; 6],
@@ -402,7 +402,7 @@ pub struct TextureCache {
     appearance_textures: HashMap<(u16, u16, bool), CachedAppearanceTexture>,
     /// One reusable GPU texture per active q0v clip (`glTexSubImage2D`).
     by_q0v_clip: HashMap<usize, ActiveVideoTexture>,
-    masked_q0rg_frames: HashMap<(u16, u16, u32, u32), TextureHandle>,
+    masked_q0rg_frames: HashMap<(u16, u32, u32, u32), TextureHandle>,
     q0v_media: HashMap<usize, std::sync::Arc<q0video::q0v::Q0vFile>>,
     #[cfg(not(target_arch = "wasm32"))]
     q0v_prefetch: Option<Q0vPrefetcher>,
@@ -669,10 +669,10 @@ fn resolve_child_frame(
     project: &ProjectV2,
     cache: &mut TextureCache,
     child_id: u16,
-    parent_frame: u16,
-    placement_frame: u16,
+    parent_frame: u32,
+    placement_frame: u32,
     playback: q0s_format::v2::Q0rgPlayback,
-) -> u16 {
+) -> u32 {
     let frame_count = find_q0rg(project, cache, child_id)
         .map(|q| q.frame_count)
         .unwrap_or(1);
@@ -685,7 +685,7 @@ fn active_states(
     cache: &mut TextureCache,
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<ActivePlacementState> {
     let timeline = cache
         .index(project)
@@ -699,7 +699,7 @@ fn frame_lighting(
     project: &ProjectV2,
     cache: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     scene_state: &RuntimeSceneState,
 ) -> Option<q0s_format::lighting::FrameLighting> {
     scene_state
@@ -794,7 +794,7 @@ pub fn paint_v2_frame(
     ctx: &Context,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     target_rect: Rect,
     cache: &mut TextureCache,
     white_stage_bg: bool,
@@ -818,7 +818,7 @@ pub fn paint_v2_frame_with_rig_overrides(
     ctx: &Context,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     target_rect: Rect,
     cache: &mut TextureCache,
     white_stage_bg: bool,
@@ -844,7 +844,7 @@ pub fn paint_v2_frame_with_runtime_overrides(
     ctx: &Context,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     target_rect: Rect,
     cache: &mut TextureCache,
     white_stage_bg: bool,
@@ -1064,7 +1064,7 @@ fn q0rg_contains_mask_inner(
     })
 }
 
-fn authored_root_affine(project: &ProjectV2, q0rg_id: u16, frame: u16) -> Affine {
+fn authored_root_affine(project: &ProjectV2, q0rg_id: u16, frame: u32) -> Affine {
     if project.camera_on(q0rg_id) {
         project.camera_affine_in(q0rg_id, frame)
     } else {
@@ -1633,7 +1633,7 @@ fn expand_rect_for_fx(rect: Rect, fx: PlacementFx, scale: f32) -> Rect {
 fn parenting_pose(
     project: &ProjectV2,
     q0rg_id: u16,
-    local_frame: u16,
+    local_frame: u32,
     rig_pose: Option<q0s_format::rig::RigPose>,
 ) -> Option<q0s_format::rig::RigPose> {
     if project.runtime.layer_parents.is_empty() {
@@ -1647,7 +1647,7 @@ fn target_screen_bounds_with_fx(
     project: &ProjectV2,
     cache: &mut TextureCache,
     target: Target,
-    child_frame: Option<u16>,
+    child_frame: Option<u32>,
     transform: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -1745,7 +1745,7 @@ fn layer_screen_bounds_with_fx(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     active: &[ActivePlacementState],
-    local_frame: u16,
+    local_frame: u32,
     pose: Option<&q0s_format::rig::RigPose>,
     parent: Affine,
     layer_fx: PlacementFx,
@@ -1811,7 +1811,7 @@ fn layer_screen_bounds_with_fx(
 fn active_morph(
     project: &ProjectV2,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
     active: &[ActivePlacementState],
 ) -> Option<q0s_format::shape_tween::LayerMorph> {
     active
@@ -1850,7 +1850,7 @@ fn morphed_meshes(
 fn collect_solid_q0rg(
     project: &ProjectV2,
     owner: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     depth: u8,
@@ -1986,7 +1986,7 @@ fn paint_fx_placement(
     layer_id: u16,
     placement_idx: usize,
     placement: &Placement,
-    local_frame: u16,
+    local_frame: u32,
     composed: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -2086,7 +2086,7 @@ fn paint_q0rg(
     ctx: &Context,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     view: &StageView,
     depth: u8,
@@ -2113,7 +2113,7 @@ fn paint_q0rg(
             .get(&q0rg_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        q0s_format::rig::evaluate_rig(rig, f32::from(local_frame), overrides)
+        q0s_format::rig::evaluate_rig(rig, local_frame as f32, overrides)
     });
     // Parent links alone still leave the GPU masks usable; a rig does not.
     let rigged = rig_pose.is_some();
@@ -2928,7 +2928,7 @@ fn video_frame_texture(
     cache: &mut TextureCache,
     ctx: &Context,
     v: &q0s_format::v2::Q0vAsset,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
 ) -> Option<(TextureHandle, f32, f32)> {
     let source = std::sync::Arc::as_ptr(&v.bytes) as usize;
@@ -2939,7 +2939,7 @@ fn video_frame_texture(
     let media = std::sync::Arc::clone(cache.q0v_media.get(&source)?);
     let frame_index = media
         .spec
-        .video_frame_for_host_frame(u32::from(elapsed_host_frames), u32::from(host_fps.max(1)))?;
+        .video_frame_for_host_frame(elapsed_host_frames, u32::from(host_fps.max(1)))?;
     let size = (media.spec.width as f32, media.spec.height as f32);
     let frame_nr = ctx.frame_nr();
 
@@ -3080,7 +3080,7 @@ fn active_clipping_masks(
     project: &ProjectV2,
     q: &q0s_format::v2::Q0rg,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     cache: &mut TextureCache,
 ) -> Vec<u16> {
     project
@@ -3107,7 +3107,7 @@ fn collect_solid_placement(
     placement: &Placement,
     active: &ActivePlacementState,
     morph: Option<&q0s_format::shape_tween::LayerMorph>,
-    local_frame: u16,
+    local_frame: u32,
     transform: Affine,
     view: &StageView,
     depth: u8,
@@ -3180,7 +3180,7 @@ fn raster_mask_placement(
     layer: u16,
     index: usize,
     placement: &Placement,
-    frame: u16,
+    frame: u32,
     transform: Affine,
     fx: PlacementFx,
     view: &StageView,
@@ -3280,7 +3280,7 @@ fn collect_masked_layer(
     ctx: Option<&Context>,
     q: &q0s_format::v2::Q0rg,
     layer: &q0s_format::v2::Layer,
-    local_frame: u16,
+    local_frame: u32,
     pose: Option<&q0s_format::rig::RigPose>,
     parent: Affine,
     view: &StageView,
@@ -3475,7 +3475,7 @@ fn collect_masked_layer(
 fn gpu_masks_supported(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     depth: u8,
     cache: &mut TextureCache,
@@ -3559,7 +3559,7 @@ fn paint_asset(
     transform: Affine,
     view: &StageView,
     cache: &mut TextureCache,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
     color_transform: q0glblend::ColorTransform,
     batch: &mut GradientBatch,

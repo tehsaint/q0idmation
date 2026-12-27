@@ -103,7 +103,7 @@ pub enum Command {
         room: String,
         q0rg_id: u16,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
     },
     Avatar {
         user_id: i64,

@@ -167,7 +167,7 @@ fn id16(handle: &Handle, at: usize) -> Result<u16, String> {
 }
 
 /// The keyframe in effect on `frame` of a layer, if the layer reaches it.
-pub(super) fn active_key(q0rg: &Q0rg, layer: &q0s_format::v2::Layer, frame: u16) -> Option<u16> {
+pub(super) fn active_key(q0rg: &Q0rg, layer: &q0s_format::v2::Layer, frame: u32) -> Option<u32> {
     let length = layer.timeline_frame_count.unwrap_or(q0rg.frame_count);
     if frame >= length.max(1) {
         return None;
@@ -388,7 +388,7 @@ impl<'a> EditorHost<'a> {
     }
 
     /// The objects of `layer` on `frame` (0-based).
-    fn objects_on(&self, q0rg_id: u16, layer_id: u16, frame: u16) -> Result<Vec<Value>, String> {
+    fn objects_on(&self, q0rg_id: u16, layer_id: u16, frame: u32) -> Result<Vec<Value>, String> {
         let q0rg = self.q0rg(q0rg_id)?;
         let Some(layer) = q0rg.layers.iter().find(|layer| layer.layer_id == layer_id) else {
             return Err("that layer is gone".into());
@@ -412,11 +412,11 @@ impl<'a> EditorHost<'a> {
         )
     }
 
-    fn frame_arg(&self, args: &[Value], index: usize) -> Result<u16, String> {
+    fn frame_arg(&self, args: &[Value], index: usize) -> Result<u32, String> {
         match args.get(index) {
             None | Some(Value::Null) => Ok(self.app.session.current_frame),
             _ => Ok((num(args, index, "the frame")?.round() as i64 - 1)
-                .clamp(0, i64::from(u16::MAX)) as u16),
+                .clamp(0, i64::from(u32::MAX)) as u32),
         }
     }
 
@@ -501,8 +501,8 @@ impl<'a> EditorHost<'a> {
     fn on_cells(
         &mut self,
         (q0rg_id, layer_id): (u16, u16),
-        first: u16,
-        last: u16,
+        first: u32,
+        last: u32,
         action: Action,
     ) -> Result<(), String> {
         if q0rg_id != self.app.session.current_q0rg_id {
@@ -548,12 +548,12 @@ impl<'a> EditorHost<'a> {
     }
 
     /// A frame number from code (from 1) as the editor's (from 0).
-    fn frame_number(&self, args: &[Value], index: usize, what: &str) -> Result<u16, String> {
+    fn frame_number(&self, args: &[Value], index: usize, what: &str) -> Result<u32, String> {
         let frame = num(args, index, what)?;
-        if !(1.0..=f64::from(u16::MAX)).contains(&frame) {
+        if !(1.0..=f64::from(u32::MAX)).contains(&frame) {
             return Err(format!("{what}: frames count from 1"));
         }
-        Ok(frame as u16 - 1)
+        Ok(frame as u32 - 1)
     }
 
     /// The paths of a drawing object, in stage pixels.
@@ -1085,7 +1085,7 @@ impl q0ex::Host for EditorHost<'_> {
             "editor.frame" => Value::Num(f64::from(self.app.session.current_frame) + 1.0),
             "editor.goto!" => {
                 let frame =
-                    (num(a, 0, "goto!")?.round() as i64 - 1).clamp(0, i64::from(u16::MAX)) as u16;
+                    (num(a, 0, "goto!")?.round() as i64 - 1).clamp(0, i64::from(u32::MAX)) as u32;
                 self.app.go_to_frame(frame);
                 Value::Null
             }
@@ -2132,8 +2132,7 @@ impl q0ex::Host for EditorHost<'_> {
                         self.q0rg_mut(q0rg_id)?.name = name;
                     }
                     "frames" => {
-                        let frames =
-                            number("frames")?.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+                        let frames = number("frames")?.round().clamp(1.0, u32::MAX as f32) as u32;
                         self.touch_artwork();
                         self.q0rg_mut(q0rg_id)?.frame_count = frames;
                     }
@@ -2354,7 +2353,7 @@ impl q0ex::Host for EditorHost<'_> {
             ("layer", "add_frames!" | "remove_frames!") => {
                 let layer = self.layer_of(handle)?;
                 let frame = self.frame_number(&args, 0, name)?;
-                let count = num_or(&args, 1, name, 1.0)?.round().clamp(1.0, 10_000.0) as u16;
+                let count = num_or(&args, 1, name, 1.0)?.round().clamp(1.0, 10_000.0) as u32;
                 if name == "add_frames!" {
                     // One hold frame a press, as F5 does.
                     for _ in 0..count {

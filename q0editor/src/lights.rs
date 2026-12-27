@@ -48,7 +48,7 @@ enum Grip {
 #[derive(Debug, Clone, Copy)]
 struct LightDrag {
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     light_id: u16,
     object: Option<LampMove>,
     follow: Option<Follow>,
@@ -66,14 +66,14 @@ fn rgba(r: u8, g: u8, b: u8) -> Rgba {
 }
 
 /// Where a followed object's middle is on `frame`, and how it is turned.
-fn anchor(project: &ProjectV2, q0rg_id: u16, frame: u16, instance_id: u32) -> Option<Follow> {
+fn anchor(project: &ProjectV2, q0rg_id: u16, frame: u32, instance_id: u32) -> Option<Follow> {
     anchor_with_cache(project, q0rg_id, frame, instance_id, None)
 }
 
 fn anchor_with_cache(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
 ) -> Option<Follow> {
@@ -93,7 +93,7 @@ fn light_anchor(
     project: &ProjectV2,
     q0rg_id: u16,
     light: &Light,
-    frame: u16,
+    frame: u32,
 ) -> Option<Option<Follow>> {
     light_anchor_with_cache(project, q0rg_id, light, frame, None)
 }
@@ -103,7 +103,7 @@ fn light_anchor_with_cache(
     project: &ProjectV2,
     q0rg_id: u16,
     light: &Light,
-    frame: u16,
+    frame: u32,
     cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
 ) -> Option<Option<Follow>> {
     light
@@ -112,12 +112,12 @@ fn light_anchor_with_cache(
 }
 
 /// Where `light`'s centre is on the stage on `frame`.
-fn light_centre(project: &ProjectV2, q0rg_id: u16, light: &Light, frame: u16) -> Option<[f32; 2]> {
+fn light_centre(project: &ProjectV2, q0rg_id: u16, light: &Light, frame: u32) -> Option<[f32; 2]> {
     resolve_light_on_stage(project, q0rg_id, light, frame, None).map(|(centre, _, _)| centre)
 }
 
 /// `light` as it is on `frame`: its keys played into its plain values.
-fn on_frame(light: &Light, frame: u16) -> Light {
+fn on_frame(light: &Light, frame: u32) -> Light {
     let mut shown = light.clone();
     if !light.keys.is_empty() {
         let key = light.animated(frame);
@@ -136,7 +136,7 @@ fn resolve_light_on_stage(
     project: &ProjectV2,
     q0rg_id: u16,
     light: &Light,
-    frame: u16,
+    frame: u32,
     cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
 ) -> Option<([f32; 2], Option<Follow>, q0s_format::lighting::LightKey)> {
     let shown = light.animated(frame);
@@ -158,7 +158,7 @@ fn resolve_light_on_stage(
 
 /// Stores `light` into `q0rg_id`'s setup. A light with keys keys the
 /// change on `frame`, so animated lights are edited where they are.
-fn store_light(app: &mut EditorApp, edit: &Edit, q0rg_id: u16, mut light: Light, frame: u16) {
+fn store_light(app: &mut EditorApp, edit: &Edit, q0rg_id: u16, mut light: Light, frame: u32) {
     if !light.keys.is_empty() {
         light.set_key(frame);
     }
@@ -333,7 +333,7 @@ fn give_object(project: &mut ProjectV2, q0rg_id: u16, light_id: u16) -> Result<(
         layer_below(project, q0rg_id, top, &light.name)?
     };
     // Where it was keyed, or where it stands.
-    let mut keys: Vec<(u16, [f32; 2])> = if light.keys.is_empty() {
+    let mut keys: Vec<(u32, [f32; 2])> = if light.keys.is_empty() {
         vec![(0, light.position)]
     } else {
         light
@@ -1471,7 +1471,7 @@ fn render_keys(
     ui: &mut Ui,
     q0rg_id: u16,
     light: &Light,
-    frame: u16,
+    frame: u32,
     dim: Color32,
 ) {
     ui.add_space(6.0);
@@ -2071,7 +2071,7 @@ mod tests {
         pointer(app, ctx, to, Some(false));
     }
 
-    fn lamp_x(app: &EditorApp, frame: u16) -> f32 {
+    fn lamp_x(app: &EditorApp, frame: u32) -> f32 {
         q0s_format::raster::frame_lighting(&app.state.project, 1, frame, &RuntimeSceneState::new())
             .unwrap()
             .lights[0]
@@ -2324,7 +2324,7 @@ mod tests {
             fill: Some(rgba(0, 0, 0)),
             stroke: None,
         }));
-        let placed = |frame: u16, x: f32, tween: Tween| Placement {
+        let placed = |frame: u32, x: f32, tween: Tween| Placement {
             pivot: None,
             // No instance id yet, like most drawn objects.
             instance_id: 0,
@@ -2358,7 +2358,7 @@ mod tests {
         let mut light = Light::new(1, [0.0, -20.0]);
         light.follow = Some(instance_id);
         setup.lights.push(light);
-        let at = |frame: u16| {
+        let at = |frame: u32| {
             q0s_format::raster::frame_lighting(
                 &app.state.project,
                 1,

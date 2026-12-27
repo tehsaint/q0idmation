@@ -241,7 +241,7 @@ pub(crate) struct Plugins {
     /// Messages between plugins, delivered next frame.
     pub(crate) messages: Vec<Message>,
     last_tick: Option<Instant>,
-    last_frame: Option<(u16, u16)>,
+    last_frame: Option<(u16, u32)>,
     last_selection: Option<Vec<crate::state::PlacementRef>>,
     last_document: Option<(Option<u64>, Option<PathBuf>)>,
     /// When settings changed by a plugin should be written.

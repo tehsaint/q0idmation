@@ -30,7 +30,7 @@ thread_local! {
 
 pub(super) fn frame(
     video: &Q0vAsset,
-    elapsed_host_frames: u16,
+    elapsed_host_frames: u32,
     host_fps: u16,
 ) -> Option<Arc<BitmapAsset>> {
     CACHE.with(|cache| {
@@ -44,7 +44,7 @@ impl VideoCache {
     fn frame(
         &mut self,
         video: &Q0vAsset,
-        elapsed_host_frames: u16,
+        elapsed_host_frames: u32,
         host_fps: u16,
     ) -> Option<Arc<BitmapAsset>> {
         let spec = q0video::q0v::probe_header(&video.bytes).ok()?.spec;
@@ -82,10 +82,10 @@ impl VideoCache {
         }
         let source = self.sources.get_mut(&source_id)?;
         source.last_used = self.serial;
-        let frame_index = source.media.spec.video_frame_for_host_frame(
-            u32::from(elapsed_host_frames),
-            u32::from(host_fps.max(1)),
-        )?;
+        let frame_index = source
+            .media
+            .spec
+            .video_frame_for_host_frame(elapsed_host_frames, u32::from(host_fps.max(1)))?;
         let key = (source_id, frame_index);
         if let std::collections::hash_map::Entry::Vacant(entry) = self.frames.entry(key) {
             let width = u16::try_from(source.media.spec.width).ok()?;

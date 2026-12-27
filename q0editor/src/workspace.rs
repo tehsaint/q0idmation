@@ -89,7 +89,7 @@ const MAX_PANEL_TABS: usize = 64;
 struct PanelViewState {
     library_search: String,
     library_sort: bool,
-    timeline_scroll: f32,
+    timeline_scroll: f64,
 }
 impl PanelViewState {
     fn capture(session: &crate::state::Session) -> Self {
@@ -116,7 +116,7 @@ struct StagePaneState {
     viewport: crate::state::Viewport,
     q0rg: u16,
     layer: u16,
-    frame: u16,
+    frame: u32,
     breadcrumb: Vec<u16>,
     edit_in_place: Vec<crate::state::EditInPlaceContext>,
     selection: crate::state::Selection,

@@ -108,9 +108,9 @@ enum Inner {
     V2 {
         project: Arc<ProjectV2>,
         entry_q0rg_id: u16,
-        frame_count: u16,
+        frame_count: u32,
         fps: u16,
-        frame_index: u16,
+        frame_index: u32,
     },
     Q0v {
         media: Arc<Q0vFile>,
@@ -1190,7 +1190,7 @@ impl Player {
     pub fn current_frame(&self) -> usize {
         match self.inner {
             Inner::V1 { frame_index, .. } => frame_index,
-            Inner::V2 { frame_index, .. } => usize::from(frame_index),
+            Inner::V2 { frame_index, .. } => frame_index as usize,
             Inner::Q0v { frame_index, .. } => frame_index as usize,
         }
     }
@@ -1210,15 +1210,15 @@ impl Player {
     fn set_frame_raw(&mut self, target: usize) {
         match &mut self.inner {
             Inner::V1 { frame_index, .. } => *frame_index = target,
-            Inner::V2 { frame_index, .. } => *frame_index = target as u16,
+            Inner::V2 { frame_index, .. } => *frame_index = target as u32,
             Inner::Q0v { frame_index, .. } => *frame_index = target as u32,
         }
     }
 
     pub fn total_frames(&self) -> usize {
         match &self.inner {
-            Inner::V1 { movie, .. } => usize::from(movie.header.frame_count.max(1)),
-            Inner::V2 { frame_count, .. } => usize::from(*frame_count),
+            Inner::V1 { movie, .. } => movie.header.frame_count.max(1) as usize,
+            Inner::V2 { frame_count, .. } => *frame_count as usize,
             Inner::Q0v { media, .. } => media.spec.timeline_frames.max(1) as usize,
         }
     }
@@ -1351,13 +1351,13 @@ impl Player {
             }
             Inner::V2 { frame_index, .. } => {
                 let next = frame_index.saturating_add(1);
-                if usize::from(next) >= total {
+                if (next as usize) >= total {
                     if self.loop_enabled {
                         *frame_index = 0;
                         self.audio_sync_generation = self.audio_sync_generation.wrapping_add(1);
                         entered_v2_frame = true;
                     } else {
-                        *frame_index = total.saturating_sub(1) as u16;
+                        *frame_index = total.saturating_sub(1) as u32;
                         hit_end = true;
                     }
                 } else {
@@ -1989,7 +1989,7 @@ impl Player {
 
     fn resolve_timeline_target(&self, target: &TimelineTarget) -> Option<usize> {
         match target {
-            TimelineTarget::Frame(frame) => Some(usize::from(*frame)),
+            TimelineTarget::Frame(frame) => Some(*frame as usize),
             TimelineTarget::Here => Some(self.current_frame()),
             TimelineTarget::Next => Some(self.current_frame() + 1),
             TimelineTarget::Previous => Some(self.current_frame().saturating_sub(1)),
@@ -2002,7 +2002,7 @@ impl Player {
                     } => project
                         .runtime
                         .resolve_frame_label(*entry_q0rg_id, label)
-                        .map(usize::from),
+                        .map(|frame| frame as usize),
                     _ => None,
                 };
                 named.or_else(|| label.parse::<usize>().ok())
@@ -2241,7 +2241,7 @@ mod tests {
         writer.finish().expect("finish q0v").into_inner()
     }
 
-    fn q0s_v2_with_entry_script(script: &str, frame_count: u16) -> Vec<u8> {
+    fn q0s_v2_with_entry_script(script: &str, frame_count: u32) -> Vec<u8> {
         use q0s_format::v2::{Layer, ProjectMeta, ProjectV2, Q0rg};
 
         let project = ProjectV2 {
@@ -2294,7 +2294,7 @@ mod tests {
         let bytes = q0s_v2_with_entry_script("", 10);
         let mut project = q0s_format::parse_q0s_v2(&bytes).expect("fixture");
         for (id, frames, script) in [
-            (2_u16, 5_u16, ""),
+            (2_u16, 5_u32, ""),
             (3, 3, ""),
             (
                 4,
@@ -2438,14 +2438,14 @@ mod tests {
         );
     }
 
-    fn q0s_v2_with_frame_scripts(frame_count: u16, scripts: &[(u16, u16, &str)]) -> Vec<u8> {
+    fn q0s_v2_with_frame_scripts(frame_count: u32, scripts: &[(u32, u16, &str)]) -> Vec<u8> {
         q0s_v2_with_entry_and_frame_scripts("", frame_count, scripts)
     }
 
     fn q0s_v2_with_entry_and_frame_scripts(
         entry_script: &str,
-        frame_count: u16,
-        scripts: &[(u16, u16, &str)],
+        frame_count: u32,
+        scripts: &[(u32, u16, &str)],
     ) -> Vec<u8> {
         use q0s_format::v2::{FrameScript, Layer, ProjectMeta, ProjectV2, Q0rg};
 
@@ -3561,6 +3561,21 @@ listen key.down pressed"#
         assert_eq!(player.current_frame(), 3);
         assert!(runtime_var(&player, "middle").is_none());
         assert_eq!(runtime_var(&player, "destination").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn seek_and_script_jumps_reach_frames_beyond_u16() {
+        let bytes = q0s_v2_with_frame_scripts(
+            1_000_000,
+            &[(65_536, 1, "gostop! 999999\n"), (999_999, 1, "done = 1\n")],
+        );
+        let mut player = Player::from_bytes(&bytes).unwrap();
+        assert_eq!(player.total_frames(), 1_000_000);
+        player.seek_to_frame(65_535);
+        assert_eq!(player.current_frame(), 65_535);
+        player.seek_to_frame(65_536);
+        assert_eq!(player.current_frame(), 999_999);
+        assert_eq!(runtime_var(&player, "done").as_deref(), Some("1"));
     }
 
     #[test]
@@ -4927,11 +4942,11 @@ window.x = window.x + 30
         let ctx = egui::Context::default();
         let mut textures = crate::ui::render::TextureCache::default();
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
-        let mut frame_times: Vec<(u16, f64)> = Vec::new();
+        let mut frame_times: Vec<(u32, f64)> = Vec::new();
         let mut total_ms = 0.0_f64;
         let samples = 100usize;
         for i in 0..samples {
-            let f = ((i * 110) % 11300) as u16;
+            let f = ((i * 110) % 11300) as u32;
             let project = player.project_v2().unwrap();
             let q0rg_id = project.meta.entry_q0rg_id;
             let t0 = std::time::Instant::now();
@@ -4968,11 +4983,11 @@ window.x = window.x + 30
             textures.debug_fx_and_mask_counts().1,
         );
         // Second pass (warm caches) on the same 100 spread frames:
-        let mut warm_times: Vec<(u16, f64, f64, usize)> = Vec::new();
+        let mut warm_times: Vec<(u32, f64, f64, usize)> = Vec::new();
         let mut warm_total_ms = 0.0_f64;
         let mut warm_paint_ms = 0.0_f64;
         for i in 0..samples {
-            let f = ((i * 110) % 11300) as u16;
+            let f = ((i * 110) % 11300) as u32;
             let project = player.project_v2().unwrap();
             let q0rg_id = project.meta.entry_q0rg_id;
             let mut paint_ms = 0.0_f64;

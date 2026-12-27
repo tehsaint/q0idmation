@@ -26,7 +26,7 @@ pub(super) enum Kind {
     Shape,
     Symbol {
         reference: u32,
-        first_frame: u16,
+        first_frame: u32,
         mode: Q0rgPlaybackMode,
         opacity: f32,
         tint: Option<TintFx>,
@@ -226,7 +226,7 @@ impl Decoder<'_> {
                     return None;
                 }
                 affine = read_matrix(&mut self.reader)?;
-                let first_frame = self.reader.u16()?;
+                let first_frame = u32::from(self.reader.u16()?);
                 let loop_code = if version > 1 { self.reader.u16()? } else { 0 };
                 let mut opacity = 1.0;
                 let mut tint = None;

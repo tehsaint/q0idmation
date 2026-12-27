@@ -218,7 +218,7 @@ mod tests {
         }
     }
 
-    fn placed(asset_id: u16, frame: u16) -> Placement {
+    fn placed(asset_id: u16, frame: u32) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,

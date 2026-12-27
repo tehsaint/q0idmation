@@ -386,7 +386,7 @@ fn add_control_mirror_pairs(
 fn create_variant_set_from_selection(
     project: &mut ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
     source_control: u16,
 ) -> Result<u16, &'static str> {
     let Selection::Placement {
@@ -459,10 +459,10 @@ pub(crate) fn target_label(project: &ProjectV2, target: Target) -> String {
     }
 }
 
-fn save_pose(project: &mut ProjectV2, q0rg_id: u16, frame: u16) -> Option<u16> {
+fn save_pose(project: &mut ProjectV2, q0rg_id: u16, frame: u32) -> Option<u16> {
     let snapshot = rig_for_q0rg(project, q0rg_id)?.clone();
     let pose_id = next_pose_id(&snapshot)?;
-    let values = q0s_format::rig::capture_pose_values(&snapshot, f32::from(frame));
+    let values = q0s_format::rig::capture_pose_values(&snapshot, frame as f32);
     let rig = rig_for_q0rg_mut(project, q0rg_id)?;
     rig.poses.push(RigPosePreset {
         pose_id,
@@ -476,13 +476,13 @@ fn apply_pose_values(
     project: &mut ProjectV2,
     q0rg_id: u16,
     values: &[RigPoseValue],
-    frame: u16,
+    frame: u32,
     auto_key: bool,
 ) -> Result<(), &'static str> {
     let snapshot = rig_for_q0rg(project, q0rg_id)
         .ok_or("rig is missing")?
         .clone();
-    let current = evaluate_rig(&snapshot, f32::from(frame), &[]);
+    let current = evaluate_rig(&snapshot, frame as f32, &[]);
     for control in &snapshot.controls {
         match control.kind {
             RigControlKind::Position2D => {
@@ -579,7 +579,7 @@ fn apply_pose(
     project: &mut ProjectV2,
     q0rg_id: u16,
     pose_id: u16,
-    frame: u16,
+    frame: u32,
     auto_key: bool,
 ) -> Result<(), &'static str> {
     let values = rig_for_q0rg(project, q0rg_id)
@@ -595,7 +595,7 @@ pub fn add_bone(
     parent: Option<u16>,
     start: Vec2,
     end: Vec2,
-    frame: u16,
+    frame: u32,
 ) -> Option<u16> {
     ensure_rig(project, q0rg_id)?;
     let rig_snapshot = rig_for_q0rg(project, q0rg_id)?.clone();
@@ -605,7 +605,7 @@ pub fn add_bone(
 
     let parent_inverse = parent
         .and_then(|parent_id| {
-            evaluate_rig(&rig_snapshot, f32::from(frame), &[])
+            evaluate_rig(&rig_snapshot, frame as f32, &[])
                 .node_world
                 .get(&parent_id)
                 .copied()
@@ -772,7 +772,7 @@ fn selected_active_occurrence(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(Target, u16, Affine)> {
     let layer = project
         .q0rgs
@@ -805,7 +805,7 @@ pub(crate) fn ensure_selected_track_instance_id(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(u32, Affine)> {
     let (target, occurrence, visible_transform) =
         selected_active_occurrence(project, q0rg_id, layer_id, placement_idx, frame)?;
@@ -882,7 +882,7 @@ pub(crate) fn ensure_selected_track_instance_id(
 fn selected_vector_for_deformer(
     project: &mut ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
 ) -> Result<(u16, u32, u16, Affine, VectorAsset), &'static str> {
     let Selection::Placement {
         q0rg_id,
@@ -980,7 +980,7 @@ fn add_free_position_control(
 fn create_skin_deformer_from_selection(
     project: &mut ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
 ) -> Result<u16, &'static str> {
     let (q0rg_id, instance_id, asset_id, bind_transform, vector) =
         selected_vector_for_deformer(project, selection, frame)?;
@@ -1033,7 +1033,7 @@ fn create_skin_deformer_from_selection(
 fn create_bend_deformer_from_selection(
     project: &mut ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
 ) -> Result<u16, &'static str> {
     let (q0rg_id, instance_id, asset_id, bind_transform, vector) =
         selected_vector_for_deformer(project, selection, frame)?;
@@ -1099,7 +1099,7 @@ fn create_bend_deformer_from_selection(
 fn create_cage_deformer_from_selection(
     project: &mut ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
 ) -> Result<u16, &'static str> {
     let (q0rg_id, instance_id, asset_id, bind_transform, vector) =
         selected_vector_for_deformer(project, selection, frame)?;
@@ -1244,7 +1244,7 @@ pub fn bind_selected_placement_to_node(
     project: &mut ProjectV2,
     selection: &Selection,
     node_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Result<(), &'static str> {
     let Selection::Placement {
         q0rg_id,
@@ -1266,7 +1266,7 @@ pub fn bind_selected_placement_to_node(
     }) {
         return Err("that display object is already bound to another bone");
     }
-    let pose = evaluate_rig(rig, f32::from(frame), &[]);
+    let pose = evaluate_rig(rig, frame as f32, &[]);
     let node_world = pose
         .node_world
         .get(&node_id)
@@ -1370,7 +1370,7 @@ pub fn make_two_bone_ik(
     project: &mut ProjectV2,
     q0rg_id: u16,
     tip_node: u16,
-    frame: u16,
+    frame: u32,
 ) -> Result<(u16, u16, u16), &'static str> {
     let snapshot = rig_for_q0rg(project, q0rg_id)
         .ok_or("create a rig first")?
@@ -1395,7 +1395,7 @@ pub fn make_two_bone_ik(
         return Err("this tip already has two-bone ik");
     }
 
-    let pose = evaluate_rig(&snapshot, f32::from(frame), &[]);
+    let pose = evaluate_rig(&snapshot, frame as f32, &[]);
     let tip_pos = pose
         .node_world
         .get(&tip_node)
@@ -1473,7 +1473,7 @@ fn set_control_position(
     project: &mut ProjectV2,
     q0rg_id: u16,
     control_id: u16,
-    frame: u16,
+    frame: u32,
     x: f32,
     y: f32,
     auto_key: bool,
@@ -1506,7 +1506,7 @@ fn set_control_value(
     project: &mut ProjectV2,
     q0rg_id: u16,
     control_id: u16,
-    frame: u16,
+    frame: u32,
     value: f32,
     auto_key: bool,
 ) -> bool {
@@ -1542,7 +1542,7 @@ pub(crate) fn set_node_rotation(
     project: &mut ProjectV2,
     q0rg_id: u16,
     node_id: u16,
-    frame: u16,
+    frame: u32,
     rotation: f32,
     auto_key: bool,
 ) -> bool {
@@ -1591,7 +1591,7 @@ fn set_node_property(
     project: &mut ProjectV2,
     q0rg_id: u16,
     node_id: u16,
-    frame: u16,
+    frame: u32,
     property: RigPropertyRef,
     mut value: f32,
     auto_key: bool,
@@ -1647,7 +1647,7 @@ pub(crate) fn set_node_world_transform_from_binding(
     project: &mut ProjectV2,
     q0rg_id: u16,
     node_id: u16,
-    frame: u16,
+    frame: u32,
     object_world: Affine,
     auto_key: bool,
 ) -> bool {
@@ -1665,7 +1665,7 @@ pub(crate) fn set_node_world_transform_from_binding(
         return false;
     };
     let instance_id = binding.instance_id;
-    let pose = evaluate_rig(&rig_snapshot, f32::from(frame), &[]);
+    let pose = evaluate_rig(&rig_snapshot, frame as f32, &[]);
     // Use the correction keyed at this frame instead of the global bind matrix.
     let Some(node_inverse) = pose
         .node_world
@@ -1740,7 +1740,7 @@ pub(crate) fn set_node_world_transform_from_binding(
     let Some(updated_rig) = rig_for_q0rg(project, q0rg_id).cloned() else {
         return false;
     };
-    let updated_pose = evaluate_rig(&updated_rig, f32::from(frame), &[]);
+    let updated_pose = evaluate_rig(&updated_rig, frame as f32, &[]);
     let Some(updated_node_inverse) = updated_pose
         .node_world
         .get(&node_id)
@@ -2413,7 +2413,7 @@ fn render_simple_public_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16)
     let Some(rig) = rig_for_q0rg(&app.state.project, q0rg_id) else {
         return;
     };
-    let pose = evaluate_rig(rig, f32::from(app.session.current_frame), &[]);
+    let pose = evaluate_rig(rig, app.session.current_frame as f32, &[]);
     let controls = rig
         .controls
         .iter()
@@ -2524,7 +2524,7 @@ fn render_master_driver_editor(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, c
 
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Master mappings").strong().small());
-    let current_value = evaluate_rig(&rig_snapshot, f32::from(app.session.current_frame), &[])
+    let current_value = evaluate_rig(&rig_snapshot, app.session.current_frame as f32, &[])
         .controls
         .get(&control_id)
         .map(|value| value.value)
@@ -2847,7 +2847,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
             let values = rig_for_q0rg(&app.state.project, q0rg_id).and_then(|rig| {
                 blended_pose_values(
                     rig,
-                    f32::from(app.session.current_frame),
+                    app.session.current_frame as f32,
                     pose.pose_id,
                     app.session.rig_pose_blend_weight,
                     app.session.rig_pose_blend_mode,
@@ -2920,7 +2920,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         if replace {
             let before = app.state.project.clone();
             let values = rig_for_q0rg(&app.state.project, q0rg_id).map(|rig| {
-                q0s_format::rig::capture_pose_values(rig, f32::from(app.session.current_frame))
+                q0s_format::rig::capture_pose_values(rig, app.session.current_frame as f32)
             });
             if let (Some(values), Some(rig)) =
                 (values, rig_for_q0rg_mut(&mut app.state.project, q0rg_id))
@@ -3104,7 +3104,7 @@ fn set_constraint_weight(
     project: &mut ProjectV2,
     q0rg_id: u16,
     constraint_id: u16,
-    frame: u16,
+    frame: u32,
     weight: f32,
     auto_key: bool,
 ) -> bool {
@@ -3240,7 +3240,7 @@ fn match_ik_target_to_fk(
     project: &mut ProjectV2,
     q0rg_id: u16,
     constraint_id: u16,
-    frame: u16,
+    frame: u32,
     auto_key: bool,
 ) -> Result<(), &'static str> {
     let mut rig = rig_for_q0rg(project, q0rg_id)
@@ -3273,7 +3273,7 @@ fn match_ik_target_to_fk(
     }
     rig.channels
         .retain(|channel| channel.property != RigPropertyRef::ConstraintWeight(constraint_id));
-    let pose = evaluate_rig(&rig, f32::from(frame), &[]);
+    let pose = evaluate_rig(&rig, frame as f32, &[]);
     let root = pose
         .node_world
         .get(&root_node)
@@ -3329,7 +3329,7 @@ fn bake_ik_pose_to_fk(
     project: &mut ProjectV2,
     q0rg_id: u16,
     constraint_id: u16,
-    frame: u16,
+    frame: u32,
     auto_key: bool,
 ) -> Result<(), &'static str> {
     let mut rig = rig_for_q0rg(project, q0rg_id)
@@ -3357,7 +3357,7 @@ fn bake_ik_pose_to_fk(
     }
     rig.channels
         .retain(|channel| channel.property != RigPropertyRef::ConstraintWeight(constraint_id));
-    let pose = evaluate_rig(&rig, f32::from(frame), &[]);
+    let pose = evaluate_rig(&rig, frame as f32, &[]);
     let root_rotation = pose
         .node_local
         .get(&root_node)
@@ -3382,7 +3382,7 @@ fn render_pro_constraints(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         .map(|rig| rig.constraints.clone())
         .unwrap_or_default();
     let pose = rig_for_q0rg(&app.state.project, q0rg_id)
-        .map(|rig| evaluate_rig(rig, f32::from(app.session.current_frame), &[]));
+        .map(|rig| evaluate_rig(rig, app.session.current_frame as f32, &[]));
     let node_choices = rig_for_q0rg(&app.state.project, q0rg_id)
         .map(|rig| {
             rig.nodes
@@ -5242,7 +5242,7 @@ fn handle_pose(
     let Some(rig) = rig_for_q0rg(&app.state.project, q0rg_id) else {
         return;
     };
-    let pose = evaluate_rig(rig, f32::from(app.session.current_frame), &[]);
+    let pose = evaluate_rig(rig, app.session.current_frame as f32, &[]);
 
     if response.drag_started_by(PointerButton::Primary) {
         let Some(pointer) = pointer_stage else {
@@ -5358,7 +5358,7 @@ fn handle_pose(
                     pointer.x - drag.start_cursor.x,
                     pointer.y - drag.start_cursor.y,
                 );
-                let pose = evaluate_rig(&rig_snapshot, f32::from(app.session.current_frame), &[]);
+                let pose = evaluate_rig(&rig_snapshot, app.session.current_frame as f32, &[]);
                 let delta = control
                     .target_node
                     .map(|node_id| {
@@ -5376,7 +5376,7 @@ fn handle_pose(
                 )
             }
             RigControlKind::Rotation => {
-                let pose = evaluate_rig(&rig_snapshot, f32::from(app.session.current_frame), &[]);
+                let pose = evaluate_rig(&rig_snapshot, app.session.current_frame as f32, &[]);
                 let Some(node_id) = control.target_node else {
                     return;
                 };
@@ -5470,7 +5470,7 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
     let Some(rig) = rig_for_q0rg(&app.state.project, app.session.current_q0rg_id) else {
         return;
     };
-    let pose = evaluate_rig(rig, f32::from(app.session.current_frame), &[]);
+    let pose = evaluate_rig(rig, app.session.current_frame as f32, &[]);
     let accent = app.settings.theme.accent.to_color32();
     let bone_color = app.settings.theme.text.to_color32().gamma_multiply(0.72);
     let dim = app

@@ -37,14 +37,14 @@ struct Outline {
 #[derive(Clone, Debug)]
 struct Selection {
     canvas: CanvasRef,
-    frame: u16,
+    frame: u32,
     shapes: Vec<Outline>,
 }
 
 /// Pixels lifted off the drawing.
 struct Floating {
     canvas: CanvasRef,
-    frame: u16,
+    frame: u32,
     /// The pixels as they were, their top left at (0, 0).
     piece: RasterAsset,
     size: (i32, i32),
@@ -562,7 +562,7 @@ pub fn handle(
         app.session.current_frame,
     );
     let elsewhere =
-        |canvas: &CanvasRef, frame: u16| (canvas.q0rg_id, canvas.layer_id, frame) != here;
+        |canvas: &CanvasRef, frame: u32| (canvas.q0rg_id, canvas.layer_id, frame) != here;
     let state = &app.session.raster.selection;
     let moved_away = state
         .floating

@@ -251,7 +251,7 @@ fn resolve_timeline_target(value: RuntimeValue) -> TimelineTarget {
         RuntimeValue::String(label) if label == TIMELINE_HERE => TimelineTarget::Here,
         RuntimeValue::String(label) if label == TIMELINE_NEXT => TimelineTarget::Next,
         RuntimeValue::String(label) if label == TIMELINE_PREVIOUS => TimelineTarget::Previous,
-        RuntimeValue::Number(number) if number >= 0.0 => TimelineTarget::Frame(number as u16),
+        RuntimeValue::Number(number) if number >= 0.0 => TimelineTarget::Frame(number as u32),
         RuntimeValue::String(label) | RuntimeValue::Ident(label) | RuntimeValue::Raw(label) => {
             TimelineTarget::Label(label)
         }
@@ -284,7 +284,7 @@ fn scene_pose(command: &str, args: &[RuntimeValue]) -> Option<RuntimeAction> {
             let number =
                 |v: &RuntimeValue| finite_number(v).map(|n| n as f32).filter(|n| n.is_finite());
             let frame = finite_number(frame)?;
-            if !(0.0..=u16::MAX as f64).contains(&frame) {
+            if !(0.0..=u32::MAX as f64).contains(&frame) {
                 return None;
             }
             Some(SpritePose {
@@ -293,7 +293,7 @@ fn scene_pose(command: &str, args: &[RuntimeValue]) -> Option<RuntimeAction> {
                 sx: number(sx)?,
                 sy: number(sy)?,
                 rotation: number(rotation)?,
-                frame: frame as u16,
+                frame: frame as u32,
                 alpha: number(alpha)?.clamp(0.0, 1.0),
             })
         }
@@ -315,7 +315,7 @@ pub struct SpritePose {
     pub sx: f32,
     pub sy: f32,
     pub rotation: f32,
-    pub frame: u16,
+    pub frame: u32,
     pub alpha: f32,
 }
 
@@ -1133,7 +1133,7 @@ pub enum ParticlesCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineTarget {
-    Frame(u16),
+    Frame(u32),
     Label(String),
     /// `stop!` / `play!`: stay on the current frame without running it again.
     Here,

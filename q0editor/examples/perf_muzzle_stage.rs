@@ -5,7 +5,7 @@ use std::time::Instant;
 fn traverse(
     project: &q0s_format::v2::ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     counts: &mut (usize, usize, usize),
 ) {
@@ -52,7 +52,7 @@ fn traverse(
 fn fx_stats(
     project: &q0s_format::v2::ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     stats: &mut [usize; 10],
 ) {
@@ -123,7 +123,7 @@ fn fx_stats(
 fn q0rg_plain_support(
     project: &q0s_format::v2::ProjectV2,
     qid: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
 ) -> bool {
     if depth > 8 {
@@ -190,7 +190,7 @@ fn q0rg_plain_support(
 fn opacity_support_stats(
     project: &q0s_format::v2::ProjectV2,
     qid: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     stats: &mut [usize; 3],
 ) {
@@ -249,7 +249,7 @@ fn opacity_support_stats(
 fn q0rg_complex_flags(
     project: &q0s_format::v2::ProjectV2,
     qid: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     flags: &mut [usize; 7],
 ) {
@@ -329,7 +329,7 @@ fn q0rg_complex_flags(
 fn opacity_complex_reasons(
     project: &q0s_format::v2::ProjectV2,
     qid: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     totals: &mut [usize; 7],
 ) {

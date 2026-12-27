@@ -19,7 +19,7 @@ pub(crate) fn person_colour(user_id: i64) -> Color32 {
 pub(crate) struct Marker {
     pub user_id: i64,
     pub layer_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub colour: Color32,
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn timeline_people(app: &mut EditorApp, ui: &mut egui::Ui, beside: Op
     let tab = app.active_project_tab_id();
     let markers = app.online.markers(tab, app.session.current_q0rg_id);
     let online = &mut app.online;
-    let everyone: Vec<(i64, Option<(u16, u16)>)> = match online.room.as_ref() {
+    let everyone: Vec<(i64, Option<(u16, u32)>)> = match online.room.as_ref() {
         Some(room) if Some(room.tab_id) == tab => room
             .presence
             .iter()
@@ -246,7 +246,7 @@ fn face(
     online: &mut Online,
     markers: &[Marker],
     user_id: i64,
-    place: Option<(u16, u16)>,
+    place: Option<(u16, u32)>,
     size: f32,
 ) {
     let person = online.person(user_id);
@@ -311,7 +311,7 @@ pub(crate) fn paint_timeline_markers(
     painter: &egui::Painter,
     markers: &[Marker],
     layer_ids: &[u16],
-    base_x: f32,
+    frame_x: impl Fn(u32) -> f32,
     first_row_y: f32,
     // Each row's top from the first row, and one past the last: rows may
     // differ in height.
@@ -320,7 +320,7 @@ pub(crate) fn paint_timeline_markers(
 ) {
     let height = row_tops.last().copied().unwrap_or(0.0);
     for marker in markers {
-        let x0 = base_x + f32::from(marker.frame) * frame_w;
+        let x0 = frame_x(marker.frame);
         let column = Rect::from_min_size(Pos2::new(x0, first_row_y), vec2(frame_w, height));
         painter.rect_filled(column, 0.0, marker.colour.gamma_multiply(0.12));
         if let Some(row) = layer_ids

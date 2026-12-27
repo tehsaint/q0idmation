@@ -3280,7 +3280,7 @@ pub(crate) fn merge_touching_raw_fills_after_edit(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     !merge_touching_raw_fills_after_edit_impl(project, q0rg_id, layer_id, frame, None).is_empty()
 }
@@ -3290,7 +3290,7 @@ pub(crate) fn merge_touching_raw_fills_after_edit_focused(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     edited_asset_ids: &BTreeSet<u16>,
 ) -> bool {
     !merge_touching_raw_fills_after_edit_focused_with_remap(
@@ -3307,7 +3307,7 @@ pub(crate) fn cut_other_raw_fills_under_edited(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     edited_asset_ids: &BTreeSet<u16>,
 ) -> Vec<u16> {
     if edited_asset_ids.is_empty() {
@@ -3463,7 +3463,7 @@ pub(crate) fn merge_touching_raw_fills_after_edit_focused_with_remap(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     edited_asset_ids: &BTreeSet<u16>,
 ) -> Vec<RawFillMerge> {
     if edited_asset_ids.is_empty() {
@@ -3482,7 +3482,7 @@ fn merge_touching_raw_fills_after_edit_impl(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     edited_asset_ids: Option<&BTreeSet<u16>>,
 ) -> Vec<RawFillMerge> {
     let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
@@ -3982,7 +3982,7 @@ pub(crate) fn part_raw_fills_along_lines(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     lines: &[(Vec<Vec2>, f32)],
 ) -> BTreeSet<u16> {
     let zone = parting_zone(lines, PARTING_HALF, true);
@@ -4075,7 +4075,7 @@ pub(crate) fn heal_raw_fills_along_lines(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     lines: &[(Vec<Vec2>, f32)],
     remaining: &[(Vec<Vec2>, f32)],
 ) -> BTreeSet<u16> {
@@ -4186,7 +4186,7 @@ fn write_raw_fill_updates(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     updates: Vec<(u16, MultiPolygon<f64>)>,
 ) -> BTreeSet<u16> {
     if updates.is_empty() {
@@ -4239,7 +4239,7 @@ fn collect_raw_fill_metas_and_vectors<'a>(
     project: &'a ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     include_stroked_fills: bool,
     required_any_of: Option<&BTreeSet<u16>>,
 ) -> (Vec<RawFillMeta>, HashMap<u16, &'a VectorAsset>) {
@@ -4331,7 +4331,7 @@ fn collect_raw_fill_candidates(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     include_stroked_fills: bool,
 ) -> Vec<RawFillCandidate> {
     let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
@@ -4359,7 +4359,7 @@ pub(crate) fn mixed_raw_drawings(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> BTreeSet<u16> {
     let Some(layer) = project
         .q0rgs
@@ -4438,7 +4438,7 @@ pub(crate) fn split_mixed_raw_drawings(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let mixed = mixed_raw_drawings(project, q0rg_id, layer_id, frame);
     if mixed.is_empty() {
@@ -4453,7 +4453,7 @@ fn split_mixed_raw_drawings_with_patch(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     mixed: &BTreeSet<u16>,
     mut patch: Option<&mut crate::state::LayerPatch>,
 ) -> (Vec<u16>, usize) {
@@ -4524,7 +4524,7 @@ pub(crate) fn prepare_writable_raw_assets(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_ids: &BTreeSet<u16>,
 ) -> BTreeMap<u16, u16> {
     let mut result = BTreeMap::new();
@@ -4579,7 +4579,7 @@ fn asset_has_external_references(
     asset_id: u16,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     project.q0rgs.iter().any(|q0rg| {
         q0rg.layers.iter().any(|layer| {
@@ -4601,7 +4601,7 @@ pub(crate) fn remove_current_layer_asset_placements(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_ids: &BTreeSet<u16>,
 ) {
     if asset_ids.is_empty() {
@@ -4630,7 +4630,7 @@ fn append_raw_fill(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     color: Rgba,
     paths: Vec<VPath>,
 ) -> u16 {

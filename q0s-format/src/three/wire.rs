@@ -674,7 +674,11 @@ fn read_trs(i: &mut In<'_, '_>) -> Result<Trs, Error> {
     })
 }
 
-pub(crate) fn write_scene(out: &mut Vec<u8>, data: &Scene3dData) -> Result<(), Error> {
+pub(crate) fn write_scene(
+    out: &mut Vec<u8>,
+    data: &Scene3dData,
+    version: u16,
+) -> Result<(), Error> {
     let mut o = Out(out);
     o.u8(SCENE_LAYOUT);
     o.count_u16(data.setups.len(), "too many 3D setups")?;
@@ -683,9 +687,9 @@ pub(crate) fn write_scene(out: &mut Vec<u8>, data: &Scene3dData) -> Result<(), E
         o.bool(setup.camera.enabled);
         o.bool(setup.camera.orthographic);
         write_pose(&mut o, &setup.camera.pose);
-        o.count_u16(setup.camera.keys.len(), "too many 3D camera keys")?;
+        crate::v2::write_frame_count(o.0, setup.camera.keys.len(), version)?;
         for key in &setup.camera.keys {
-            o.u16(key.frame);
+            crate::v2::write_frame(o.0, key.frame, version)?;
             write_pose(&mut o, &key.pose);
         }
         o.count_u16(setup.lights.len(), "too many 3D lights")?;
@@ -713,9 +717,9 @@ pub(crate) fn write_scene(out: &mut Vec<u8>, data: &Scene3dData) -> Result<(), E
             o.f32(light.cone);
             o.f32(light.softness);
             o.bool(light.shadows);
-            o.count_u16(light.keys.len(), "too many 3D light keys")?;
+            crate::v2::write_frame_count(o.0, light.keys.len(), version)?;
             for key in &light.keys {
-                o.u16(key.frame);
+                crate::v2::write_frame(o.0, key.frame, version)?;
                 o.v3(key.position);
                 o.v3(key.target);
                 o.rgba(key.color);
@@ -737,7 +741,7 @@ pub(crate) fn write_scene(out: &mut Vec<u8>, data: &Scene3dData) -> Result<(), E
         write_physics(&mut o, &setup.physics)?;
         o.count_u16(setup.liquids.len(), "too many 3D liquids")?;
         for liquid in &setup.liquids {
-            write_liquid(&mut o, liquid)?;
+            write_liquid(&mut o, liquid, version)?;
         }
         o.bool(setup.fog.on);
         o.rgba(setup.fog.color);
@@ -748,9 +752,9 @@ pub(crate) fn write_scene(out: &mut Vec<u8>, data: &Scene3dData) -> Result<(), E
     for track in &data.poses {
         o.u16(track.q0rg_id);
         o.u32(track.instance_id);
-        o.count_u16(track.keys.len(), "too many 3D pose keys")?;
+        crate::v2::write_frame_count(o.0, track.keys.len(), version)?;
         for key in &track.keys {
-            o.u16(key.frame);
+            crate::v2::write_frame(o.0, key.frame, version)?;
             o.count_u16(key.bones.len(), "too many posed bones")?;
             for (node, trs) in &key.bones {
                 o.u16(*node);
@@ -812,7 +816,7 @@ fn read_physics(i: &mut In<'_, '_>) -> Result<Physics3d, Error> {
     })
 }
 
-fn write_liquid(o: &mut Out<'_>, liquid: &Liquid3d) -> Result<(), Error> {
+fn write_liquid(o: &mut Out<'_>, liquid: &Liquid3d, version: u16) -> Result<(), Error> {
     o.u16(liquid.liquid_id);
     o.string(&liquid.name)?;
     o.u16(liquid.layer_id);
@@ -825,8 +829,8 @@ fn write_liquid(o: &mut Out<'_>, liquid: &Liquid3d) -> Result<(), Error> {
     o.f32(liquid.thickness);
     o.f32(liquid.cling);
     o.bool(liquid.tank);
-    o.u16(liquid.start_frame);
-    o.count_u16(liquid.frames.len(), "too many baked liquid frames")?;
+    crate::v2::write_frame(o.0, liquid.start_frame, version)?;
+    crate::v2::write_frame_count(o.0, liquid.frames.len(), version)?;
     for frame in &liquid.frames {
         let count =
             u32::try_from(frame.len()).map_err(|_| Error::Validation("too many liquid drops"))?;
@@ -840,7 +844,7 @@ fn write_liquid(o: &mut Out<'_>, liquid: &Liquid3d) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_liquid(i: &mut In<'_, '_>) -> Result<Liquid3d, Error> {
+fn read_liquid(i: &mut In<'_, '_>, version: u16) -> Result<Liquid3d, Error> {
     let liquid_id = i.u16()?;
     let name = i.string()?;
     let layer_id = i.u16()?;
@@ -853,8 +857,8 @@ fn read_liquid(i: &mut In<'_, '_>) -> Result<Liquid3d, Error> {
     let thickness = i.f32()?;
     let cling = i.f32()?;
     let tank = i.bool()?;
-    let start_frame = i.u16()?;
-    let count = i.count_u16(4)?;
+    let start_frame = i.0.read_frame(version)?;
+    let count = i.0.read_frame_count(version, 4)?;
     let mut frames = Vec::with_capacity(count);
     for _ in 0..count {
         let drops = i.count_u32(6)?;
@@ -882,7 +886,7 @@ fn read_liquid(i: &mut In<'_, '_>) -> Result<Liquid3d, Error> {
     })
 }
 
-pub(crate) fn read_scene(c: &mut Cursor<'_>) -> Result<Scene3dData, Error> {
+pub(crate) fn read_scene(c: &mut Cursor<'_>, version: u16) -> Result<Scene3dData, Error> {
     let mut i = In(c);
     let layout = i.u8()?;
     if !(1..=SCENE_LAYOUT).contains(&layout) {
@@ -895,11 +899,11 @@ pub(crate) fn read_scene(c: &mut Cursor<'_>) -> Result<Scene3dData, Error> {
         let enabled = i.bool()?;
         let orthographic = i.bool()?;
         let pose = read_pose(&mut i)?;
-        let key_count = i.count_u16(2 + 32)?;
+        let key_count = i.0.read_frame_count(version, 2 + 32)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             keys.push(CameraKey3d {
-                frame: i.u16()?,
+                frame: i.0.read_frame(version)?,
                 pose: read_pose(&mut i)?,
             });
         }
@@ -928,11 +932,11 @@ pub(crate) fn read_scene(c: &mut Cursor<'_>) -> Result<Scene3dData, Error> {
             let cone = i.f32()?;
             let softness = i.f32()?;
             let shadows = i.bool()?;
-            let key_count = i.count_u16(2 + 24 + 4 + 8)?;
+            let key_count = i.0.read_frame_count(version, 2 + 24 + 4 + 8)?;
             let mut keys = Vec::with_capacity(key_count);
             for _ in 0..key_count {
                 keys.push(Light3dKey {
-                    frame: i.u16()?,
+                    frame: i.0.read_frame(version)?,
                     position: i.v3()?,
                     target: i.v3()?,
                     color: i.rgba()?,
@@ -971,7 +975,7 @@ pub(crate) fn read_scene(c: &mut Cursor<'_>) -> Result<Scene3dData, Error> {
             let count = i.count_u16(2 + 2 + 2 + 4 + 1 + 24 + 4 + 12 + 8 + 1 + 2 + 2)?;
             let mut liquids = Vec::with_capacity(count);
             for _ in 0..count {
-                liquids.push(read_liquid(&mut i)?);
+                liquids.push(read_liquid(&mut i, version)?);
             }
             let fog = Fog3d {
                 on: i.bool()?,
@@ -1007,10 +1011,10 @@ pub(crate) fn read_scene(c: &mut Cursor<'_>) -> Result<Scene3dData, Error> {
     for _ in 0..count {
         let q0rg_id = i.u16()?;
         let instance_id = i.u32()?;
-        let key_count = i.count_u16(4)?;
+        let key_count = i.0.read_frame_count(version, 4)?;
         let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
-            let frame = i.u16()?;
+            let frame = i.0.read_frame(version)?;
             let bone_count = i.count_u16(2 + 40)?;
             let mut bones = Vec::with_capacity(bone_count);
             for _ in 0..bone_count {
@@ -1161,9 +1165,9 @@ mod tests {
             poses: Vec::new(),
         };
         let mut out = Vec::new();
-        write_scene(&mut out, &data).unwrap();
+        write_scene(&mut out, &data, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         let mut cursor = Cursor::new(&out);
-        let back = read_scene(&mut cursor).unwrap();
+        let back = read_scene(&mut cursor, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         assert_eq!(back, data);
     }
 
@@ -1188,9 +1192,9 @@ mod tests {
             },
         ));
         let mut out = Vec::new();
-        write_scene(&mut out, &data).unwrap();
+        write_scene(&mut out, &data, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         let mut c = Cursor::new(&out);
-        let back = read_scene(&mut c).unwrap();
+        let back = read_scene(&mut c, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         c.finish().unwrap();
         assert_eq!(back, data);
     }

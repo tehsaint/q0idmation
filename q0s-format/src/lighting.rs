@@ -116,7 +116,7 @@ impl LightSetup {
     /// is gone stay dark.
     pub fn frame(
         &self,
-        frame: u16,
+        frame: u32,
         fps: u16,
         mut anchor: impl FnMut(u32) -> Option<Follow>,
     ) -> Option<FrameLighting> {
@@ -124,7 +124,7 @@ impl LightSetup {
             return None;
         }
         let shade = mix_rgb([1.0; 3], unit_rgb(self.ambient), self.darkness);
-        let time = f32::from(frame) / f32::from(fps.max(1));
+        let time = (frame as f32) / f32::from(fps.max(1));
         let lights = self
             .lights
             .iter()
@@ -209,7 +209,7 @@ pub struct Light {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LightKey {
-    pub frame: u16,
+    pub frame: u32,
     pub position: [f32; 2],
     pub color: Rgba,
     pub intensity: f32,
@@ -246,12 +246,12 @@ impl Light {
     }
 
     /// The key on `frame`, if any.
-    pub fn key_at(&self, frame: u16) -> Option<&LightKey> {
+    pub fn key_at(&self, frame: u32) -> Option<&LightKey> {
         self.keys.iter().find(|key| key.frame == frame)
     }
 
     /// Keys this light's current values on `frame`, replacing a key there.
-    pub fn set_key(&mut self, frame: u16) {
+    pub fn set_key(&mut self, frame: u32) {
         let key = LightKey {
             frame,
             position: self.position,
@@ -268,7 +268,7 @@ impl Light {
 
     /// The animated values on `frame`: eased between the keys around it,
     /// held before the first and after the last.
-    pub fn animated(&self, frame: u16) -> LightKey {
+    pub fn animated(&self, frame: u32) -> LightKey {
         let own = LightKey {
             frame,
             position: self.position,
@@ -288,7 +288,7 @@ impl Light {
         }
         let next = self.keys.partition_point(|key| key.frame <= frame);
         let (a, b) = (self.keys[next - 1], self.keys[next]);
-        let t = f32::from(frame - a.frame) / f32::from((b.frame - a.frame).max(1));
+        let t = ((frame - a.frame) as f32) / ((b.frame - a.frame).max(1) as f32);
         let t = t * t * (3.0 - 2.0 * t);
         let mix = |x: f32, y: f32| x + (y - x) * t;
         let channel =
@@ -314,7 +314,7 @@ impl Light {
     /// How it shines on `frame`, `time` seconds into the movie, riding
     /// along with a followed object at `origin`: its offset and aim turn
     /// with the object.
-    fn lit(&self, frame: u16, time: f32, origin: Follow) -> LitLight {
+    fn lit(&self, frame: u32, time: f32, origin: Follow) -> LitLight {
         let values = self.animated(frame);
         let waver = if self.flicker > 0.0 {
             1.0 - self.flicker * flicker_noise(self.light_id, time * self.flicker_speed)
@@ -497,7 +497,7 @@ fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-pub(crate) fn write(out: &mut Vec<u8>, data: &LightingData) -> Result<(), Error> {
+pub(crate) fn write(out: &mut Vec<u8>, data: &LightingData, version: u16) -> Result<(), Error> {
     out.push(LAYOUT_VERSION);
     let count = u16::try_from(data.setups.len())
         .map_err(|_| Error::Overflow("lighting setup count exceeds u16"))?;
@@ -556,11 +556,9 @@ pub(crate) fn write(out: &mut Vec<u8>, data: &LightingData) -> Result<(), Error>
                     light.flicker_speed,
                 ],
             );
-            let keys = u16::try_from(light.keys.len())
-                .map_err(|_| Error::Overflow("light key count exceeds u16"))?;
-            out.extend_from_slice(&keys.to_le_bytes());
+            crate::v2::write_frame_count(out, light.keys.len(), version)?;
             for key in &light.keys {
-                out.extend_from_slice(&key.frame.to_le_bytes());
+                crate::v2::write_frame(out, key.frame, version)?;
                 f32s(out, &key.position);
                 rgba(out, key.color);
                 f32s(out, &[key.intensity, key.radius, key.direction]);
@@ -570,7 +568,7 @@ pub(crate) fn write(out: &mut Vec<u8>, data: &LightingData) -> Result<(), Error>
     Ok(())
 }
 
-pub(crate) fn read(c: &mut Cursor<'_>) -> Result<LightingData, Error> {
+pub(crate) fn read(c: &mut Cursor<'_>, version: u16) -> Result<LightingData, Error> {
     if c.read_u8()? != LAYOUT_VERSION {
         return Err(Error::Validation("unknown lighting layout"));
     }
@@ -616,9 +614,9 @@ pub(crate) fn read(c: &mut Cursor<'_>) -> Result<LightingData, Error> {
             light.glow = c.read_f32()?;
             light.flicker = c.read_f32()?;
             light.flicker_speed = c.read_f32()?;
-            for _ in 0..c.read_u16()? {
+            for _ in 0..c.read_frame_count(version, 2 + 8 + 4 + 4 + 4)? {
                 light.keys.push(LightKey {
-                    frame: c.read_u16()?,
+                    frame: c.read_frame(version)?,
                     position: [c.read_f32()?, c.read_f32()?],
                     color: rgba(c)?,
                     intensity: c.read_f32()?,
@@ -821,9 +819,12 @@ mod tests {
         light.set_key(4);
         setup.lights.push(light);
         let mut bytes = Vec::new();
-        write(&mut bytes, &data).unwrap();
+        write(&mut bytes, &data, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         let mut cursor = Cursor::new(&bytes);
-        assert_eq!(read(&mut cursor).unwrap(), data);
+        assert_eq!(
+            read(&mut cursor, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap(),
+            data
+        );
         assert_eq!(cursor.remaining(), 0);
     }
 }

@@ -134,13 +134,13 @@ pub struct RuntimeSceneState {
 /// Two copies of a q0rg therefore have independent animation and transforms.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RuntimeChildState {
-    pub frame: u16,
+    pub frame: u32,
     pub scene: RuntimeSceneState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PlaybackRequest {
-    pub frame: Option<u16>,
+    pub frame: Option<u32>,
     pub playing: Option<bool>,
 }
 
@@ -149,7 +149,7 @@ impl RuntimeSceneState {
         Self::default()
     }
 
-    pub fn child_context(&self, key: InstanceKey, fallback_frame: u16) -> (u16, &Self) {
+    pub fn child_context(&self, key: InstanceKey, fallback_frame: u32) -> (u32, &Self) {
         self.children
             .get(&key)
             .map_or((fallback_frame, self), |child| (child.frame, &child.scene))

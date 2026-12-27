@@ -2,7 +2,7 @@
 use q0s_format::v2::*;
 use std::path::PathBuf;
 
-fn project(frames: u16) -> ProjectV2 {
+fn project(frames: u32) -> ProjectV2 {
     ProjectV2 {
         meta: ProjectMeta {
             name: "browser fixture".into(),
@@ -173,7 +173,7 @@ fn main() {
         let pixels = q0s_format::raster::rasterize_q0rg_frame_with_runtime_state(
             project,
             project.meta.entry_q0rg_id,
-            frame as u16,
+            frame as u32,
             320,
             200,
             1,

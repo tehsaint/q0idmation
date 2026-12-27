@@ -61,7 +61,7 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let output = PathBuf::from(&args[1]);
     let source = PathBuf::from(&args[2]);
-    let frame = args.get(3).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let frame = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let width = args
         .get(4)
         .and_then(|s| s.parse::<f32>().ok())

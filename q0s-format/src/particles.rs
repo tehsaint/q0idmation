@@ -227,9 +227,9 @@ pub struct ParticleEmitter {
     /// How q0lang calls it.
     pub name: String,
     /// It emits from this frame...
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// ...and the bake ends on this one.
-    pub end_frame: u16,
+    pub end_frame: u32,
 
     // Where particles come from.
     pub shape: EmitterShape,
@@ -442,7 +442,7 @@ impl ParticleEmitter {
     }
 }
 
-pub(crate) fn write(out: &mut Vec<u8>, data: &ParticleData) -> Result<(), Error> {
+pub(crate) fn write(out: &mut Vec<u8>, data: &ParticleData, version: u16) -> Result<(), Error> {
     let count = u16::try_from(data.emitters.len())
         .ok()
         .filter(|count| *count != LAYOUT_MARK)
@@ -451,12 +451,12 @@ pub(crate) fn write(out: &mut Vec<u8>, data: &ParticleData) -> Result<(), Error>
     out.push(LAYOUT_VERSION);
     out.extend_from_slice(&count.to_le_bytes());
     for emitter in &data.emitters {
-        write_emitter(out, emitter)?;
+        write_emitter(out, emitter, version)?;
     }
     Ok(())
 }
 
-fn write_emitter(out: &mut Vec<u8>, emitter: &ParticleEmitter) -> Result<(), Error> {
+fn write_emitter(out: &mut Vec<u8>, emitter: &ParticleEmitter, version: u16) -> Result<(), Error> {
     let f32s = |out: &mut Vec<u8>, values: &[f32]| {
         for value in values {
             out.extend_from_slice(&value.to_le_bytes());
@@ -471,8 +471,8 @@ fn write_emitter(out: &mut Vec<u8>, emitter: &ParticleEmitter) -> Result<(), Err
     out.extend_from_slice(&emitter.q0rg_id.to_le_bytes());
     out.extend_from_slice(&emitter.emitter_id.to_le_bytes());
     write_string_u16(out, &emitter.name)?;
-    out.extend_from_slice(&emitter.start_frame.to_le_bytes());
-    out.extend_from_slice(&emitter.end_frame.to_le_bytes());
+    crate::v2::write_frame(out, emitter.start_frame, version)?;
+    crate::v2::write_frame(out, emitter.end_frame, version)?;
 
     out.push(emitter.shape.code());
     f32s(
@@ -554,7 +554,7 @@ fn write_emitter(out: &mut Vec<u8>, emitter: &ParticleEmitter) -> Result<(), Err
     Ok(())
 }
 
-pub(crate) fn read(c: &mut Cursor<'_>) -> Result<ParticleData, Error> {
+pub(crate) fn read(c: &mut Cursor<'_>, version: u16) -> Result<ParticleData, Error> {
     let mut data = ParticleData::default();
     let first = c.read_u16()?;
     if first == LAYOUT_MARK {
@@ -562,7 +562,7 @@ pub(crate) fn read(c: &mut Cursor<'_>) -> Result<ParticleData, Error> {
             return Err(Error::Validation("unknown particle layout"));
         }
         for _ in 0..c.read_u16()? {
-            data.emitters.push(read_emitter(c)?);
+            data.emitters.push(read_emitter(c, version)?);
         }
     } else {
         for _ in 0..first {
@@ -573,7 +573,7 @@ pub(crate) fn read(c: &mut Cursor<'_>) -> Result<ParticleData, Error> {
     Ok(data)
 }
 
-fn read_emitter(c: &mut Cursor<'_>) -> Result<ParticleEmitter, Error> {
+fn read_emitter(c: &mut Cursor<'_>, version: u16) -> Result<ParticleEmitter, Error> {
     let varied = |c: &mut Cursor<'_>| -> Result<Varied, Error> {
         Ok(Varied::new(c.read_f32()?, c.read_f32()?))
     };
@@ -582,8 +582,8 @@ fn read_emitter(c: &mut Cursor<'_>) -> Result<ParticleEmitter, Error> {
     let emitter_id = c.read_u16()?;
     let mut emitter = ParticleEmitter::new(q0rg_id, emitter_id, [0.0, 0.0]);
     emitter.name = c.read_string_u16()?;
-    emitter.start_frame = c.read_u16()?;
-    emitter.end_frame = c.read_u16()?;
+    emitter.start_frame = c.read_frame(version)?;
+    emitter.end_frame = c.read_frame(version)?;
 
     emitter.shape = EmitterShape::from_code(c.read_u8()?)
         .ok_or(Error::Validation("unknown particle emitter shape"))?;
@@ -657,8 +657,8 @@ fn read_first_layout(c: &mut Cursor<'_>) -> Result<ParticleEmitter, Error> {
     let emitter_id = c.read_u16()?;
     let mut emitter = ParticleEmitter::new(q0rg_id, emitter_id, [0.0, 0.0]);
     emitter.name = c.read_string_u16()?;
-    emitter.start_frame = c.read_u16()?;
-    emitter.end_frame = c.read_u16()?;
+    emitter.start_frame = u32::from(c.read_u16()?);
+    emitter.end_frame = u32::from(c.read_u16()?);
     emitter.shape = EmitterShape::from_code(c.read_u8()?)
         .filter(|shape| *shape != EmitterShape::Ring)
         .ok_or(Error::Validation("unknown particle emitter shape"))?;
@@ -763,9 +763,12 @@ mod tests {
             emitters: vec![emitter],
         };
         let mut bytes = Vec::new();
-        write(&mut bytes, &data).unwrap();
+        write(&mut bytes, &data, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         let mut cursor = Cursor::new(&bytes);
-        assert_eq!(read(&mut cursor).unwrap(), data);
+        assert_eq!(
+            read(&mut cursor, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap(),
+            data
+        );
         assert_eq!(cursor.remaining(), 0);
     }
 
@@ -804,7 +807,7 @@ mod tests {
         bytes.extend_from_slice(&6u16.to_le_bytes());
 
         let mut cursor = Cursor::new(&bytes);
-        let data = read(&mut cursor).unwrap();
+        let data = read(&mut cursor, crate::v2::Q1S_VERSION_LONG_SCRIPTS).unwrap();
         assert_eq!(cursor.remaining(), 0);
         let emitter = &data.emitters[0];
         assert_eq!(emitter.name, "torch");

@@ -20,7 +20,7 @@ use super::effects;
 
 struct PlacementEdit {
     reference: PlacementRef,
-    current_frame: u16,
+    current_frame: u32,
     active: ActivePlacementState,
     transform: Transform2D,
     rig_bound: bool,

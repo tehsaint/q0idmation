@@ -467,7 +467,7 @@ pub fn pose_model(
     space: &Space3d,
     elapsed_frames: f32,
     fps: u16,
-    pose: Option<(&PoseTrack, u16)>,
+    pose: Option<(&PoseTrack, u32)>,
 ) -> Vec<Mat4> {
     let clip = (space.clip != super::scene::NO_CLIP)
         .then_some(usize::from(space.clip))

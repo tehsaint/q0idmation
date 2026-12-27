@@ -39,7 +39,7 @@ const MAX_PREVIEW_FRAME_SCRIPT_TRANSITIONS: usize = 64;
 pub(crate) fn place_new_objects_under_parents(
     project: &mut ProjectV2,
     current_q0rg: u16,
-    current_frame: u16,
+    current_frame: u32,
 ) -> bool {
     if project.runtime.layer_parents.is_empty() {
         return false;
@@ -122,7 +122,7 @@ pub(crate) fn remapped_keyframe_placement_index_from_layers(
     before_layer: &Layer,
     after_layer: &Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> usize {
     let Some(source) = before_layer.placements.get(placement_idx) else {
         return placement_idx;
@@ -180,7 +180,7 @@ pub(crate) fn remapped_keyframe_placement_index(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> usize {
     let Some(before_layer) = before
         .q0rgs
@@ -283,7 +283,7 @@ fn remap_tool_state_after_keyframes_with<'a>(
     after: &ProjectV2,
     state: &mut crate::state::ToolState,
     q0rg_id: u16,
-    frame_by_layer: &std::collections::BTreeMap<u16, u16>,
+    frame_by_layer: &std::collections::BTreeMap<u16, u32>,
 ) {
     use crate::state::ToolState;
     let after_q0rg = after.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
@@ -365,7 +365,7 @@ fn remap_selection_after_keyframes_with<'a>(
     selection: &mut Selection,
     pivot: &mut Option<crate::state::TransformPivot>,
     q0rg_id: u16,
-    frame_by_layer: &std::collections::BTreeMap<u16, u16>,
+    frame_by_layer: &std::collections::BTreeMap<u16, u32>,
 ) {
     let previous_selection = selection.clone();
     let after_q0rg = after.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
@@ -458,7 +458,7 @@ pub(crate) fn remap_selection_after_keyframes(
     selection: &mut Selection,
     pivot: &mut Option<crate::state::TransformPivot>,
     q0rg_id: u16,
-    frame_by_layer: &std::collections::BTreeMap<u16, u16>,
+    frame_by_layer: &std::collections::BTreeMap<u16, u32>,
 ) {
     let before_q0rg = before.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
     remap_selection_after_keyframes_with(
@@ -522,7 +522,7 @@ pub struct EditorApp {
     pending_q0rg_delete: Option<(u16, usize)>,
     pending_library_items_delete: Option<(Vec<LibraryItem>, usize)>,
     pending_layer_delete: Option<(u16, u16, usize, usize)>,
-    pending_frame_truncate: Option<(u16, u16, usize, usize, usize, usize)>,
+    pending_frame_truncate: Option<(u16, u32, usize, usize, usize, usize)>,
     pending_q0rg_replacement: Option<ReplaceQ0rgDialog>,
     pending_video_import: Option<VideoImportDialog>,
     media_import_job: Option<MediaImportJob>,
@@ -835,7 +835,7 @@ struct ReplaceQ0rgTarget {
     placement_idx: usize,
     instance_id: u32,
     source_q0rg_id: u16,
-    frame: u16,
+    frame: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -848,7 +848,7 @@ struct ReplaceQ0rgDialog {
     source_q0rg_id: Option<u16>,
     source_q0rg_name: String,
     source_folder: Option<String>,
-    frame: u16,
+    frame: u32,
     search: String,
     scroll_to_source: bool,
     candidate_revision: u64,
@@ -874,7 +874,7 @@ struct ProjectWorkspace {
     pending_q0rg_delete: Option<(u16, usize)>,
     pending_library_items_delete: Option<(Vec<LibraryItem>, usize)>,
     pending_layer_delete: Option<(u16, u16, usize, usize)>,
-    pending_frame_truncate: Option<(u16, u16, usize, usize, usize, usize)>,
+    pending_frame_truncate: Option<(u16, u32, usize, usize, usize, usize)>,
     media_import_job: Option<MediaImportJob>,
 }
 
@@ -948,7 +948,7 @@ pub struct NewProjectSpec {
     pub width: u16,
     pub height: u16,
     pub fps: u16,
-    pub frame_count: u16,
+    pub frame_count: u32,
     /// The stage's colour.
     pub background: q0s_format::v2::Rgba,
 }
@@ -1112,9 +1112,9 @@ pub enum Action {
     MoveLayer(u16, u16, i8),
     DropLayer(u16, u16, LayerDropTarget),
     DropLayers(u16, Vec<u16>, LayerDropTarget),
-    MoveTimelineFrames(TimelineSelection, u16, u16),
-    MoveRigTimelineKey(TimelineRigKeySelection, u16),
-    MoveCameraFrames(CameraTimelineSelection, u16),
+    MoveTimelineFrames(TimelineSelection, u16, u32),
+    MoveRigTimelineKey(TimelineRigKeySelection, u32),
+    MoveCameraFrames(CameraTimelineSelection, u32),
     IndentLayer(u16, u16),
     OutdentLayer(u16, u16),
     ToggleLayerFolder(u16, u16),
@@ -1155,7 +1155,7 @@ pub enum Action {
     RenameLibraryFolder(String, String),
     DeleteLibraryFolder(String),
     MoveLibraryItemToFolder(LibraryItem, Option<String>),
-    SetQ0rgFrameCount(u16, u16),
+    SetQ0rgFrameCount(u16, u32),
     DeleteSelection,
     /// Select All, over what it was worked out to mean when asked for.
     SelectAll(crate::select_all::Scope),
@@ -1173,12 +1173,12 @@ pub enum Action {
     StrokesToOwnLayer,
     PlaceQ0rgInstance(u16),
     PlaceLibraryItemAt(LibraryItem, q0s_format::v2::Vec2),
-    PlaceLibraryItemOnTimeline(LibraryItem, u16, u16),
+    PlaceLibraryItemOnTimeline(LibraryItem, u16, u32),
     PlaceLibraryDragAt(LibraryDragPayload, q0s_format::v2::Vec2),
-    PlaceLibraryDragOnTimeline(LibraryDragPayload, u16, u16),
+    PlaceLibraryDragOnTimeline(LibraryDragPayload, u16, u32),
     /// Move or trim sound clip `clip_idx`: onto layer, from start frame to
     /// end frame (exclusive).
-    EditAudioClip(usize, u16, u16, u16),
+    EditAudioClip(usize, u16, u32, u32),
     EnterQ0rg(u16),
     EnterQ0rgInPlace {
         q0rg_id: u16,
@@ -1247,9 +1247,9 @@ pub enum Action {
     /// currently-selected one when `None`.
     OpenQ0langEditor(Option<u16>),
     CloseQ0langEditor,
-    OpenFrameScriptEditor(u16, u16, u16),
-    DeleteFrameScript(u16, u16, u16),
-    SetFrameLabel(u16, u16, Option<String>),
+    OpenFrameScriptEditor(u16, u16, u32),
+    DeleteFrameScript(u16, u16, u32),
+    SetFrameLabel(u16, u32, Option<String>),
     AddProjectDependency(PathBuf, Option<u16>),
     RenameProjectDependency(u16, String),
     ReparentProjectDependency(u16, Option<u16>),
@@ -2512,7 +2512,7 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn project_library_preview_frame(&self, tab_id: u64, q0rg_id: u16) -> u16 {
+    pub(crate) fn project_library_preview_frame(&self, tab_id: u64, q0rg_id: u16) -> u32 {
         if self.active_document_tab == Some(tab_id) && self.project_active {
             return if self.session.current_q0rg_id == q0rg_id {
                 self.session.current_frame
@@ -4522,7 +4522,7 @@ impl EditorApp {
             Action::NextFrame => {
                 self.go_to_frame(self.session.current_frame.saturating_add(1));
             }
-            Action::LastFrame => self.go_to_frame(u16::MAX),
+            Action::LastFrame => self.go_to_frame(u32::MAX),
             Action::InsertFrame => {
                 if self.camera_track_is_selected() {
                     self.insert_camera_frame_smart();
@@ -4564,7 +4564,7 @@ impl EditorApp {
                         self.session.pending_timeline_frame = None;
                         self.session.status = format!(
                             "inserted rig key at frame {} without changing artwork keys",
-                            u32::from(selection.frame) + 1
+                            selection.frame + 1
                         );
                     } else {
                         self.session.status = "no rig values are bound to this layer".to_string();
@@ -4954,8 +4954,7 @@ impl EditorApp {
                     self.session.current_layer_id = selection.layer_id;
                     self.session.current_frame = target_frame;
                     self.session.pending_timeline_frame = None;
-                    self.session.status =
-                        format!("moved rig key to frame {}", u32::from(target_frame) + 1);
+                    self.session.status = format!("moved rig key to frame {}", target_frame + 1);
                 } else {
                     self.session.status =
                         "could not move rig key; destination already has a key".to_string();
@@ -5927,10 +5926,8 @@ impl EditorApp {
                     ) {
                         self.history.snapshot_with_session(&before, &self.session);
                         self.state.mark_dirty();
-                        self.session.status = format!(
-                            "deleted rig key at frame {}",
-                            u32::from(selection.frame) + 1
-                        );
+                        self.session.status =
+                            format!("deleted rig key at frame {}", selection.frame + 1);
                     } else {
                         self.session.status = "no rig key at the selected frame".to_string();
                     }
@@ -6437,10 +6434,11 @@ impl EditorApp {
                             return;
                         }
                         let target_frame = self.session.timeline_frame();
-                        let sparse_clipboard = frames
-                            .rows
-                            .iter()
-                            .any(|row| row.selected_frames.len() != usize::from(frames.width));
+                        let sparse_clipboard = frames.rows.iter().any(|row| {
+                            row.selected_frames
+                                .as_ref()
+                                .is_some_and(|offsets| offsets.len() != frames.width as usize)
+                        });
                         let before = self.state.project.clone();
                         let mut candidate = before.clone();
                         if let Some(selection) = crate::timeline_edit::paste_frames(
@@ -6773,7 +6771,7 @@ impl EditorApp {
                     .snapshot_with_session(&self.state.project, &self.session);
                 if let Some(label) = label {
                     self.state.project.runtime.frame_labels.insert(key, label);
-                    self.session.status = format!("frame {} label saved", u32::from(frame) + 1);
+                    self.session.status = format!("frame {} label saved", frame + 1);
                 } else {
                     self.state.project.runtime.frame_labels.remove(&key);
                     self.session.status = "frame label removed".to_string();
@@ -6955,7 +6953,7 @@ impl EditorApp {
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let mut counts = std::collections::HashMap::<u16, usize>::new();
+                let mut counts = std::collections::HashMap::<u32, usize>::new();
                 let mut depth_count = 0usize;
                 for placement in &source.placements {
                     let count = counts.entry(placement.frame).or_default();
@@ -7061,7 +7059,7 @@ impl EditorApp {
         }
 
         let mut placements_by_depth = vec![Vec::<Placement>::new(); groups.len()];
-        let mut depth_by_frame = std::collections::HashMap::<u16, usize>::new();
+        let mut depth_by_frame = std::collections::HashMap::<u32, usize>::new();
         for placement in &source.placements {
             let depth = depth_by_frame.entry(placement.frame).or_default();
             placements_by_depth[group_by_depth[*depth]].push(placement.clone());
@@ -7265,7 +7263,7 @@ impl EditorApp {
             return;
         }
 
-        let extra_frames = match u16::try_from(placements.len().saturating_sub(1)) {
+        let extra_frames = match u32::try_from(placements.len().saturating_sub(1)) {
             Ok(extra) => extra,
             Err(_) => {
                 self.session.status = "too many selected objects to spread across keyframes".into();
@@ -7342,7 +7340,7 @@ impl EditorApp {
             .retain(|placement| placement.frame != frame);
         let mut first_placement_idx = layer.placements.len();
         for (offset, (selected_depth, placement)) in placements.drain(..).enumerate() {
-            let keyframe = frame + offset as u16;
+            let keyframe = frame + offset as u32;
             layer.ensure_explicit_keyframe(keyframe);
             // Unselected objects remain on every generated key, in their
             // original depth order relative to that key's selected object.
@@ -8785,7 +8783,7 @@ impl EditorApp {
                 .count()
     }
 
-    fn request_frame_count_change(&mut self, q0rg_id: u16, requested: u16) {
+    fn request_frame_count_change(&mut self, q0rg_id: u16, requested: u32) {
         let requested = requested.max(1);
         let Some(q0rg) = self
             .state
@@ -8895,7 +8893,7 @@ impl EditorApp {
         self.apply_frame_count(q0rg_id, requested);
     }
 
-    fn apply_frame_count(&mut self, q0rg_id: u16, frame_count: u16) {
+    fn apply_frame_count(&mut self, q0rg_id: u16, frame_count: u32) {
         self.history
             .snapshot_with_session(&self.state.project, &self.session);
         let frame_count = frame_count.max(1);
@@ -9302,13 +9300,13 @@ impl EditorApp {
         };
     }
 
-    pub(crate) fn q0rgify_timeline_target(&self) -> Option<(Vec<u16>, u16, u16)> {
+    pub(crate) fn q0rgify_timeline_target(&self) -> Option<(Vec<u16>, u32, u32)> {
         let project = &self.state.project;
         let q0rg_id = self.session.current_q0rg_id;
         let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
         let max_frame = q0rg.frame_count.saturating_sub(1);
 
-        let (selected_set, first_frame, last_frame): (std::collections::HashSet<u16>, u16, u16) =
+        let (selected_set, first_frame, last_frame): (std::collections::HashSet<u16>, u32, u32) =
             if let Some(layer_sel) = self.session.timeline_layer_selection {
                 let ids = crate::timeline_edit::selected_layer_ids(project, q0rg_id, layer_sel)?;
                 let non_folder: std::collections::HashSet<u16> = ids
@@ -9344,8 +9342,8 @@ impl EditorApp {
                     return None;
                 }
                 let mut set = std::collections::HashSet::new();
-                let mut first = u16::MAX;
-                let mut last = 0_u16;
+                let mut first = u32::MAX;
+                let mut last = 0_u32;
                 for &(layer_id, frame) in cells {
                     if !project.layer_is_folder(q0rg_id, layer_id) {
                         set.insert(layer_id);
@@ -11334,7 +11332,7 @@ impl EditorApp {
         &mut self,
         payload: LibraryDragPayload,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
     ) {
         self.with_external_library_import(payload, |app, item| {
             app.place_library_item_on_timeline(item, layer_id, frame);
@@ -11345,7 +11343,7 @@ impl EditorApp {
         &mut self,
         item: LibraryItem,
         target_layer_id: u16,
-        frame: u16,
+        frame: u32,
     ) {
         let q0rg_id = self.session.current_q0rg_id;
         // A sound finds a layer of its own when this one cannot take it.
@@ -11478,11 +11476,11 @@ impl EditorApp {
             .div_ceil(u64::from(media_spec.fps.max(1)))
             .max(1);
         let end_exclusive = u64::from(frame).saturating_add(duration_frames);
-        if end_exclusive > u64::from(u16::MAX) {
+        if end_exclusive > u64::from(u32::MAX) {
             self.session.status = "video is too long for this timeline".to_string();
             return;
         }
-        let end_exclusive = end_exclusive as u16;
+        let end_exclusive = end_exclusive as u32;
         let old_frame_count = self.state.project.q0rgs[q0rg_index].frame_count;
         let new_frame_count = old_frame_count.max(end_exclusive);
         let target_index = self.state.project.q0rgs[q0rg_index]
@@ -11606,7 +11604,7 @@ impl EditorApp {
     /// (exclusive), or trim it there: a new length keeps the sound where it
     /// was on the timeline and plays less or more of it without forcing the
     /// timeline to grow.
-    pub(crate) fn edit_audio_clip(&mut self, clip_idx: usize, layer_id: u16, start: u16, end: u16) {
+    pub(crate) fn edit_audio_clip(&mut self, clip_idx: usize, layer_id: u16, start: u32, end: u32) {
         let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
             return;
         };
@@ -11641,7 +11639,7 @@ impl EditorApp {
         let project = &self.state.project;
         let fps = u64::from(project.meta.fps.max(1));
         let rate = u64::from(crate::audio::EDITOR_AUDIO_SAMPLE_RATE);
-        let samples = |frames: u16| u64::from(frames) * rate / fps;
+        let samples = |frames: u32| u64::from(frames) * rate / fps;
         let mut edited = clip;
         edited.layer_id = layer_id;
         edited.start_frame = start;
@@ -11962,7 +11960,7 @@ impl EditorApp {
             return;
         };
         let local_transform = q0s_format::rig::rig_for_q0rg(&self.state.project, parent_q0rg_id)
-            .map(|rig| q0s_format::rig::evaluate_rig(rig, f32::from(parent_frame), &[]))
+            .map(|rig| q0s_format::rig::evaluate_rig(rig, parent_frame as f32, &[]))
             .and_then(|pose| pose.binding_transform(instance_id))
             .unwrap_or(fallback_transform);
         let parent_to_stage = self
@@ -11994,7 +11992,7 @@ impl EditorApp {
         &mut self,
         child_id: u16,
         context: Option<EditInPlaceContext>,
-        initial_frame: u16,
+        initial_frame: u32,
     ) {
         if child_id == self.session.current_q0rg_id {
             return;
@@ -12184,149 +12182,107 @@ impl EditorApp {
     /// Delete the selected timeline cells without removing time itself.
     /// Each selected cell becomes a real blank keyframe, so deleting a held
     /// frame also stops the previous keyframe from leaking through it.
-    fn delete_timeline_selection(&mut self) -> Option<(usize, usize, bool)> {
+    fn delete_timeline_selection(&mut self) -> Option<(u64, usize, bool)> {
         if let Some((q0rg_id, cells)) = self.session.timeline_cell_selection.clone() {
-            return self.delete_timeline_cell_selection(q0rg_id, cells);
+            return self
+                .delete_timeline_cell_selection(q0rg_id, cells)
+                .map(|(count, removed, changed)| (count as u64, removed, changed));
         }
-        let selection = self.session.timeline_selection?;
+        self.clear_timeline_range(self.session.timeline_selection?, false)
+    }
+
+    fn clear_timeline_range(
+        &mut self,
+        selection: TimelineSelection,
+        stop_audio_at_key: bool,
+    ) -> Option<(u64, usize, bool)> {
         if self.timeline_selection_touches_locked_layer(selection) {
             self.session.status = ROOM_READ_ONLY.to_string();
             return None;
         }
         let q0rg_id = self.session.current_q0rg_id;
-        let q0rg = self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
-        if q0rg.frame_count == 0 {
-            return Some((0, 0, false));
-        }
-
-        let anchor_layer = q0rg
-            .layers
-            .iter()
-            .position(|layer| layer.layer_id == selection.anchor_layer_id)?;
-        let focus_layer = q0rg
-            .layers
-            .iter()
-            .position(|layer| layer.layer_id == selection.focus_layer_id)?;
-        let first_layer = anchor_layer.min(focus_layer);
-        let last_layer = anchor_layer.max(focus_layer);
-        let first_frame = selection
-            .anchor_frame
-            .min(selection.focus_frame)
-            .min(q0rg.frame_count - 1);
-        let last_frame = selection
-            .anchor_frame
-            .max(selection.focus_frame)
-            .min(q0rg.frame_count - 1);
-        let editable_layer_ids: Vec<u16> = q0rg.layers[first_layer..=last_layer]
-            .iter()
-            .filter(|layer| !self.state.project.layer_is_folder(q0rg_id, layer.layer_id))
-            .map(|layer| layer.layer_id)
-            .collect();
-        let cell_count = editable_layer_ids.len() * usize::from(last_frame - first_frame + 1);
-        let mut audio_cells = std::collections::HashSet::new();
-        let mut audio_clips_to_remove = std::collections::HashSet::new();
-        for clip in &self.state.project.audio_clips {
-            if clip.q0rg_id != q0rg_id || !editable_layer_ids.contains(&clip.layer_id) {
-                continue;
-            }
-            let Some(clip_end) = q0s_format::v2::audio_clip_end_frame(&self.state.project, *clip)
-            else {
-                continue;
-            };
-            let overlap_start = clip.start_frame.max(first_frame);
-            let overlap_end = clip_end.min(last_frame.saturating_add(1));
-            if overlap_start < overlap_end {
-                audio_clips_to_remove.insert((
-                    clip.q0rg_id,
-                    clip.layer_id,
-                    clip.start_frame,
-                    clip.asset_id,
-                ));
-            }
-            for frame in overlap_start..overlap_end {
-                audio_cells.insert((clip.layer_id, frame));
-            }
-        }
-        let audio_selection = !audio_cells.is_empty();
-        if editable_layer_ids.is_empty() {
+        let project = &self.state.project;
+        let Some((layer_ids, first, last)) =
+            crate::timeline_edit::selected_frame_bounds(project, q0rg_id, selection)
+        else {
             self.session.selection = Selection::None;
             self.session.timeline_selection = None;
             return Some((0, 0, false));
+        };
+        let cell_count = layer_ids.len() as u64 * u64::from(last - first + 1);
+        let mut audio_by_layer = layer_ids
+            .into_iter()
+            .map(|id| (id, Vec::new()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut clips = std::collections::HashMap::new();
+        for (index, clip) in project.audio_clips.iter().enumerate() {
+            if clip.q0rg_id != q0rg_id {
+                continue;
+            }
+            let Some(spans) = audio_by_layer.get_mut(&clip.layer_id) else {
+                continue;
+            };
+            let Some(end) = q0s_format::v2::audio_clip_end_frame(project, *clip) else {
+                continue;
+            };
+            let overlap = (clip.start_frame.max(first), end.min(last + 1));
+            if overlap.0 < overlap.1 {
+                clips.insert(index, overlap.0);
+                if !stop_audio_at_key {
+                    spans.push(overlap);
+                }
+            }
         }
 
-        let needs_change = audio_selection
-            || editable_layer_ids.iter().any(|layer_id| {
-                let layer = q0rg
-                    .layers
-                    .iter()
-                    .find(|layer| layer.layer_id == *layer_id)
-                    .expect("selected editable layer still exists");
-                (first_frame..=last_frame).any(|frame| !layer.is_blank_keyframe(frame))
-                    || layer.placements.iter().any(|placement| {
-                        placement
-                            .tween
+        let stage = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
+        let mut blank_layers = Vec::new();
+        for (index, layer) in stage.layers.iter().enumerate() {
+            let Some(spans) = audio_by_layer.get_mut(&layer.layer_id) else {
+                continue;
+            };
+            let keys =
+                crate::timeline_edit::blank_frame_markers(layer, first, last, cell_count, spans);
+            if keys != layer.explicit_keyframes
+                || layer.placements.iter().any(|p| {
+                    (first..=last).contains(&p.frame)
+                        || p.tween
                             .to_frame()
-                            .is_some_and(|to_frame| (first_frame..=last_frame).contains(&to_frame))
-                    })
-            });
-        if !needs_change {
+                            .is_some_and(|f| (first..=last).contains(&f))
+                })
+            {
+                blank_layers.push((index, keys));
+            }
+        }
+        if clips.is_empty() && blank_layers.is_empty() {
             self.session.selection = Selection::None;
             return Some((cell_count, 0, false));
         }
-
-        self.history
-            .snapshot_with_session(&self.state.project, &self.session);
-        let before_audio = self.state.project.audio_clips.len();
-        self.state.project.audio_clips.retain(|clip| {
-            !audio_clips_to_remove.contains(&(
-                clip.q0rg_id,
-                clip.layer_id,
-                clip.start_frame,
-                clip.asset_id,
-            ))
+        self.history.snapshot_with_session(project, &self.session);
+        let project = &mut self.state.project;
+        let mut removed_items = clips.len();
+        // Delete removes the whole clip. F7 stops it at the first selected
+        // frame. Compact the track in one pass even for many short clips.
+        let mut index = 0;
+        project.audio_clips.retain_mut(|clip| {
+            let overlap = clips.get(&index);
+            index += 1;
+            let Some(&start) = overlap else { return true };
+            if stop_audio_at_key && start > clip.start_frame {
+                clip.duration_frames = Some(start - clip.start_frame);
+                true
+            } else {
+                false
+            }
         });
-        let removed_audio = before_audio - self.state.project.audio_clips.len();
-        let q0rg = self
-            .state
-            .project
-            .q0rgs
-            .iter_mut()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-            .expect("selected q0rg disappeared during timeline delete");
-        let mut removed_items = removed_audio;
-        for layer_id in editable_layer_ids {
-            let layer = q0rg
-                .layers
-                .iter_mut()
-                .find(|layer| layer.layer_id == layer_id)
-                .expect("selected editable layer disappeared during timeline delete");
-            let before = layer.placements.len();
-            layer
-                .placements
-                .retain(|placement| !(first_frame..=last_frame).contains(&placement.frame));
-            removed_items += before - layer.placements.len();
-
-            for placement in &mut layer.placements {
-                if placement
-                    .tween
-                    .to_frame()
-                    .is_some_and(|to_frame| (first_frame..=last_frame).contains(&to_frame))
-                {
-                    placement.tween = Tween::None;
-                }
-            }
-            for frame in first_frame..=last_frame {
-                if !audio_cells.contains(&(layer_id, frame)) {
-                    layer.ensure_explicit_keyframe(frame);
-                }
-            }
+        let stage = project.q0rgs.iter_mut().find(|q| q.q0rg_id == q0rg_id)?;
+        for (index, keys) in blank_layers {
+            removed_items += crate::timeline_edit::replace_with_blank_keys(
+                &mut stage.layers[index],
+                first,
+                last,
+                keys,
+            );
         }
-
         self.state.mark_dirty();
         self.session.selection = Selection::None;
         Some((cell_count, removed_items, true))
@@ -12349,91 +12305,47 @@ impl EditorApp {
         }
 
         let q0rg_id = self.session.current_q0rg_id;
-        let mut cells = self
+        let project = &self.state.project;
+        let removal = if let Some((_, cells)) = self
             .session
             .timeline_cell_selection
             .as_ref()
-            .filter(|(selected_q0rg, selected)| *selected_q0rg == q0rg_id && !selected.is_empty())
-            .map(|(_, selected)| selected.clone())
-            .unwrap_or_default();
-        if cells.is_empty() {
-            if let Some(selection) = self.session.timeline_selection {
-                cells = crate::timeline_edit::selected_frame_cells(
-                    &self.state.project,
-                    q0rg_id,
-                    selection,
+            .filter(|(id, cells)| *id == q0rg_id && !cells.is_empty())
+        {
+            crate::timeline_edit::FrameRemoval::from_cells(project, q0rg_id, cells)
+        } else {
+            let selection = self.session.timeline_selection.unwrap_or_else(|| {
+                TimelineSelection::single(
+                    self.session.current_layer_id,
+                    self.session.timeline_frame(),
                 )
-                .unwrap_or_default();
-            }
-        }
-        if cells.is_empty() {
-            cells.push((self.session.current_layer_id, self.session.timeline_frame()));
-        }
-
-        let Some(q0rg) = self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        else {
-            self.session.status = "symbol is no longer available".to_string();
-            return;
+            });
+            crate::timeline_edit::FrameRemoval::from_range(project, q0rg_id, selection)
         };
-        let frame_count = q0rg.frame_count;
-        cells.retain(|(layer_id, frame)| {
-            *frame < frame_count
-                && q0rg.layers.iter().any(|layer| {
-                    layer.layer_id == *layer_id
-                        && !self.state.project.layer_is_folder(q0rg_id, *layer_id)
-                })
-        });
-        if cells.is_empty() {
+        let Some(removal) = removal else {
             self.session.status = "no timeline frame cells selected".to_string();
             return;
-        }
-        if cells
-            .iter()
-            .any(|(layer_id, _)| self.layer_refuses_timeline_edits(q0rg_id, *layer_id))
+        };
+        if removal
+            .layer_ids()
+            .any(|id| self.layer_refuses_timeline_edits(q0rg_id, id))
         {
             self.session.status = ROOM_READ_ONLY.to_string();
             return;
         }
 
-        let first_frame = cells.iter().map(|(_, frame)| *frame).min().unwrap_or(0);
-        let active_layer_id = if cells
-            .iter()
-            .any(|(layer_id, _)| *layer_id == self.session.current_layer_id)
-        {
-            self.session.current_layer_id
-        } else {
-            cells[0].0
-        };
-        let before = self.state.project.clone();
-        let removed = crate::timeline_edit::remove_selected_frame_cells(
-            &mut self.state.project,
-            q0rg_id,
-            &cells,
-        )
-        .unwrap_or(0);
-        if removed == 0 {
-            self.session.status = "no timeline frame cells selected".to_string();
-            return;
-        }
-        if self.state.project != before {
-            self.history.snapshot_with_session(&before, &self.session);
-            self.state.mark_dirty();
-            self.textures.invalidate();
-            let shifted_layers = cells
-                .iter()
-                .map(|(layer_id, _)| *layer_id)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            self.session.status =
-                format!("removed {removed} frame cell(s) and shifted {shifted_layers} layer(s)");
-        } else {
-            self.session.status = "selected frame cells were already empty".to_string();
-        }
+        let first_frame = removal.first_frame;
+        let active_layer_id = removal
+            .layer_ids()
+            .find(|&id| id == self.session.current_layer_id)
+            .unwrap_or(removal.first_layer_id);
+        self.history.snapshot_with_session(project, &self.session);
+        let removed = removal.apply(&mut self.state.project);
+        self.state.mark_dirty();
+        self.textures.invalidate();
+        let shifted_layers = removal.layer_ids().len();
+        self.session.status =
+            format!("removed {removed} frame cell(s) and shifted {shifted_layers} layer(s)");
 
         self.session.current_layer_id = active_layer_id;
         let frame_count = self
@@ -12456,7 +12368,7 @@ impl EditorApp {
     fn delete_timeline_cell_selection(
         &mut self,
         q0rg_id: u16,
-        cells: Vec<(u16, u16)>,
+        cells: Vec<(u16, u32)>,
     ) -> Option<(usize, usize, bool)> {
         if q0rg_id != self.session.current_q0rg_id {
             return None;
@@ -12467,7 +12379,7 @@ impl EditorApp {
             .q0rgs
             .iter()
             .find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
-        let cells: std::collections::HashSet<(u16, u16)> = cells
+        let cells: std::collections::HashSet<(u16, u32)> = cells
             .into_iter()
             .filter(|(layer_id, frame)| {
                 *frame < q0rg.frame_count
@@ -12973,79 +12885,22 @@ impl EditorApp {
     }
 
     fn blank_timeline_selection(&mut self) {
-        if let Some(selection) = self.session.timeline_selection {
-            if self.timeline_selection_touches_audio(selection) {
-                if self.timeline_selection_touches_locked_layer(selection) {
-                    self.session.status = ROOM_READ_ONLY.into();
-                    return;
-                }
-                let cells = crate::timeline_edit::selected_frame_cells_including_virtual(
-                    &self.state.project,
-                    self.session.current_q0rg_id,
-                    selection,
-                )
-                .unwrap_or_default();
-                self.history
-                    .snapshot_with_session(&self.state.project, &self.session);
-                let mut changed = false;
-                for (layer_id, frame) in cells {
-                    changed |= crate::audio::keyframe_audio(
-                        &mut self.state.project,
-                        self.session.current_q0rg_id,
-                        layer_id,
-                        frame,
-                        false,
-                    );
-                    if let Some(layer) = self
-                        .state
-                        .project
-                        .q0rgs
-                        .iter_mut()
-                        .find(|q| q.q0rg_id == self.session.current_q0rg_id)
-                        .and_then(|q| q.layers.iter_mut().find(|l| l.layer_id == layer_id))
-                    {
-                        let before = layer.placements.len();
-                        layer
-                            .placements
-                            .retain(|placement| placement.frame != frame);
-                        changed |= layer.placements.len() != before;
-                        if !layer.has_keyframe(frame) {
-                            layer.ensure_explicit_keyframe(frame);
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    self.state.mark_dirty();
-                }
-                self.session.selection = Selection::None;
-                if self.session.playing {
-                    let _ = self.refresh_audio_playback();
-                }
-                self.session.status = "audio cut at selected blank keys".into();
-                return;
+        let Some(selection) = self.session.timeline_selection else {
+            return;
+        };
+        if let Some((count, _, changed)) = self.clear_timeline_range(selection, true) {
+            if changed && self.session.playing {
+                let _ = self.refresh_audio_playback();
             }
-        }
-        match self.delete_timeline_selection() {
-            Some((cell_count, _, false)) => {
-                self.session.status =
-                    format!("{cell_count} selected timeline frame(s) already blank");
-            }
-            Some((cell_count, removed_items, true)) if removed_items > 0 => {
-                self.session.status = format!(
-                    "inserted {cell_count} blank keyframe(s), removed {removed_items} item(s)"
-                );
-            }
-            Some((cell_count, _, true)) => {
-                self.session.status = format!("inserted {cell_count} blank keyframe(s)");
-            }
-            None => {
-                self.session.status = "could not insert selected blank keyframes".to_string();
-            }
+            self.session.status = if changed {
+                format!("blanked {count} timeline frame(s)")
+            } else {
+                format!("{count} selected timeline frame(s) already blank")
+            };
         }
     }
 
-    fn move_camera_frames(&mut self, selection: CameraTimelineSelection, target_frame: u16) {
+    fn move_camera_frames(&mut self, selection: CameraTimelineSelection, target_frame: u32) {
         if !self.camera_track_is_selected() {
             return;
         }
@@ -13078,10 +12933,10 @@ impl EditorApp {
             self.session.status = "no camera keyframes in selection".to_string();
             return;
         }
-        let delta = i32::from(target_frame) - i32::from(first);
-        let remap = |frame: u16| -> Option<u16> {
+        let delta = i64::from(target_frame) - i64::from(first);
+        let remap = |frame: u32| -> Option<u32> {
             if selected_old.contains(&frame) {
-                u16::try_from(i32::from(frame) + delta).ok()
+                u32::try_from(i64::from(frame) + delta).ok()
             } else {
                 Some(frame)
             }
@@ -13399,7 +13254,7 @@ impl EditorApp {
     /// Ends the camera after `length` frames, so the scene goes on without
     /// it from there (keys past the end go), or with None lets it run to the
     /// end of its scene again.
-    pub(crate) fn set_camera_length(&mut self, length: Option<u16>) {
+    pub(crate) fn set_camera_length(&mut self, length: Option<u32>) {
         let scene = self.session.current_q0rg_id;
         if !self.state.project.is_scene_root(scene) {
             return;
@@ -13700,7 +13555,7 @@ impl EditorApp {
     pub(crate) fn audio_keyframe_clip_at(
         &mut self,
         clip_idx: usize,
-        frame: u16,
+        frame: u32,
         continue_audio: bool,
     ) -> bool {
         let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
@@ -13754,7 +13609,7 @@ impl EditorApp {
         &mut self,
         q0rg_id: u16,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
         continue_audio: bool,
     ) -> bool {
         let Some(reference) =
@@ -13765,7 +13620,7 @@ impl EditorApp {
         self.audio_keyframe_clip_at(reference.clip_idx, frame, continue_audio)
     }
 
-    pub(crate) fn scrub_audio_at(&mut self, frame: u16) {
+    pub(crate) fn scrub_audio_at(&mut self, frame: u32) {
         if self.session.playing {
             self.session.last_tick = Instant::now();
             self.session.preview_audio_resync_needed = false;
@@ -13839,7 +13694,7 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn go_to_frame(&mut self, requested: u16) {
+    pub(crate) fn go_to_frame(&mut self, requested: u32) {
         let previous_frame = self.session.current_frame;
         self.session.pending_timeline_frame = None;
         let last_frame = self
@@ -13895,7 +13750,7 @@ impl EditorApp {
         } else {
             current
         };
-        let cells: Vec<(u16, u16)> = layers.iter().map(|layer_id| (*layer_id, target)).collect();
+        let cells: Vec<(u16, u32)> = layers.iter().map(|layer_id| (*layer_id, target)).collect();
         let raw = crate::tools::held_raw_placements(
             &self.state.project,
             &self.session.tool_state,
@@ -14002,7 +13857,7 @@ impl EditorApp {
                 self.session.pending_timeline_frame = None;
                 // The render revision refreshes the timeline. Frozen artwork
                 // above gets new asset ids, so existing meshes stay valid.
-                self.session.status = format!("keyed frame {}", u32::from(target) + 1);
+                self.session.status = format!("keyed frame {}", target + 1);
             }
             _ => {
                 if let Some(before) = before_project {
@@ -14162,7 +14017,7 @@ impl EditorApp {
                     for (selected_layer, selected_frame) in &cells {
                         selection_frames
                             .entry(*selected_layer)
-                            .and_modify(|nearest: &mut u16| {
+                            .and_modify(|nearest: &mut u32| {
                                 if selected_frame.abs_diff(previous_frame)
                                     < nearest.abs_diff(previous_frame)
                                 {
@@ -14319,7 +14174,7 @@ impl EditorApp {
         }
     }
 
-    fn insert_blank_keyframe_at(&mut self, frame: u16) -> bool {
+    fn insert_blank_keyframe_at(&mut self, frame: u32) -> bool {
         let q0rg_id = self.session.current_q0rg_id;
         let layer_id = self.session.current_layer_id;
         if self.layer_refuses_timeline_edits(q0rg_id, layer_id) {
@@ -14424,7 +14279,7 @@ impl EditorApp {
     /// Capture every placement active on the current layer at `frame` as a
     /// real keyframe. Interpolated transforms are baked and the new entries
     /// stay next to their sources so z-order does not jump.
-    fn insert_keyframe_at(&mut self, frame: u16) -> usize {
+    fn insert_keyframe_at(&mut self, frame: u32) -> usize {
         let q0rg_id = self.session.current_q0rg_id;
         let layer_id = self.session.current_layer_id;
         let selection_before = self.session.selection.clone();
@@ -15525,7 +15380,7 @@ impl EditorApp {
             .q0rgs
             .iter()
             .find(|q| q.q0rg_id == parent_q0rg_id)?;
-        let raw_entries: Vec<(u16, usize, u16)> = if self.session.onion.edit_frames {
+        let raw_entries: Vec<(u16, usize, u32)> = if self.session.onion.edit_frames {
             self.session
                 .frame_edit_selection
                 .iter()
@@ -15545,7 +15400,7 @@ impl EditorApp {
         };
         let mut targets = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        let mut active_keyframes = std::collections::BTreeMap::<(u16, u16), Option<u16>>::new();
+        let mut active_keyframes = std::collections::BTreeMap::<(u16, u32), Option<u32>>::new();
         for (layer_id, placement_idx, frame) in raw_entries {
             if !seen.insert((layer_id, placement_idx, frame)) {
                 continue;
@@ -15754,7 +15609,7 @@ impl EditorApp {
 
         // Group targets by (layer_id, frame) so materializing a keyframe once
         // remaps every target on that same (layer, frame) cleanly.
-        let mut by_cell: std::collections::BTreeMap<(u16, u16), Vec<ReplaceQ0rgTarget>> =
+        let mut by_cell: std::collections::BTreeMap<(u16, u32), Vec<ReplaceQ0rgTarget>> =
             std::collections::BTreeMap::new();
         for &target in &dialog.targets {
             if self
@@ -16371,7 +16226,7 @@ impl EditorApp {
         }
     }
 
-    fn resolve_preview_timeline_target(&self, target: &TimelineTarget) -> Option<u16> {
+    fn resolve_preview_timeline_target(&self, target: &TimelineTarget) -> Option<u32> {
         match target {
             TimelineTarget::Frame(frame) => Some(*frame),
             TimelineTarget::Here => Some(self.session.current_frame),
@@ -16382,13 +16237,13 @@ impl EditorApp {
                 .project
                 .runtime
                 .resolve_frame_label(self.session.current_q0rg_id, label)
-                .or_else(|| label.parse::<u16>().ok()),
+                .or_else(|| label.parse::<u32>().ok()),
         }
     }
 
     fn preview_runtime_transition_to_frame(
         &mut self,
-        requested: u16,
+        requested: u32,
         transition_budget: &mut usize,
     ) {
         if *transition_budget == 0 {
@@ -17819,6 +17674,35 @@ mod tests {
     }
 
     #[test]
+    fn long_project_can_seek_key_and_reopen_past_the_old_frame_limit() {
+        let ctx = Context::default();
+        let mut app = EditorApp::default();
+        app.handle(
+            &ctx,
+            Action::CreateProject(NewProjectSpec {
+                frame_count: 1_000_000,
+                ..NewProjectSpec::default()
+            }),
+        );
+        assert_eq!(app.settings.new_project_frame_count, 1_000_000);
+        app.go_to_frame(65_535);
+        app.handle(&ctx, Action::InsertKeyframe);
+        app.handle(&ctx, Action::InsertKeyframe);
+        assert_eq!(app.session.current_frame, 65_536);
+        app.handle(&ctx, Action::LastFrame);
+        assert_eq!(app.session.current_frame, 999_999);
+        app.handle(&ctx, Action::InsertBlankKeyframe);
+        let bytes = q0s_format::v2::write(&app.state.project).unwrap();
+        let reopened = q0s_format::v2::parse(&bytes).unwrap();
+        let stage = &reopened.q0rgs[0];
+        assert_eq!(stage.frame_count, 1_000_000);
+        assert_eq!(
+            stage.layers[0].explicit_keyframes,
+            [0, 65_535, 65_536, 999_999]
+        );
+    }
+
+    #[test]
     fn dirty_project_stays_open_when_another_project_is_created() {
         let mut app = EditorApp::default();
         app.handle(
@@ -18615,7 +18499,7 @@ mod tests {
         assert!(app.session.status.contains("future frame is not created"));
     }
 
-    fn app_with_one_timeline_object(frame_count: u16) -> EditorApp {
+    fn app_with_one_timeline_object(frame_count: u32) -> EditorApp {
         let mut app = EditorApp::default();
         app.state.project.q0rgs[0].frame_count = frame_count;
         app.state.project.q0rgs[0].layers[0].placements = vec![Placement {
@@ -18789,6 +18673,115 @@ mod tests {
         assert_eq!(crate::render::active_placements_at(layer, 5).len(), 1);
         assert!(!app.state.dirty);
         assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn remove_two_billion_empty_frames_and_undo_at_the_timeline_limit() {
+        let ctx = Context::default();
+        let mut app = EditorApp::default();
+        app.handle(
+            &ctx,
+            Action::CreateProject(NewProjectSpec {
+                frame_count: u32::MAX,
+                ..Default::default()
+            }),
+        );
+        let id = app.session.current_layer_id;
+        let first = u32::MAX - 2_000_000_001;
+        let stage = &mut app.state.project.q0rgs[0];
+        stage.layers[0].ensure_explicit_keyframe(u32::MAX - 1);
+        let before = app.state.project.clone();
+        app.session.current_frame = first;
+        app.session.timeline_selection = Some(TimelineSelection {
+            anchor_layer_id: id,
+            anchor_frame: u32::MAX - 2,
+            focus_layer_id: id,
+            focus_frame: first,
+        });
+        app.handle(&ctx, Action::RemoveSelectedTimelineFrames);
+        let stage = &app.state.project.q0rgs[0];
+        assert_eq!(stage.frame_count, u32::MAX - 2_000_000_000);
+        assert_eq!(stage.layers[0].explicit_keyframes, [0, first]);
+        assert_eq!(app.session.current_frame, first);
+        assert_eq!(
+            app.session.timeline_selection,
+            Some(TimelineSelection::single(id, first))
+        );
+        let bytes = q0s_format::v2::write(&app.state.project).unwrap();
+        assert_eq!(q0s_format::v2::parse(&bytes).unwrap().q0rgs[0], *stage);
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, before);
+        app.handle(&ctx, Action::Redo);
+        assert_eq!(app.state.project.q0rgs[0].frame_count, first + 1);
+    }
+
+    #[test]
+    fn deleting_billions_of_cells_blanks_holds_without_filling_the_track_with_keys() {
+        let ctx = Context::default();
+        let mut app = app_with_one_timeline_object(u32::MAX);
+        let id = app.session.current_layer_id;
+        let layer = &mut app.state.project.q0rgs[0].layers[0];
+        layer.ensure_explicit_keyframe(1_000_000_000);
+        layer.ensure_explicit_keyframe(u32::MAX - 1);
+        app.session.timeline_selection = Some(TimelineSelection {
+            anchor_layer_id: id,
+            anchor_frame: 5,
+            focus_layer_id: id,
+            focus_frame: u32::MAX - 2,
+        });
+        app.handle(&ctx, Action::DeleteSelection);
+        let stage = &app.state.project.q0rgs[0];
+        let layer = &stage.layers[0];
+        assert_eq!(stage.frame_count, u32::MAX);
+        assert!(layer.explicit_keyframes.len() <= 5);
+        assert_eq!(crate::render::active_placements_at(layer, 4).len(), 1);
+        assert!(crate::render::active_placements_at(layer, 2_000_000_000).is_empty());
+        assert!(layer.is_blank_keyframe(1_000_000_000));
+        assert!(layer.is_blank_keyframe(u32::MAX - 1));
+        let revision = app.history.snapshot_revision();
+        app.handle(&ctx, Action::DeleteSelection);
+        assert_eq!(revision, app.history.snapshot_revision());
+        app.handle(&ctx, Action::ClearKeyframe);
+        let layer = &app.state.project.q0rgs[0].layers[0];
+        assert!(!layer.has_keyframe(1_000_000_000));
+        assert!(layer.has_keyframe(u32::MAX - 1));
+        assert_eq!(
+            crate::render::active_placements_at(layer, 2_000_000_000).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn clearing_a_long_range_deletes_or_trims_audio_at_its_boundary() {
+        let ctx = Context::default();
+        let mut app = EditorApp::default();
+        app.state.project.meta.fps = 24;
+        app.state.project.q0rgs[0].frame_count = u32::MAX;
+        app.state.project.assets.push(Asset::Q0v(Q0vAsset {
+            asset_id: 77,
+            bytes: test_audio_q0v_bytes(48_000, 48_000).into(),
+        }));
+        app.handle(
+            &ctx,
+            Action::PlaceLibraryItemOnTimeline(LibraryItem::Asset(77), 1, 2),
+        );
+        let selection = TimelineSelection {
+            anchor_layer_id: 1,
+            anchor_frame: 8,
+            focus_layer_id: 1,
+            focus_frame: 2_000_000_007,
+        };
+        app.session.timeline_selection = Some(selection);
+        app.handle(&ctx, Action::DeleteSelection);
+        assert!(app.state.project.audio_clips.is_empty());
+        let layer = &app.state.project.q0rgs[0].layers[0];
+        assert!(!layer.has_keyframe(8));
+        assert!(layer.is_blank_keyframe(26));
+        app.handle(&ctx, Action::Undo);
+        app.session.timeline_selection = Some(selection);
+        app.handle(&ctx, Action::InsertBlankKeyframe);
+        assert_eq!(app.state.project.audio_clips[0].duration_frames, Some(6));
+        assert!(app.state.project.q0rgs[0].layers[0].is_blank_keyframe(8));
     }
 
     #[test]
@@ -21827,7 +21820,7 @@ mod tests {
         app.state.project.q0rgs[0].frame_count = 12;
         let artwork_before = app.state.project.q0rgs.clone();
         let rest = app.state.project.default_camera_state();
-        let key = |frame: u16, x: f32| q0s_format::v2::CameraKey {
+        let key = |frame: u32, x: f32| q0s_format::v2::CameraKey {
             frame,
             state: q0s_format::v2::CameraState {
                 center_x: x,
@@ -22111,7 +22104,7 @@ mod tests {
     }
 
     /// What the brush leaves behind: a new drawing on the current keyframe.
-    fn draw_on_keyframe(app: &mut EditorApp, frame: u16, asset_id: u16) -> usize {
+    fn draw_on_keyframe(app: &mut EditorApp, frame: u32, asset_id: u16) -> usize {
         app.state.project.assets.push(Asset::Vector(VectorAsset {
             asset_id,
             paths: vec![test_square(0.0, 20.0)],
@@ -22132,7 +22125,7 @@ mod tests {
         layer_placement_at(app, frame, asset_id)
     }
 
-    fn layer_placement_at(app: &EditorApp, frame: u16, asset_id: u16) -> usize {
+    fn layer_placement_at(app: &EditorApp, frame: u32, asset_id: u16) -> usize {
         app.state.project.q0rgs[0].layers[0]
             .placements
             .iter()
@@ -22140,7 +22133,7 @@ mod tests {
             .expect("drawing on the keyframe")
     }
 
-    fn shape_to(to_frame: u16) -> Tween {
+    fn shape_to(to_frame: u32) -> Tween {
         Tween::Shape {
             to_frame,
             easing: q0s_format::v2::Easing::Linear,
@@ -22653,7 +22646,7 @@ mod tests {
         app
     }
 
-    fn x_at(app: &EditorApp, frame: u16) -> f32 {
+    fn x_at(app: &EditorApp, frame: u32) -> f32 {
         let layer = &app.state.project.q0rgs[0].layers[0];
         crate::render::active_placements_at(layer, frame)
             .first()
@@ -23091,7 +23084,7 @@ mod tests {
         };
         let mut selected = Vec::new();
         let mut next_instance = 1u32;
-        for frame in 0..300u16 {
+        for frame in 0..300u32 {
             for slot in 0..40usize {
                 let idx = app.state.project.q0rgs[0].layers[0].placements.len();
                 app.state.project.q0rgs[0].layers[0].push_placement(Placement {

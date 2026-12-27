@@ -162,8 +162,8 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub source_q0rg_id: u16,
     pub entire_timeline: bool,
-    pub first_frame: u16,
-    pub last_frame: u16,
+    pub first_frame: u32,
+    pub last_frame: u32,
     pub width: u32,
     pub height: u32,
     pub supersampling: u8,
@@ -246,7 +246,7 @@ impl ExportOptions {
         Ok(())
     }
 
-    pub fn frame_range(&self, project: &ProjectV2) -> Result<RangeInclusive<u16>, String> {
+    pub fn frame_range(&self, project: &ProjectV2) -> Result<RangeInclusive<u32>, String> {
         self.validate(project)?;
         if self.format == ExportFormat::Image {
             return Ok(self.first_frame..=self.first_frame);
@@ -260,7 +260,7 @@ impl ExportOptions {
 
     pub fn total_frames(&self, project: &ProjectV2) -> Result<u32, String> {
         let range = self.frame_range(project)?;
-        Ok(u32::from(*range.end() - *range.start()) + 1)
+        Ok((*range.end() - *range.start()) + 1)
     }
 
     pub fn media_clock(&self, project: &ProjectV2) -> MediaClock {
@@ -346,8 +346,8 @@ pub struct Q0EncState {
     pub source_q0rg_id: u16,
     pub starting_scene_q0rg_id: u16,
     pub entire_timeline: bool,
-    pub first_frame: u16,
-    pub last_frame: u16,
+    pub first_frame: u32,
+    pub last_frame: u32,
     pub width: u32,
     pub height: u32,
     pub render_scale: f32,
@@ -1112,10 +1112,10 @@ fn mp4_render_workers(options: &ExportOptions, total: u32) -> usize {
 /// backlog, and dropping all receivers releases workers on cancellation or error.
 #[cfg(test)]
 fn ordered_render_frames<T: Send>(
-    range: RangeInclusive<u16>,
+    range: RangeInclusive<u32>,
     workers: usize,
     cancel: &AtomicBool,
-    render: impl Fn(u16) -> Result<T, String> + Sync,
+    render: impl Fn(u32) -> Result<T, String> + Sync,
     consume: impl FnMut(u32, T) -> Result<(), String>,
 ) -> Result<WorkerOutcome, String> {
     ordered_render_frames_chunked(range, workers, 1, cancel, render, consume)
@@ -1127,16 +1127,16 @@ fn ordered_render_frames<T: Send>(
 /// each worker (zero duplicate GOP decodes) while all workers stay busy.
 #[cfg(any(windows, unix, test))]
 fn ordered_render_frames_chunked<T: Send>(
-    range: RangeInclusive<u16>,
+    range: RangeInclusive<u32>,
     workers: usize,
     chunk_frames: usize,
     cancel: &AtomicBool,
-    render: impl Fn(u16) -> Result<T, String> + Sync,
+    render: impl Fn(u32) -> Result<T, String> + Sync,
     mut consume: impl FnMut(u32, T) -> Result<(), String>,
 ) -> Result<WorkerOutcome, String> {
     let chunk_frames = chunk_frames.max(1);
     let stopped = AtomicBool::new(false);
-    let first = u32::from(*range.start());
+    let first = *range.start();
     let count = range.count();
     let num_chunks = count.div_ceil(chunk_frames).max(1);
     let workers = workers.max(1).min(num_chunks);
@@ -1154,7 +1154,7 @@ fn ordered_render_frames_chunked<T: Send>(
                         if cancel.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                             return;
                         }
-                        let frame = (first + offset as u32) as u16;
+                        let frame = first + offset as u32;
                         let rendered =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 render(frame)
@@ -1374,15 +1374,15 @@ fn export_png_sequence(
         ));
     }
     ensure_parent(&job.output_path)?;
-    let digits = decimal_digits(u32::from(*range.end()) + 1).max(4);
-    let frames: Vec<u16> = range.collect();
+    let digits = decimal_digits((*range.end()) + 1).max(4);
+    let frames: Vec<u32> = range.collect();
     let filenames: Vec<String> = frames
         .iter()
         .map(|frame| {
             format!(
                 "{}_{:0width$}.png",
                 job.options.sequence_prefix,
-                u32::from(*frame) + 1,
+                (*frame) + 1,
                 width = digits as usize
             )
         })
@@ -1460,7 +1460,7 @@ fn export_png_sequence(
     }
 }
 
-fn render_frame(project: &ProjectV2, options: &ExportOptions, frame: u16) -> Vec<u8> {
+fn render_frame(project: &ProjectV2, options: &ExportOptions, frame: u32) -> Vec<u8> {
     let transparent = options.transparent
         && match options.format {
             ExportFormat::PngSequence | ExportFormat::Gif | ExportFormat::Q0v => true,
@@ -1778,7 +1778,7 @@ fn validate_windows_file_component(value: &str, label: &str) -> Result<(), Strin
     Ok(())
 }
 
-pub fn source_last_frame(project: &ProjectV2, q0rg_id: u16) -> u16 {
+pub fn source_last_frame(project: &ProjectV2, q0rg_id: u16) -> u32 {
     project
         .q0rgs
         .iter()
@@ -1829,7 +1829,7 @@ mod tests {
         std::env::temp_dir().join(format!("q0enc-{label}-{}-{nonce}", std::process::id()))
     }
 
-    fn visual_project(frame_count: u16) -> ProjectV2 {
+    fn visual_project(frame_count: u32) -> ProjectV2 {
         let mut project = crate::state::default_project();
         project.meta.stage_width = 1;
         project.meta.stage_height = 1;
@@ -1886,7 +1886,7 @@ mod tests {
                 Ok(frame)
             },
             |offset, frame| {
-                assert_eq!(frame, 25 + offset as u16);
+                assert_eq!(frame, 25 + offset);
                 // Each worker has one queued frame and one in preparation.
                 let consumed = offset as usize + 1;
                 assert!(started.load(Ordering::SeqCst) <= consumed + workers * 2);

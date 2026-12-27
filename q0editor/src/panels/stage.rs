@@ -21,7 +21,7 @@ fn paint_stage_readout(ui: &Ui, space: Rect, app: &EditorApp, pointer: Option<eg
         return;
     }
     let meta = &app.state.project.meta;
-    let frame = u32::from(app.session.timeline_frame());
+    let frame = app.session.timeline_frame();
     let (tag, value) = match app.settings.theme.stage_style {
         StageStyle::BroadcastSafe | StageStyle::CinemaFrame => {
             let fps = u32::from(meta.fps.max(1));
@@ -646,15 +646,14 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
         }
         if onion_enabled && frame_count > 0 {
             let layers = onion_layers(app, q0rg_id);
-            for offset in (-(app.session.onion.before as i32)..=(app.session.onion.after as i32))
-                .filter(|offset| *offset != 0)
-            {
-                let target = frame as i32 + offset;
-                if layers.is_empty() || target < 0 || target >= frame_count as i32 {
-                    continue;
-                }
+            let first = frame.saturating_sub(app.session.onion.before);
+            let last = frame
+                .saturating_add(app.session.onion.after)
+                .min(frame_count - 1);
+            for target in (first..=last).filter(|&target| target != frame) {
+                let offset = i64::from(target) - i64::from(frame);
                 ghosts.push(crate::render::OnionFrame {
-                    frame: target as u16,
+                    frame: target,
                     tint: onion_tint_for(
                         offset,
                         app.session.onion.before,
@@ -1168,7 +1167,7 @@ fn handle_camera_stage_input(
     }
 }
 
-fn draw_camera_overlay(app: &EditorApp, painter: &egui::Painter, view: &StageView, frame: u16) {
+fn draw_camera_overlay(app: &EditorApp, painter: &egui::Painter, view: &StageView, frame: u32) {
     let state = app
         .state
         .project
@@ -1213,7 +1212,7 @@ fn draw_camera_background_outside_stage(
     painter: &egui::Painter,
     view: &StageView,
     canvas_rect: Rect,
-    frame: u16,
+    frame: u32,
 ) {
     let camera = Shape::convex_polygon(
         camera_viewport_corners(app, view, frame).to_vec(),
@@ -1257,7 +1256,7 @@ fn draw_camera_background_outside_stage(
     }
 }
 
-fn camera_viewport_corners(app: &EditorApp, view: &StageView, frame: u16) -> [egui::Pos2; 4] {
+fn camera_viewport_corners(app: &EditorApp, view: &StageView, frame: u32) -> [egui::Pos2; 4] {
     let state = app
         .state
         .project
@@ -2282,9 +2281,9 @@ fn onion_layers(app: &EditorApp, q0rg_id: u16) -> std::collections::HashSet<u16>
 /// orange. Alpha falls off with distance so the closest neighbour reads
 /// strongest, the furthest barely a ghost.
 fn onion_tint_for(
-    offset: i32,
-    before: u16,
-    after: u16,
+    offset: i64,
+    before: u32,
+    after: u32,
     past: egui::Color32,
     future: egui::Color32,
 ) -> egui::Color32 {

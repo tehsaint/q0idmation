@@ -45,7 +45,7 @@ pub fn migrate_v1_to_v2(v1: Q1Project) -> Result<ProjectV2, Error> {
             } else {
                 s.name.trim().to_string()
             },
-            frame_count: s.frame_count,
+            frame_count: u32::from(s.frame_count),
             script: String::new(),
             layers: s
                 .layers
@@ -61,7 +61,7 @@ pub fn migrate_v1_to_v2(v1: Q1Project) -> Result<ProjectV2, Error> {
                         .map(|p| Placement {
                             pivot: None,
                             instance_id: 0,
-                            frame: p.frame,
+                            frame: u32::from(p.frame),
                             target: Target::Asset(p.asset_id),
                             transform: Transform2D {
                                 tx: f32::from(p.x),

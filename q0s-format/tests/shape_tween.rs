@@ -33,7 +33,7 @@ fn square(asset_id: u16, left: f32, color: (u8, u8, u8)) -> Asset {
     })
 }
 
-fn placement(frame: u16, asset_id: u16, tween: Tween) -> Placement {
+fn placement(frame: u32, asset_id: u16, tween: Tween) -> Placement {
     Placement {
         pivot: None,
         instance_id: 0,
@@ -91,7 +91,7 @@ fn shape_tween() -> Tween {
     }
 }
 
-fn pixel(project: &ProjectV2, frame: u16, x: usize, y: usize) -> [u8; 4] {
+fn pixel(project: &ProjectV2, frame: u32, x: usize, y: usize) -> [u8; 4] {
     let rgba = rasterize_q0rg_frame(project, 1, frame, 64, 64, 1, [255, 255, 255, 255]);
     let at = (y * 64 + x) * 4;
     [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]

@@ -633,7 +633,7 @@ fn nearest_selected_handle(
 fn subselect_scene_anchor_hit(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     radius: f32,
 ) -> Option<(PathRef, usize)> {
@@ -688,7 +688,7 @@ fn subselect_scene_anchor_hit(
 fn subselect_contour_hit(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     radius: f32,
 ) -> Option<PathRef> {
@@ -2358,7 +2358,7 @@ pub(crate) fn placement_3d_projection_for_ref(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
     override_local_affine: Option<Affine>,
     local_2d_bounds: Option<(f32, f32, f32, f32)>,
 ) -> Option<crate::render::Placement3dStageProjection> {
@@ -2385,7 +2385,7 @@ pub(crate) fn stage_point_to_placement_plane(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
     stage_point: Vec2,
 ) -> Vec2 {
     placement_3d_projection_for_ref(project, q0rg_id, layer_id, placement_idx, frame, None, None)
@@ -2398,7 +2398,7 @@ fn placement_plane_point_to_stage(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
     plane_point: Vec2,
 ) -> Vec2 {
     placement_3d_projection_for_ref(project, q0rg_id, layer_id, placement_idx, frame, None, None)
@@ -2409,7 +2409,7 @@ fn placement_plane_point_to_stage(
 fn placement_ref_world_bounds(
     project: &ProjectV2,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     let layer = project
         .q0rgs
@@ -2457,7 +2457,7 @@ pub(crate) fn layer_world_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     let layer = project
         .q0rgs
@@ -2480,7 +2480,7 @@ pub(crate) fn layer_world_bounds(
 fn placement_refs_world_bounds(
     project: &ProjectV2,
     references: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) -> Option<(f32, f32, f32, f32)> {
     references.iter().copied().fold(None, |bounds, reference| {
         union_bounds(
@@ -2500,13 +2500,13 @@ struct SelectionOverlayGeometry {
     /// Each symbol's rig and parenting pose at a frame, worked out once: it
     /// poses every object on the timeline, and a box round many objects
     /// used to pose the whole timeline again for each one.
-    poses: std::collections::HashMap<(u16, u16), Option<std::rc::Rc<q0s_format::rig::RigPose>>>,
+    poses: std::collections::HashMap<(u16, u32), Option<std::rc::Rc<q0s_format::rig::RigPose>>>,
     /// Each layer's objects as edits see them, by (symbol, layer).
     edit_transforms: std::collections::HashMap<(u16, u16), EditTransforms>,
     /// What each layer shows at a frame, by (symbol, layer, frame): worked
     /// out from all of a layer's keys, which on a long timeline are
     /// thousands, so once per layer rather than once per object on it.
-    layer_states: std::collections::HashMap<(u16, u16, u16), LayerStates>,
+    layer_states: std::collections::HashMap<(u16, u16, u32), LayerStates>,
     /// Whether anything at all is 3D, asked once.
     any_3d: Option<bool>,
 }
@@ -2534,7 +2534,7 @@ impl SelectionOverlayGeometry {
         project: &ProjectV2,
         q0rg_id: u16,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
     ) -> Option<LayerStates> {
         let key = (q0rg_id, layer_id, frame);
         if let Some(states) = self.layer_states.get(&key) {
@@ -2552,8 +2552,8 @@ impl SelectionOverlayGeometry {
         &mut self,
         project: &ProjectV2,
         reference: PlacementRef,
-        frame: u16,
-    ) -> Option<u16> {
+        frame: u32,
+    ) -> Option<u32> {
         let layer = self
             .bounds
             .layer(project, reference.q0rg_id, reference.layer_id)?;
@@ -2594,7 +2594,7 @@ impl SelectionOverlayGeometry {
         &mut self,
         project: &ProjectV2,
         reference: PlacementRef,
-        frame: u16,
+        frame: u32,
     ) -> Option<Transform2D> {
         let key = (reference.q0rg_id, reference.layer_id);
         if !self.edit_transforms.contains_key(&key) {
@@ -2602,13 +2602,8 @@ impl SelectionOverlayGeometry {
                 .poses
                 .entry((reference.q0rg_id, frame))
                 .or_insert_with(|| {
-                    q0s_format::parenting::q0rg_pose(
-                        project,
-                        reference.q0rg_id,
-                        f32::from(frame),
-                        &[],
-                    )
-                    .map(std::rc::Rc::new)
+                    q0s_format::parenting::q0rg_pose(project, reference.q0rg_id, frame as f32, &[])
+                        .map(std::rc::Rc::new)
                 })
                 .clone();
             let states =
@@ -2634,7 +2629,7 @@ impl SelectionOverlayGeometry {
         revision: (u64, u64),
         q0rg_id: u16,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
     ) -> Option<LayerStates> {
         let key = (q0rg_id, layer_id, frame);
         if let Some(states) = self.layer_states.get(&key) {
@@ -2654,8 +2649,8 @@ impl SelectionOverlayGeometry {
         textures: &mut TextureCache,
         revision: (u64, u64),
         reference: PlacementRef,
-        frame: u16,
-    ) -> Option<u16> {
+        frame: u32,
+    ) -> Option<u32> {
         let layer = self
             .bounds
             .layer(project, reference.q0rg_id, reference.layer_id)?;
@@ -2697,7 +2692,7 @@ impl SelectionOverlayGeometry {
         textures: &mut TextureCache,
         revision: (u64, u64),
         reference: PlacementRef,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         let target = self
             .bounds
@@ -2724,7 +2719,7 @@ impl SelectionOverlayGeometry {
         revision: (u64, u64),
         reference: PlacementRef,
         transform: Transform2D,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         if self.any_3d(project) {
             let local_bounds =
@@ -2764,7 +2759,7 @@ impl SelectionOverlayGeometry {
         q0rg_id: u16,
         layer_id: u16,
         placement_idx: usize,
-        frame: u16,
+        frame: u32,
     ) -> Option<Transform2D> {
         let key = (q0rg_id, layer_id);
         if !self.active_transforms.contains_key(&key) {
@@ -2786,7 +2781,7 @@ impl SelectionOverlayGeometry {
         &mut self,
         project: &ProjectV2,
         reference: PlacementRef,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         let transform = self.edit_transform(project, reference, frame)?;
         self.shown_placement_bbox(project, reference, transform, frame)
@@ -2799,7 +2794,7 @@ impl SelectionOverlayGeometry {
         project: &ProjectV2,
         reference: PlacementRef,
         transform: Transform2D,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         if self.any_3d(project) {
             let local_bounds = self.bounds.placement_shown_local_bbox(
@@ -2839,7 +2834,7 @@ impl SelectionOverlayGeometry {
         &mut self,
         project: &ProjectV2,
         references: &[PlacementRef],
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         references.iter().copied().fold(None, |bounds, reference| {
             union_bounds(
@@ -2855,7 +2850,7 @@ impl SelectionOverlayGeometry {
         textures: &mut TextureCache,
         revision: (u64, u64),
         reference: PlacementRef,
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         let transform = self.active_transform_scoped(
             project,
@@ -2901,7 +2896,7 @@ impl SelectionOverlayGeometry {
         textures: &mut TextureCache,
         revision: (u64, u64),
         reference: PlacementRef,
-        frame: u16,
+        frame: u32,
     ) -> Option<(Option<(f32, f32, f32, f32)>, Affine, bool, Transform2D)> {
         let transform = self.active_transform_scoped(
             project,
@@ -2964,7 +2959,7 @@ impl SelectionOverlayGeometry {
         textures: &mut TextureCache,
         revision: (u64, u64),
         references: &[PlacementRef],
-        frame: u16,
+        frame: u32,
     ) -> Option<(f32, f32, f32, f32)> {
         references.iter().copied().fold(None, |bounds, reference| {
             union_bounds(
@@ -3054,7 +3049,7 @@ fn selection_transform_bounds(app: &EditorApp) -> Option<(f32, f32, f32, f32)> {
 /// (document, revision, render revision, frame, project) the bounds were
 /// worked out for.
 #[cfg(not(test))]
-type BoundsKey = (u64, u64, u64, u16, usize);
+type BoundsKey = (u64, u64, u64, u32, usize);
 
 #[cfg(not(test))]
 thread_local! {
@@ -3350,7 +3345,7 @@ fn placement_default_local_pivot(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<Vec2> {
     let layer = project
         .q0rgs
@@ -4566,7 +4561,7 @@ fn current_line_bodies(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     filter_bounds: Option<(f32, f32, f32, f32)>,
 ) -> MultiPolygon<f64> {
     use geo::Buffer;
@@ -5033,7 +5028,7 @@ pub(crate) fn geo_multi_polygon_to_linear_paths(geometry: &MultiPolygon<f64>) ->
 fn select_raw_area_by_rect(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Option<Selection> {
     let clip = rect_polygon(rect);
@@ -5160,7 +5155,7 @@ fn select_raw_area_by_clip<'a>(
 fn collect_placements_in_rect(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Vec<PlacementRef> {
     crate::render::marquee_candidates(
@@ -5178,7 +5173,7 @@ fn collect_placements_in_rect(
 fn marquee_selection(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Selection {
     let candidates = crate::render::marquee_candidates(
@@ -5227,7 +5222,7 @@ fn marquee_partial_with_objects(
 fn marquee_whole_selection(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Selection {
     let candidates = crate::render::marquee_candidates(
@@ -5335,7 +5330,7 @@ fn marquee_whole_with_objects(
 
 /// Select clipped raw artwork and whole display objects touched by the
 /// freehand region. The lasso never mutates source artwork until an edit.
-fn lasso_selection(project: &ProjectV2, q0rg_id: u16, frame: u16, points: &[Vec2]) -> Selection {
+fn lasso_selection(project: &ProjectV2, q0rg_id: u16, frame: u32, points: &[Vec2]) -> Selection {
     if points.len() < 3 {
         return Selection::None;
     }
@@ -5538,7 +5533,7 @@ fn prepare_writable_raw_references(
     project: &mut ProjectV2,
     paths: &[PathRef],
     placements: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) {
     let mut groups: std::collections::BTreeMap<(u16, u16), std::collections::BTreeSet<u16>> =
         std::collections::BTreeMap::new();
@@ -5583,7 +5578,7 @@ fn remap_group_references_for_edit(
     paths: &[PathRef],
     raw_placements: &[PlacementRef],
     objects: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) -> Option<(Vec<PathRef>, Vec<PlacementRef>, Vec<PlacementRef>)> {
     let mut all = Vec::new();
     for reference in paths
@@ -5635,7 +5630,7 @@ fn remap_group_references_for_edit(
 fn remap_object_refs_for_group_transform(
     project: &mut ProjectV2,
     objects: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) -> Option<Vec<PlacementRef>> {
     let mut mapped = objects.to_vec();
     let mut keyframe_layers = std::collections::BTreeSet::new();
@@ -6235,7 +6230,7 @@ struct GroupTransformData<'a> {
 fn placement_ref_transform(
     project: &ProjectV2,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
 ) -> Option<Transform2D> {
     placement_transform_for_edit(
         project,
@@ -10465,7 +10460,7 @@ type RawEditAssets = std::collections::BTreeMap<(u16, u16), std::collections::BT
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingRawEdit {
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     selection: Selection,
     assets: RawEditAssets,
 }
@@ -10664,7 +10659,7 @@ struct MergeSelectionSnapshot {
 fn capture_merge_selection_snapshot(
     project: &ProjectV2,
     selection: &Selection,
-    frame: u16,
+    frame: u32,
 ) -> MergeSelectionSnapshot {
     let mut raw_paths = Vec::new();
     let mut raw_placements = Vec::new();
@@ -10894,7 +10889,7 @@ fn restore_merge_selection(
     project: &ProjectV2,
     snapshot: &MergeSelectionSnapshot,
     reports: &[crate::brush::RawFillMerge],
-    frame: u16,
+    frame: u32,
 ) -> Option<Selection> {
     let mut asset_remap = std::collections::BTreeMap::new();
     for report in reports {
@@ -11119,7 +11114,7 @@ fn hit_test_raw_hover_cached(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
 ) -> bool {
     hit_test_raw_hover_cached_with_slop(project, textures, q0rg_id, frame, cursor, HitSlop::ONE_X)
@@ -11130,7 +11125,7 @@ fn hit_test_raw_hover_cached_with_slop(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> bool {
@@ -11205,7 +11200,7 @@ fn hit_test_raw_hover_scoped(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
     revision: (u64, u64),
@@ -11353,7 +11348,7 @@ fn masked_fill_component(
 fn hit_test_raw_hover_with_slop(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> bool {
@@ -11410,7 +11405,7 @@ fn hit_test_raw_selection_unoccluded_with_slop(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> Option<RawSelectionHit> {
@@ -11557,7 +11552,7 @@ fn hit_test_raw_selection_unoccluded_with_slop(
     project: &ProjectV2,
     _textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> Option<RawSelectionHit> {
@@ -11614,7 +11609,7 @@ fn hit_test_raw_selection_cached_with_slop(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> Option<RawSelectionHit> {
@@ -11666,7 +11661,7 @@ fn hit_test_frontmost_placement_with_slop(
 fn hit_test_raw_selection(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
 ) -> Option<RawSelectionHit> {
     hit_test_raw_selection_with_slop(project, q0rg_id, frame, cursor, HitSlop::ONE_X)
@@ -11675,7 +11670,7 @@ fn hit_test_raw_selection(
 fn hit_test_raw_selection_with_slop(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     slop: HitSlop,
 ) -> Option<RawSelectionHit> {
@@ -11832,7 +11827,7 @@ struct RawPathHit {
 fn hit_test_raw_path(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
 ) -> Option<RawPathHit> {
     let q = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
@@ -12882,7 +12877,7 @@ fn bake_affine_into_vector(vector: &mut VectorAsset, affine: Affine) {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeldRaw {
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_id: u16,
 }
 
@@ -13831,7 +13826,7 @@ fn selected_raw_body_contains_point_with_slop(
 pub(crate) fn prepare_raw_path_refs_for_edit(
     project: &mut ProjectV2,
     refs: &[PathRef],
-    frame: u16,
+    frame: u32,
 ) -> Option<Vec<PathRef>> {
     let mut mappings = std::collections::BTreeMap::new();
     for reference in refs {
@@ -15266,7 +15261,7 @@ pub(crate) fn select_layer_artwork(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Selection {
     if !project.layer_is_visible(q0rg_id, layer_id) || project.layer_is_locked(q0rg_id, layer_id) {
         return Selection::None;
@@ -16250,7 +16245,7 @@ pub(crate) fn placement_local_center(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<Vec2> {
     let (_, local, _, _) = drag_start_data(project, q0rg_id, layer_id, placement_idx, frame)?;
     Some(Vec2::new(
@@ -16267,7 +16262,7 @@ fn drag_start_data(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<DragStartData> {
     let layer = project
         .q0rgs
@@ -16314,7 +16309,7 @@ pub(crate) fn materialize_layer_keyframe_for_edit(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<std::collections::BTreeMap<usize, usize>> {
     if project.layer_is_folder(q0rg_id, layer_id) {
         return None;
@@ -16434,7 +16429,7 @@ pub(crate) fn materialize_layer_keyframe_for_edit(
 pub(crate) fn materialize_placement_refs_for_edit(
     project: &mut ProjectV2,
     refs: &[PlacementRef],
-    frame: u16,
+    frame: u32,
 ) -> Option<Vec<PlacementRef>> {
     let mut mappings = std::collections::BTreeMap::new();
     for reference in refs {
@@ -16470,7 +16465,7 @@ pub(crate) fn preserve_blank_keyframe_after_content_delete(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     if project.layer_is_folder(q0rg_id, layer_id) {
         return false;
@@ -16513,7 +16508,7 @@ pub(crate) fn materialize_placement_keyframe_for_edit(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<usize> {
     materialize_layer_keyframe_for_edit(project, q0rg_id, layer_id, frame)?
         .get(&placement_idx)
@@ -17666,7 +17661,7 @@ fn cut_new_line_at_crossings(
     app: &mut EditorApp,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     asset_id: u16,
     path_idx: usize,
 ) {
@@ -17722,7 +17717,7 @@ fn find_touching_drawing(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     fill: Option<Rgba>,
     stroke: Option<VStroke>,
     new_bbox: (f32, f32, f32, f32),
@@ -17805,7 +17800,7 @@ pub(crate) fn placement_transform_for_edit(
     q0rg_id: u16,
     layer_id: u16,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(Transform2D, bool)> {
     let layer = project
         .q0rgs
@@ -17928,7 +17923,7 @@ pub(crate) fn set_placement_transform_for_edit(
 pub fn hit_test_placement_pub(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
 ) -> Option<(u16, usize)> {
     hit_test_selectable_placement(project, q0rg_id, frame, p)
@@ -17946,7 +17941,7 @@ pub(crate) fn selection_at_point_cached(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
 ) -> Option<Selection> {
     selection_at_point_cached_with_slop(project, textures, q0rg_id, frame, p, HitSlop::ONE_X)
@@ -17956,7 +17951,7 @@ pub(crate) fn selection_at_point_cached_for_scale(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     view_scale: f32,
 ) -> Option<Selection> {
@@ -17974,7 +17969,7 @@ fn selection_at_point_cached_with_slop(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
 ) -> Option<Selection> {
@@ -18013,7 +18008,7 @@ fn selection_at_point_cached_with_slop(
 pub fn selection_at_point_pub(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
 ) -> Option<Selection> {
     if let Some(hit) = hit_test_raw_selection(project, q0rg_id, frame, p) {
@@ -18050,7 +18045,7 @@ pub fn selection_at_point_pub(
 fn collect_lasso_candidates_in_rect(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Vec<PlacementRef> {
     let Some(q) = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id) else {
@@ -18222,7 +18217,7 @@ fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
 fn hit_test_placement(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
 ) -> Option<(u16, usize)> {
     hit_test_placement_with_slop(project, q0rg_id, frame, p, HitSlop::ONE_X)
@@ -18232,7 +18227,7 @@ fn hit_test_placement(
 fn hit_test_placement_with_slop(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
 ) -> Option<(u16, usize)> {
@@ -18247,7 +18242,7 @@ fn hit_test_placement_with_slop(
 fn active_raw_placement_indices(
     project: &ProjectV2,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<usize> {
     crate::render::active_placements_at(layer, frame)
         .into_iter()
@@ -18264,7 +18259,7 @@ fn active_raw_placement_indices(
 fn active_lasso_raw_vectors(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: (f32, f32, f32, f32),
 ) -> Vec<(PlacementRef, &VectorAsset)> {
     let Some(q0rg) = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id) else {
@@ -18426,17 +18421,17 @@ fn active_visual_states(
     project: &ProjectV2,
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(usize, Affine, bool, q0s_format::v2::PlacementFx)> {
     // Parented layers are bound like rigged instances, so what is hit and
     // framed is where they are shown.
-    let rig_pose = q0s_format::parenting::q0rg_pose(project, q0rg_id, f32::from(frame), &[]);
+    let rig_pose = q0s_format::parenting::q0rg_pose(project, q0rg_id, frame as f32, &[]);
     active_visual_states_with_rig_pose(layer, frame, rig_pose.as_ref())
 }
 
 fn active_visual_states_with_rig_pose(
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
     rig_pose: Option<&q0s_format::rig::RigPose>,
 ) -> Vec<(usize, Affine, bool, q0s_format::v2::PlacementFx)> {
     q0s_format::raster::active_placement_motion_at(layer, frame)
@@ -18474,7 +18469,7 @@ fn active_visual_affines(
     project: &ProjectV2,
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<(usize, Affine, bool)> {
     active_visual_states(project, q0rg_id, layer, frame)
         .into_iter()
@@ -18487,7 +18482,7 @@ pub(crate) fn active_visual_affine_for_placement(
     q0rg_id: u16,
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
-    frame: u16,
+    frame: u32,
 ) -> Option<(Affine, bool)> {
     active_visual_affines(project, q0rg_id, layer, frame)
         .into_iter()
@@ -18514,7 +18509,7 @@ fn affine_local_bbox_contains(
 fn q0rg_visible_body_contains_point(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     point: Vec2,
     edge_tolerance: f32,
@@ -18568,7 +18563,7 @@ fn q0rg_visible_body_contains_point(
         (Some(textures), Some(revision)) => {
             textures.scoped_rig_pose(project, revision, q0rg_id, local_frame)
         }
-        _ => q0s_format::parenting::q0rg_pose(project, q0rg_id, f32::from(local_frame), &[])
+        _ => q0s_format::parenting::q0rg_pose(project, q0rg_id, local_frame as f32, &[])
             .map(std::rc::Rc::new),
     };
     for layer in q0rg.layers.iter().rev() {
@@ -18666,9 +18661,9 @@ fn selectable_placement_body_contains_point(
     layer: &q0s_format::v2::Layer,
     placement_idx: usize,
     placement: &Placement,
-    playback_start_frame: u16,
+    playback_start_frame: u32,
     visual_affine: Affine,
-    frame: u16,
+    frame: u32,
     resolved_fx: q0s_format::v2::PlacementFx,
     point: Vec2,
     slop: HitSlop,
@@ -18768,7 +18763,7 @@ fn selectable_placement_body_contains_point(
 fn hit_test_selectable_placement(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
 ) -> Option<(u16, usize)> {
     hit_test_selectable_placement_with_slop(project, q0rg_id, frame, p, HitSlop::ONE_X)
@@ -18777,7 +18772,7 @@ fn hit_test_selectable_placement(
 fn hit_test_selectable_placement_with_slop(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
 ) -> Option<(u16, usize)> {
@@ -18789,7 +18784,7 @@ fn hit_test_selectable_placement_with_slop_cached(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
 ) -> Option<(u16, usize)> {
@@ -18808,7 +18803,7 @@ fn hit_test_selectable_placement_with_slop_scoped(
     project: &ProjectV2,
     textures: &mut TextureCache,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
     revision: (u64, u64),
@@ -18827,7 +18822,7 @@ fn hit_test_selectable_placement_with_slop_scoped(
 fn hit_test_selectable_placement_with_slop_impl(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
     mut textures: Option<&mut TextureCache>,
@@ -18868,7 +18863,7 @@ fn hit_test_selectable_placement_with_slop_impl(
 fn hit_test_selectable_placement_with_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     p: Vec2,
     slop: HitSlop,
     mut textures: Option<&mut TextureCache>,
@@ -18880,7 +18875,7 @@ fn hit_test_selectable_placement_with_bounds(
         (Some(textures), Some(revision)) => {
             textures.scoped_rig_pose(project, revision, q0rg_id, frame)
         }
-        _ => q0s_format::parenting::q0rg_pose(project, q0rg_id, f32::from(frame), &[])
+        _ => q0s_format::parenting::q0rg_pose(project, q0rg_id, frame as f32, &[])
             .map(std::rc::Rc::new),
     };
     // Once for the whole search, not once per object: it looks at every
@@ -19408,7 +19403,7 @@ fn paint_selected_stroke_surface(
 #[derive(Clone)]
 struct SelectedStrokeSurface {
     revision: (u64, u64),
-    frame: u16,
+    frame: u32,
     selection: Selection,
     surface: std::sync::Arc<MultiPolygon<f64>>,
     /// Where the lines were when it was built, and when that was.
@@ -21862,7 +21857,7 @@ pub(crate) struct SinglePlacementFrame {
 pub(crate) fn frames_single_placement_frame(
     app: &mut EditorApp,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
 ) -> Option<SinglePlacementFrame> {
     let revision = (
         app.active_project_tab_id().unwrap_or(0),
@@ -23351,7 +23346,7 @@ fn take_shown_colour(app: &mut EditorApp, color: Color32, to_stroke: bool) {
 fn sample_paint_in_q0rg(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     cursor: Vec2,
     tolerance: f32,
@@ -23410,7 +23405,7 @@ fn sample_paint_in_q0rg(
 struct SampleAt<'a> {
     project: &'a ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     parent: Affine,
     cursor: Vec2,
     tolerance: f32,
@@ -23593,7 +23588,7 @@ fn bounds_overlap_f32(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool 
 fn bucket_cluster_asset_ids(
     project: &ProjectV2,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     gap: f32,
     include_stroke_width: bool,
@@ -23692,7 +23687,7 @@ fn collect_bucket_source_paths(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     filter_bounds: Option<(f32, f32, f32, f32)>,
 ) -> Vec<VPath> {
     let Some(layer) = project
@@ -23760,7 +23755,7 @@ fn raw_fill_surface_in_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     filter_bounds: Option<(f32, f32, f32, f32)>,
 ) -> MultiPolygon<f64> {
     let Some(layer) = project
@@ -23810,7 +23805,7 @@ fn bucket_target_has_overlapping_raw_neighbours(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     target_asset_id: u16,
 ) -> bool {
     let Some(layer) = project
@@ -23869,7 +23864,7 @@ fn find_bucket_enclosed_face(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
     gap: f32,
 ) -> Option<(MultiPolygon<f64>, bool)> {
@@ -24643,7 +24638,7 @@ fn find_ink_enclosed_face(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
 ) -> Option<MultiPolygon<f64>> {
     use geo::Buffer;
@@ -24764,7 +24759,7 @@ fn find_ink_enclosed_face(
 fn bucket_boundary_segments_for_assets(
     project: &ProjectV2,
     layer: &q0s_format::v2::Layer,
-    frame: u16,
+    frame: u32,
     asset_filter: Option<&std::collections::HashSet<u16>>,
 ) -> Vec<BucketBoundarySegment> {
     let mut active_ids = std::collections::HashSet::new();
@@ -25257,7 +25252,7 @@ fn find_bucket_target(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     cursor: Vec2,
 ) -> Option<BucketTarget> {
     if !project.layer_is_visible(q0rg_id, layer_id) || project.layer_is_locked(q0rg_id, layer_id) {
@@ -25964,7 +25959,7 @@ mod tests {
             }),
             stroke: None,
         }));
-        let art = |frame: u16, tx: f32, tween: Tween| Placement {
+        let art = |frame: u32, tx: f32, tween: Tween| Placement {
             pivot: None,
             instance_id: 0,
             frame,
@@ -26084,7 +26079,7 @@ mod tests {
             }),
             stroke: None,
         }));
-        let at = |frame: u16, tx: f32, tween: Tween| Placement {
+        let at = |frame: u32, tx: f32, tween: Tween| Placement {
             pivot: None,
             instance_id: 0,
             frame,
@@ -26123,7 +26118,7 @@ mod tests {
             fx: Default::default(),
         });
         let mut textures = TextureCache::default();
-        let hit = |textures: &mut TextureCache, frame: u16, x: f32| {
+        let hit = |textures: &mut TextureCache, frame: u32, x: f32| {
             hit_test_selectable_placement_with_slop_scoped(
                 &project,
                 textures,
@@ -28485,7 +28480,7 @@ mod tests {
             "bbox expanded into unrelated empty area: {bounds:?}"
         );
     }
-    fn project_with_one_drawing(stroke: VStroke, frame: u16, transform: Transform2D) -> ProjectV2 {
+    fn project_with_one_drawing(stroke: VStroke, frame: u32, transform: Transform2D) -> ProjectV2 {
         let asset_id = 1;
         let asset = Asset::Vector(VectorAsset {
             asset_id,
@@ -35818,7 +35813,7 @@ mod tests {
                 },
             ]
         };
-        let pose_at = |app: &EditorApp, key: u16| {
+        let pose_at = |app: &EditorApp, key: u32| {
             app.state.project.q0rgs[0].layers[0]
                 .placements
                 .iter()
@@ -37064,7 +37059,7 @@ mod tests {
     fn f6_mid_drag_on_the_stage_keeps_the_object_following_the_pointer() {
         let mut app = select_tool_app(project_with_held_display_object());
         let mut stage = StageHarness::new(&mut app);
-        let pose_at = |app: &EditorApp, key: u16| {
+        let pose_at = |app: &EditorApp, key: u32| {
             app.state.project.q0rgs[0].layers[0]
                 .placements
                 .iter()
@@ -37118,7 +37113,7 @@ mod tests {
 
         let project = &app.state.project;
         let layer = &project.q0rgs[0].layers[0];
-        let left_edge = |key: u16| {
+        let left_edge = |key: u32| {
             let placement = layer
                 .placements
                 .iter()

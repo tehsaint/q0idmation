@@ -37,7 +37,7 @@ fn main() {
         .iter()
         .find(|q| q.name.ends_with("SmokeAnimated1"))
         .unwrap();
-    for f in [0u16, 1, 12, 23, 24, 25, 26] {
+    for f in [0u32, 1, 12, 23, 24, 25, 26] {
         let states: Vec<_> = smoke
             .layers
             .iter()

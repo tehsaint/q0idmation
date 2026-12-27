@@ -61,8 +61,8 @@ pub(super) fn fade(ctx: &Context, id: Id, on: bool, secs: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 struct Spring {
-    value: f32,
-    velocity: f32,
+    value: f64,
+    velocity: f64,
     time: f64,
 }
 
@@ -72,6 +72,12 @@ struct Spring {
 /// Calling it twice in one frame with the same id gives the same value, so
 /// the ruler and the rows can share one glide.
 pub(super) fn glide(ctx: &Context, id: Id, target: f32, period: f32) -> f32 {
+    glide_to(ctx, id, f64::from(target), period, f64::INFINITY) as f32
+}
+
+/// Keep a moving playhead precise even when its target is billions of frames
+/// into the scene. A jump across viewports should be visible immediately.
+pub(super) fn glide_to(ctx: &Context, id: Id, target: f64, period: f32, max_distance: f64) -> f64 {
     let now = ctx.input(|input| input.time);
     let id = id.with("q0editor.timeline.glide");
     let fresh = Spring {
@@ -82,11 +88,15 @@ pub(super) fn glide(ctx: &Context, id: Id, target: f32, period: f32) -> f32 {
     let mut spring = ctx
         .data(|data| data.get_temp::<Spring>(id))
         .unwrap_or(fresh);
-    if !motion() || period <= 0.0 || !spring.value.is_finite() {
+    if !motion()
+        || period <= 0.0
+        || !spring.value.is_finite()
+        || (target - spring.value).abs() > max_distance
+    {
         spring = fresh;
     } else if now > spring.time {
-        let dt = ((now - spring.time) as f32).min(0.1);
-        let omega = 6.0 / period;
+        let dt = (now - spring.time).min(0.1);
+        let omega = 6.0 / f64::from(period);
         let offset = spring.value - target;
         let push = spring.velocity + omega * offset;
         let decay = (-omega * dt).exp();
@@ -109,10 +119,10 @@ pub(super) fn glide(ctx: &Context, id: Id, target: f32, period: f32) -> f32 {
 const POP_SECS: f32 = 0.36;
 
 #[derive(Clone, Default)]
-struct Seen {
+struct Seen<T> {
     initialized: bool,
-    items: Vec<u16>,
-    arrivals: Vec<(u16, f64)>,
+    items: Vec<T>,
+    arrivals: Vec<(T, f64)>,
 }
 
 /// Remembers a list (a row's keyframes, a timeline's layers) from the last
@@ -121,17 +131,17 @@ struct Seen {
 /// first time brings nothing in, and neither does a change of more than
 /// `most` items at once (pasting a whole stretch, opening a symbol), which
 /// would only flicker.
-pub(super) fn arrivals(
+pub(super) fn arrivals<T: Copy + Default + Eq + std::hash::Hash + Send + Sync + 'static>(
     ctx: &Context,
     id: Id,
-    items: &[u16],
+    items: &[T],
     secs: f32,
     most: usize,
-) -> Vec<(u16, f32)> {
+) -> Vec<(T, f32)> {
     let id = id.with("q0editor.timeline.arrivals");
     let now = ctx.input(|input| input.time);
     let ages = ctx.data_mut(|data| {
-        let seen = data.get_temp_mut_or_default::<Seen>(id);
+        let seen = data.get_temp_mut_or_default::<Seen<T>>(id);
         if !seen.initialized {
             seen.initialized = true;
             seen.items.clear();
@@ -139,8 +149,8 @@ pub(super) fn arrivals(
             return Vec::new();
         }
         if seen.items != items {
-            let prev: std::collections::HashSet<u16> = seen.items.iter().copied().collect();
-            let fresh: Vec<u16> = items
+            let prev: std::collections::HashSet<T> = seen.items.iter().copied().collect();
+            let fresh: Vec<T> = items
                 .iter()
                 .copied()
                 .filter(|item| !prev.contains(item))
@@ -279,7 +289,7 @@ pub(super) fn switch_wave(ctx: &Context, id: Id, project: u64, rows: &[u16]) -> 
 }
 
 /// The keyframes of a row still popping in, with their age in seconds.
-pub(super) fn key_pops(ctx: &Context, id: Id, keys: &[u16]) -> Vec<(u16, f32)> {
+pub(super) fn key_pops(ctx: &Context, id: Id, keys: &[u32]) -> Vec<(u32, f32)> {
     arrivals(ctx, id, keys, POP_SECS, 16)
 }
 
@@ -1528,16 +1538,35 @@ pub(super) fn paint_key(painter: &Painter, key: &Key) {
     }
 }
 
+/// Keep a wide counter readable at the edge without moving its pointer.
+pub(super) fn counter_center(clip: Rect, tip: f32, half_width: f32) -> Option<f32> {
+    if tip < clip.left() || tip > clip.right() {
+        return None;
+    }
+    let inset = half_width.min(clip.width() * 0.5);
+    Some(tip.clamp(
+        clip.left() + inset,
+        (clip.right() - inset).max(clip.left() + inset),
+    ))
+}
+
 /// The playhead's head on the ruler: styled per `TimelineStyle`.
 pub(super) fn paint_playhead_head(
     painter: &Painter,
-    x: f32,
+    tip: f32,
     ruler: Rect,
     label: String,
     color: Color32,
 ) {
     let ink = ink_on(color);
     let galley = painter.layout_no_wrap(label, FontId::proportional(10.0), ink);
+    let Some(x) = counter_center(
+        painter.clip_rect(),
+        tip,
+        (galley.size().x * 0.5 + 6.0).max(11.0),
+    ) else {
+        return;
+    };
     match style() {
         TimelineStyle::Modern => {
             let width = (galley.size().x + 9.0).max(15.0);
@@ -1555,9 +1584,9 @@ pub(super) fn paint_playhead_head(
             ));
             painter.add(Shape::convex_polygon(
                 vec![
-                    pos2(x - 4.0, head.bottom() - 0.5),
-                    pos2(x + 4.0, head.bottom() - 0.5),
-                    pos2(x, ruler.bottom()),
+                    pos2((tip - 4.0).max(head.left()), head.bottom() - 0.5),
+                    pos2((tip + 4.0).min(head.right()), head.bottom() - 0.5),
+                    pos2(tip, ruler.bottom()),
                 ],
                 color,
                 Stroke::NONE,
@@ -1607,7 +1636,7 @@ pub(super) fn paint_playhead_head(
                 pos2(x - half_w, top),
                 pos2(x + half_w, top),
                 pos2(x + half_w, shoulder),
-                pos2(x, ruler.bottom()),
+                pos2(tip, ruler.bottom()),
                 pos2(x - half_w, shoulder),
             ];
             painter.add(Shape::convex_polygon(
@@ -1639,9 +1668,9 @@ pub(super) fn paint_playhead_head(
             let poly = vec![
                 pos2(x - half_w, top),
                 pos2(x + half_w, top),
-                pos2(x + half_w * 0.78, mid),
-                pos2(x, ruler.bottom()),
-                pos2(x - half_w * 0.78, mid),
+                pos2((x + half_w * 0.78).max(tip), mid),
+                pos2(tip, ruler.bottom()),
+                pos2((x - half_w * 0.78).min(tip), mid),
             ];
             painter.add(Shape::convex_polygon(
                 poly,
@@ -1702,9 +1731,9 @@ pub(super) fn paint_playhead_head(
             painter.rect_stroke(head, 1.0, Stroke::new(1.0_f32, color));
             painter.add(Shape::convex_polygon(
                 vec![
-                    pos2(x - 3.5, head.bottom()),
-                    pos2(x + 3.5, head.bottom()),
-                    pos2(x, ruler.bottom()),
+                    pos2((tip - 3.5).max(head.left()), head.bottom()),
+                    pos2((tip + 3.5).min(head.right()), head.bottom()),
+                    pos2(tip, ruler.bottom()),
                 ],
                 rail,
                 Stroke::NONE,
@@ -1734,7 +1763,10 @@ pub(super) fn paint_ghost_head(
     let galley =
         painter.layout_no_wrap(label, FontId::proportional(10.0), ink.gamma_multiply(shown));
     let width = (galley.size().x + 9.0).max(15.0);
-    let head = Rect::from_center_size(pos2(x, ruler.bottom() - 11.5), vec2(width, 14.0));
+    let Some(center) = counter_center(painter.clip_rect(), x, width * 0.5) else {
+        return;
+    };
+    let head = Rect::from_center_size(pos2(center, ruler.bottom() - 11.5), vec2(width, 14.0));
     let rounding = match style() {
         TimelineStyle::Modern => 4.0,
         TimelineStyle::BlenderDope => 5.0,
@@ -1911,7 +1943,7 @@ mod tests {
                 set_motion(true);
                 let target = if frame == 0 { 0.0 } else { 10.0 };
                 value = glide(ctx, id, target, 0.2);
-                let keys: &[u16] = if frame < 3 { &[0] } else { &[0, 5] };
+                let keys: &[u32] = if frame < 3 { &[0] } else { &[0, 5] };
                 let ages = key_pops(ctx, id, keys);
                 if frame == 3 {
                     pops = ages;

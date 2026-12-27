@@ -216,7 +216,7 @@ enum Avatar {
 #[derive(Clone, Copy)]
 struct Follow {
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     navigated: bool,
 }
 #[derive(Clone)]
@@ -242,7 +242,7 @@ pub struct RoomSession {
     history: history::PersonalHistory,
     history_requests: VecDeque<bool>,
     last_presence: Instant,
-    sent_presence: Option<(u16, u16, u16)>,
+    sent_presence: Option<(u16, u16, u32)>,
     sync_job: Option<sync::Job>,
     rejection: Option<String>,
     /// Layers this participant may not edit, shown and enforced as locked.

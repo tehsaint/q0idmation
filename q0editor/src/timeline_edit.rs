@@ -18,12 +18,12 @@ fn q0rg_index(project: &ProjectV2, q0rg_id: u16) -> Option<usize> {
 }
 
 /// Folder rows summarize descendants; they never own independent hold frames.
-pub(crate) fn layer_frame_counts(project: &ProjectV2, q0rg_id: u16) -> HashMap<u16, u16> {
+pub(crate) fn layer_frame_counts(project: &ProjectV2, q0rg_id: u16) -> HashMap<u16, u32> {
     let Some(index) = q0rg_index(project, q0rg_id) else {
         return HashMap::new();
     };
     let q0rg = &project.q0rgs[index];
-    let mut lengths = HashMap::<u16, u16>::new();
+    let mut lengths = HashMap::<u16, u32>::new();
     // Valid model order puts descendants before their folder, so nested folder
     // lengths propagate upward in one pass, including collapsed/hidden layers.
     for layer in &q0rg.layers {
@@ -180,7 +180,7 @@ fn allocate_instance_id(used: &mut HashSet<u32>, next: &mut u32) -> Option<u32> 
     Some(value)
 }
 
-fn clear_rig_frame_range(project: &mut ProjectV2, q0rg_id: u16, first: u16, last: u16) {
+fn clear_rig_frame_range(project: &mut ProjectV2, q0rg_id: u16, first: u32, last: u32) {
     if let Some(rig) = q0s_format::rig::rig_for_q0rg_mut(project, q0rg_id) {
         for channel in &mut rig.channels {
             channel
@@ -194,8 +194,8 @@ fn clear_rig_frame_range(project: &mut ProjectV2, q0rg_id: u16, first: u16, last
 fn paste_rig_channels(
     project: &mut ProjectV2,
     q0rg_id: u16,
-    target_frame: u16,
-    width: u16,
+    target_frame: u32,
+    width: u32,
     channels: &[RigChannel],
 ) {
     if channels.is_empty() || width == 0 {
@@ -409,7 +409,7 @@ pub fn rig_layer_has_track(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> 
         .any(|placement| rig_instances.contains(&placement.instance_id))
 }
 
-pub fn rig_key_frames_for_layer(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> BTreeSet<u16> {
+pub fn rig_key_frames_for_layer(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> BTreeSet<u32> {
     let Some(rig) = q0s_format::rig::rig_for_q0rg(project, q0rg_id) else {
         return BTreeSet::new();
     };
@@ -426,12 +426,12 @@ pub fn insert_rig_key_for_layer(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let Some(rig_snapshot) = q0s_format::rig::rig_for_q0rg(project, q0rg_id).cloned() else {
         return false;
     };
-    let values = q0s_format::rig::capture_timeline_pose_values(&rig_snapshot, f32::from(frame))
+    let values = q0s_format::rig::capture_timeline_pose_values(&rig_snapshot, frame as f32)
         .into_iter()
         .filter(|value| {
             layers_for_property(project, q0rg_id, &rig_snapshot, value.property).contains(&layer_id)
@@ -462,7 +462,7 @@ pub fn delete_rig_key_for_layer(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> bool {
     let Some(snapshot) = q0s_format::rig::rig_for_q0rg(project, q0rg_id).cloned() else {
         return false;
@@ -494,8 +494,8 @@ pub fn move_rig_key_for_layer(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    from_frame: u16,
-    to_frame: u16,
+    from_frame: u32,
+    to_frame: u32,
 ) -> bool {
     if from_frame == to_frame {
         return false;
@@ -559,9 +559,9 @@ pub fn move_rig_key_for_layer(
 fn shift_rig_keys_after_removed_columns(
     project: &mut ProjectV2,
     q0rg_id: u16,
-    first_frame: u16,
-    last_frame: u16,
-    width: u16,
+    first_frame: u32,
+    last_frame: u32,
+    width: u32,
 ) {
     let Some(rig) = q0s_format::rig::rig_for_q0rg_mut(project, q0rg_id) else {
         return;
@@ -584,7 +584,7 @@ pub(crate) fn selected_frame_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
     selection: TimelineSelection,
-) -> Option<(Vec<u16>, u16, u16)> {
+) -> Option<(Vec<u16>, u32, u32)> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let anchor = q0rg
         .layers
@@ -620,7 +620,7 @@ pub fn selected_frame_cells(
     project: &ProjectV2,
     q0rg_id: u16,
     selection: TimelineSelection,
-) -> Option<Vec<(u16, u16)>> {
+) -> Option<Vec<(u16, u32)>> {
     let (layer_ids, first_frame, last_frame) = selected_frame_bounds(project, q0rg_id, selection)?;
     Some(
         layer_ids
@@ -637,7 +637,7 @@ pub fn selected_frame_cells_including_virtual(
     project: &ProjectV2,
     q0rg_id: u16,
     selection: TimelineSelection,
-) -> Option<Vec<(u16, u16)>> {
+) -> Option<Vec<(u16, u32)>> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let anchor = q0rg
         .layers
@@ -748,7 +748,7 @@ pub fn capture_frames(
                 project.layer_metadata(q0rg_id, layer_id).kind,
                 LayerKind::Force(_)
             ),
-            selected_frames: (0..=last_frame - first_frame).collect(),
+            selected_frames: None,
             explicit_keyframes,
             placements,
             frame_scripts,
@@ -767,7 +767,7 @@ pub fn capture_frames(
 pub fn capture_frame_cells(
     project: &ProjectV2,
     q0rg_id: u16,
-    selected_cells: &[(u16, u16)],
+    selected_cells: &[(u16, u32)],
 ) -> Option<TimelineFrameClipboard> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let visible_layers = q0rg
@@ -877,7 +877,7 @@ pub fn capture_frame_cells(
                 project.layer_metadata(q0rg_id, layer_id).kind,
                 LayerKind::Force(_)
             ),
-            selected_frames,
+            selected_frames: Some(selected_frames),
             explicit_keyframes,
             placements,
             frame_scripts,
@@ -891,27 +891,79 @@ pub fn capture_frame_cells(
     })
 }
 
-fn clear_frame_range(layer: &mut Layer, first_frame: u16, last_frame: u16, blank: bool) {
-    layer
-        .explicit_keyframes
-        .retain(|frame| !(first_frame..=last_frame).contains(frame));
+/// Keep individual blank keys for ordinary frame-by-frame editing. Limit the
+/// synthesized markers per edit to 256 KiB. Longer blank holds only need
+/// their boundaries and the original keys, regardless of the span in frames.
+pub(crate) fn blank_frame_markers(
+    layer: &Layer,
+    first: u32,
+    last: u32,
+    selection_cells: u64,
+    audio: &mut [(u32, u32)],
+) -> Vec<u32> {
+    const INDIVIDUAL_KEYS: u64 = 256 * 1024 / 4;
+    let mut keys = layer.explicit_keyframes.clone();
+    let mut add = |start: u32, end: u32| {
+        if start >= end {
+            return;
+        }
+        if selection_cells <= INDIVIDUAL_KEYS {
+            keys.extend(start..end);
+        } else {
+            keys.extend([start, end - 1]);
+        }
+    };
+    // Audio-only cells lose their clip without gaining a new drawing key.
+    audio.sort_unstable();
+    let mut cursor = first;
+    for &(start, end) in audio.iter() {
+        add(cursor, start);
+        cursor = cursor.max(end);
+    }
+    add(cursor, last + 1);
+    if selection_cells > INDIVIDUAL_KEYS {
+        keys.extend(
+            layer
+                .placements
+                .iter()
+                .map(|p| p.frame)
+                .filter(|f| (first..=last).contains(f)),
+        );
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn clear_matching_frames(layer: &mut Layer, selected: impl Fn(u32) -> bool) {
+    layer.explicit_keyframes.retain(|&frame| !selected(frame));
     layer
         .placements
-        .retain(|placement| !(first_frame..=last_frame).contains(&placement.frame));
+        .retain(|placement| !selected(placement.frame));
     for placement in &mut layer.placements {
-        if placement
-            .tween
-            .to_frame()
-            .is_some_and(|to_frame| (first_frame..=last_frame).contains(&to_frame))
-        {
+        if placement.tween.to_frame().is_some_and(&selected) {
             placement.tween = Tween::None;
         }
     }
-    if blank {
-        for frame in first_frame..=last_frame {
-            layer.ensure_explicit_keyframe(frame);
-        }
+}
+
+fn clear_frame_range(layer: &mut Layer, first: u32, last: u32) {
+    clear_matching_frames(layer, |frame| (first..=last).contains(&frame));
+}
+
+pub(crate) fn replace_with_blank_keys(
+    layer: &mut Layer,
+    first: u32,
+    last: u32,
+    keys: Vec<u32>,
+) -> usize {
+    let before = layer.placements.len();
+    clear_frame_range(layer, first, last);
+    if let Some(&frame) = keys.last() {
+        layer.extend_timeline_through(frame);
     }
+    layer.explicit_keyframes = keys;
+    before - layer.placements.len()
 }
 
 pub fn clear_frames(
@@ -929,14 +981,14 @@ pub fn clear_frames(
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let q0rg = &mut project.q0rgs[q0rg_index];
     let mut removed = 0;
+    let cells = layer_ids.len() as u64 * u64::from(last_frame - first_frame + 1);
     for layer_id in layer_ids {
         let layer = q0rg
             .layers
             .iter_mut()
             .find(|layer| layer.layer_id == layer_id)?;
-        let before = layer.placements.len();
-        clear_frame_range(layer, first_frame, last_frame, true);
-        removed += before - layer.placements.len();
+        let keys = blank_frame_markers(layer, first_frame, last_frame, cells, &mut []);
+        removed += replace_with_blank_keys(layer, first_frame, last_frame, keys);
     }
     Some(removed)
 }
@@ -946,7 +998,7 @@ pub fn clear_frames(
 /// cell of a shortened layer. A real blank key still stops that inheritance.
 pub(crate) fn keyframe_source_states_at(
     layer: &Layer,
-    frame: u16,
+    frame: u32,
 ) -> Vec<q0s_format::raster::ActivePlacementState> {
     let source_frame = match layer.timeline_frame_count {
         Some(0) => return Vec::new(),
@@ -962,8 +1014,8 @@ pub(crate) fn keyframe_source_states_at(
 pub(crate) struct ShapeTweenContinuation {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub frame: u16,
-    pub to_frame: u16,
+    pub frame: u32,
+    pub to_frame: u32,
     pub easing: q0s_format::v2::Easing,
 }
 
@@ -980,7 +1032,7 @@ pub(crate) fn split_shape_tweens_at_blank_keyframe(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<ShapeTweenContinuation> {
     let layer = project
         .q0rgs
@@ -1032,7 +1084,7 @@ pub(crate) fn continue_shape_tweens(
         return false;
     };
     // Keyframes whose drawings already morph, and where to.
-    let mut spans = BTreeMap::<u16, Tween>::new();
+    let mut spans = BTreeMap::<u32, Tween>::new();
     for placement in &layer.placements {
         if placement.tween.is_shape() {
             spans.entry(placement.frame).or_insert(placement.tween);
@@ -1162,8 +1214,8 @@ impl BakedShapes {
 /// (Shape tweens carry on in [`BakedShapes::keyframe_placements`].)
 pub(crate) fn continued_motion_tween(
     source_tween: Tween,
-    frame: u16,
-    next_key: Option<u16>,
+    frame: u32,
+    next_key: Option<u32>,
 ) -> Tween {
     match source_tween.to_frame() {
         Some(to_frame) if source_tween.is_motion() && to_frame > frame => {
@@ -1195,7 +1247,7 @@ pub fn materialize_selected_keyframes(
 pub fn materialize_keyframes_at_cells(
     project: &mut ProjectV2,
     q0rg_id: u16,
-    cells: &[(u16, u16)],
+    cells: &[(u16, u32)],
 ) -> Option<usize> {
     let mut audio_created = 0;
     for (layer_id, frame) in cells.iter().copied().collect::<BTreeSet<_>>() {
@@ -1219,10 +1271,10 @@ pub fn materialize_keyframes_at_cells(
         return Some(audio_created);
     }
 
-    let mut max_frame_by_layer = BTreeMap::<u16, u16>::new();
-    let mut insertions = Vec::<(u16, u16, usize, q0s_format::v2::Placement)>::new();
-    let mut blank_keys = Vec::<(u16, u16)>::new();
-    let mut tween_retargets = HashMap::<(u16, usize), u16>::new();
+    let mut max_frame_by_layer = BTreeMap::<u16, u32>::new();
+    let mut insertions = Vec::<(u16, u32, usize, q0s_format::v2::Placement)>::new();
+    let mut blank_keys = Vec::<(u16, u32)>::new();
+    let mut tween_retargets = HashMap::<(u16, usize), u32>::new();
     let mut created_cells = 0usize;
     let mut baked_shapes = BakedShapes::new(project);
     let new_keys = selected.clone();
@@ -1263,7 +1315,7 @@ pub fn materialize_keyframes_at_cells(
             placement.transform = state.transform;
             placement.fx = state.fx;
             let next_key = new_keys
-                .range((layer_id, frame.saturating_add(1))..=(layer_id, u16::MAX))
+                .range((layer_id, frame.saturating_add(1))..=(layer_id, u32::MAX))
                 .next()
                 .map(|(_, next)| *next);
             placement.tween = continued_motion_tween(source.tween, frame, next_key);
@@ -1355,17 +1407,13 @@ pub fn remove_selected_keyframes(
             .layers
             .iter_mut()
             .find(|layer| layer.layer_id == layer_id)?;
-        for frame in first_frame.max(1)..=last_frame {
-            if !layer.has_keyframe(frame) {
-                continue;
-            }
-            layer.remove_keyframe(frame);
-            for placement in &mut layer.placements {
-                if placement.tween.to_frame() == Some(frame) {
-                    placement.tween = Tween::None;
-                }
-            }
-            removed += 1;
+        let keys = layer.keyframe_frames();
+        let first = first_frame.max(1);
+        let start = keys.partition_point(|&f| f < first);
+        let end = keys.partition_point(|&f| f <= last_frame);
+        if start < end {
+            removed += end - start;
+            clear_frame_range(layer, first, last_frame);
         }
     }
     Some(removed)
@@ -1382,8 +1430,8 @@ pub fn insert_hold_frame_before(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
-) -> Option<u16> {
+    frame: u32,
+) -> Option<u32> {
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let old_count = project.q0rgs[q0rg_index].frame_count;
     if old_count == 0 || frame >= old_count {
@@ -1453,16 +1501,16 @@ pub fn insert_hold_frame_before(
 pub fn insert_hold_frames_after_selected_cells(
     project: &mut ProjectV2,
     q0rg_id: u16,
-    cells: &[(u16, u16)],
-) -> Option<(u16, Vec<(u16, u16)>)> {
+    cells: &[(u16, u32)],
+) -> Option<(u32, Vec<(u16, u32)>)> {
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let old_frame_count = project.q0rgs[q0rg_index].frame_count;
     if old_frame_count == 0 {
         return None;
     }
 
-    let mut insertion_frames = BTreeMap::<u16, u16>::new();
-    let mut extend_through_frames = BTreeMap::<u16, u16>::new();
+    let mut insertion_frames = BTreeMap::<u16, u32>::new();
+    let mut extend_through_frames = BTreeMap::<u16, u32>::new();
     for &(layer_id, frame) in cells {
         if project.layer_is_folder(q0rg_id, layer_id) {
             continue;
@@ -1649,9 +1697,9 @@ pub fn extend_layer_through_frame(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     continue_matching_end_layers: bool,
-) -> Option<u16> {
+) -> Option<u32> {
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let old_frame_count = project.q0rgs[q0rg_index].frame_count;
     if old_frame_count == 0 || project.layer_is_folder(q0rg_id, layer_id) {
@@ -1713,7 +1761,7 @@ pub fn remove_selected_frame_columns(
     project: &mut ProjectV2,
     q0rg_id: u16,
     selection: TimelineSelection,
-) -> Option<u16> {
+) -> Option<u32> {
     let (_, first_frame, last_frame) = selected_frame_bounds(project, q0rg_id, selection)?;
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let drawable_layer_ids = project.q0rgs[q0rg_index]
@@ -1893,139 +1941,189 @@ pub fn remove_selected_frame_columns(
     Some(width)
 }
 
+// Rectangles stay a single half-open interval per layer. Only a disjoint
+// selection needs a list, sorted once for binary-searching each stored key.
+enum LayerCut {
+    Range(std::ops::Range<u32>),
+    Cells(Vec<u32>),
+}
+
+impl LayerCut {
+    fn removed_before(&self, frame: u32) -> u32 {
+        match self {
+            Self::Range(range) => frame.min(range.end).saturating_sub(range.start),
+            Self::Cells(cells) => cells.partition_point(|&f| f < frame) as u32,
+        }
+    }
+
+    fn compact(&self, frame: u32) -> Option<u32> {
+        let shift = self.removed_before(frame);
+        let removed = match self {
+            Self::Range(range) => range.contains(&frame),
+            Self::Cells(cells) => cells.get(shift as usize) == Some(&frame),
+        };
+        (!removed).then_some(frame - shift)
+    }
+}
+
+/// A validated layer-local edit. Intersect the selection with the real span
+/// of each track before checking locks, recording undo or moving anything.
+pub(crate) struct FrameRemoval {
+    q0rg_id: u16,
+    cuts: HashMap<u16, LayerCut>,
+    pub first_layer_id: u16,
+    pub first_frame: u32,
+}
+
+impl FrameRemoval {
+    pub fn from_range(
+        project: &ProjectV2,
+        q0rg_id: u16,
+        selection: TimelineSelection,
+    ) -> Option<Self> {
+        let (layers, first_frame, last_frame) = selected_frame_bounds(project, q0rg_id, selection)?;
+        let lengths = layer_frame_counts(project, q0rg_id);
+        let mut cuts = HashMap::new();
+        let mut first_layer_id = None;
+        for id in layers {
+            let end = (last_frame + 1).min(lengths[&id]);
+            if first_frame < end {
+                first_layer_id.get_or_insert(id);
+                cuts.insert(id, LayerCut::Range(first_frame..end));
+            }
+        }
+        Some(Self {
+            q0rg_id,
+            cuts,
+            first_layer_id: first_layer_id?,
+            first_frame,
+        })
+    }
+
+    pub fn from_cells(project: &ProjectV2, q0rg_id: u16, cells: &[(u16, u32)]) -> Option<Self> {
+        let lengths = layer_frame_counts(project, q0rg_id);
+        let mut grouped = HashMap::<u16, Vec<u32>>::new();
+        let mut first_layer_id = None;
+        let mut first_frame = u32::MAX;
+        for &(id, frame) in cells {
+            if frame < lengths.get(&id).copied().unwrap_or(0)
+                && !project.layer_is_folder(q0rg_id, id)
+            {
+                first_layer_id.get_or_insert(id);
+                first_frame = first_frame.min(frame);
+                grouped.entry(id).or_default().push(frame);
+            }
+        }
+        let cuts = grouped
+            .into_iter()
+            .map(|(id, mut frames)| {
+                frames.sort_unstable();
+                frames.dedup();
+                (id, LayerCut::Cells(frames))
+            })
+            .collect();
+        Some(Self {
+            q0rg_id,
+            cuts,
+            first_layer_id: first_layer_id?,
+            first_frame,
+        })
+    }
+
+    pub fn layer_ids(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
+        self.cuts.keys().copied()
+    }
+
+    pub fn apply(&self, project: &mut ProjectV2) -> u64 {
+        let Some(index) = q0rg_index(project, self.q0rg_id) else {
+            return 0;
+        };
+        project.runtime.frame_scripts.retain_mut(|script| {
+            if script.q0rg_id != self.q0rg_id {
+                return true;
+            }
+            let Some(cut) = self.cuts.get(&script.layer_id) else {
+                return true;
+            };
+            let Some(frame) = cut.compact(script.frame) else {
+                return false;
+            };
+            script.frame = frame;
+            true
+        });
+
+        project.audio_clips.retain_mut(|clip| {
+            if clip.q0rg_id != self.q0rg_id {
+                return true;
+            }
+            let Some(cut) = self.cuts.get(&clip.layer_id) else {
+                return true;
+            };
+            let Some(start) = cut.compact(clip.start_frame) else {
+                return false;
+            };
+            if let Some(duration) = clip.duration_frames {
+                let end = clip.start_frame.saturating_add(duration);
+                let inside = cut.removed_before(end) - cut.removed_before(clip.start_frame);
+                if duration <= inside {
+                    return false;
+                }
+                clip.duration_frames = Some(duration - inside);
+            }
+            clip.start_frame = start;
+            true
+        });
+
+        let q0rg = &mut project.q0rgs[index];
+        let mut removed = 0u64;
+        for layer in &mut q0rg.layers {
+            let Some(cut) = self.cuts.get(&layer.layer_id) else {
+                continue;
+            };
+            layer.placements.retain_mut(|placement| {
+                let Some(frame) = cut.compact(placement.frame) else {
+                    return false;
+                };
+                placement.frame = frame;
+                if let Some(to_frame) = placement.tween.to_frame() {
+                    placement.tween = match cut.compact(to_frame) {
+                        Some(to_frame) => placement.tween.with_to_frame(to_frame),
+                        None => Tween::None,
+                    };
+                }
+                true
+            });
+            // Compaction is strictly increasing on surviving keys.
+            layer.explicit_keyframes.retain_mut(|key| {
+                let Some(frame) = cut.compact(*key) else {
+                    return false;
+                };
+                *key = frame;
+                true
+            });
+            let length = layer.timeline_frame_count.unwrap_or(q0rg.frame_count);
+            let count = cut.removed_before(length);
+            removed += u64::from(count);
+            layer.timeline_frame_count = Some(length - count);
+        }
+        sync_folder_timelines(project, self.q0rg_id);
+        removed
+    }
+}
+
 /// Remove selected frame cells from only their own layers. Later content on
-/// each affected layer shifts left by the number of removed cells before it;
-/// every unselected layer stays unchanged. The shared tail follows real tracks.
+/// each affected layer shifts left by the number of removed cells before it.
 pub fn remove_selected_frame_cells(
     project: &mut ProjectV2,
     q0rg_id: u16,
-    cells: &[(u16, u16)],
+    cells: &[(u16, u32)],
 ) -> Option<usize> {
-    let q0rg_index = q0rg_index(project, q0rg_id)?;
-    let frame_count = project.q0rgs[q0rg_index].frame_count;
-    if frame_count == 0 {
-        return Some(0);
-    }
-
-    let layer_frame_counts = project.q0rgs[q0rg_index]
-        .layers
-        .iter()
-        .map(|layer| {
-            (
-                layer.layer_id,
-                layer.timeline_frame_count.unwrap_or(frame_count),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-
-    let mut removed_by_layer = BTreeMap::<u16, BTreeSet<u16>>::new();
-    for &(layer_id, frame) in cells {
-        if frame >= layer_frame_counts.get(&layer_id).copied().unwrap_or(0)
-            || project.layer_is_folder(q0rg_id, layer_id)
-        {
-            continue;
-        }
-        removed_by_layer.entry(layer_id).or_default().insert(frame);
-    }
-    removed_by_layer.retain(|_, frames| !frames.is_empty());
-    if removed_by_layer.is_empty() {
-        return Some(0);
-    }
-
-    project.runtime.frame_scripts.retain_mut(|script| {
-        if script.q0rg_id != q0rg_id {
-            return true;
-        }
-        let Some(removed_frames) = removed_by_layer.get(&script.layer_id) else {
-            return true;
-        };
-        let Some(frame) = compact_frame_after_removal(script.frame, removed_frames) else {
-            return false;
-        };
-        script.frame = frame;
-        true
-    });
-
-    let old_audio = std::mem::take(&mut project.audio_clips);
-    let mut shifted_audio = Vec::with_capacity(old_audio.len());
-    for mut clip in old_audio {
-        if clip.q0rg_id != q0rg_id {
-            shifted_audio.push(clip);
-            continue;
-        }
-        let Some(removed_frames) = removed_by_layer.get(&clip.layer_id) else {
-            shifted_audio.push(clip);
-            continue;
-        };
-        let Some(start_frame) = compact_frame_after_removal(clip.start_frame, removed_frames)
-        else {
-            continue;
-        };
-        if let Some(duration) = clip.duration_frames {
-            let old_end = clip.start_frame.saturating_add(duration);
-            let removed_inside = removed_frames
-                .iter()
-                .filter(|&&f| f > clip.start_frame && f < old_end)
-                .count() as u16;
-            let remaining = duration.saturating_sub(removed_inside);
-            if remaining == 0 {
-                continue;
-            }
-            clip.duration_frames = Some(remaining);
-        }
-        clip.start_frame = start_frame;
-        shifted_audio.push(clip);
-    }
-    project.audio_clips = shifted_audio;
-
-    let q0rg = &mut project.q0rgs[q0rg_index];
-    for (layer_id, removed_frames) in &removed_by_layer {
-        let layer = q0rg
-            .layers
-            .iter_mut()
-            .find(|layer| layer.layer_id == *layer_id)?;
-
-        let mut shifted_placements = Vec::with_capacity(layer.placements.len());
-        for mut placement in layer.placements.drain(..) {
-            let Some(frame) = compact_frame_after_removal(placement.frame, removed_frames) else {
-                continue;
-            };
-            placement.frame = frame;
-            if let Some(to_frame) = placement.tween.to_frame() {
-                placement.tween = match compact_frame_after_removal(to_frame, removed_frames) {
-                    Some(to_frame) => placement.tween.with_to_frame(to_frame),
-                    None => Tween::None,
-                };
-            }
-            shifted_placements.push(placement);
-        }
-        layer.placements = shifted_placements;
-
-        layer.explicit_keyframes = std::mem::take(&mut layer.explicit_keyframes)
-            .into_iter()
-            .filter_map(|frame| compact_frame_after_removal(frame, removed_frames))
-            .collect();
-        layer.explicit_keyframes.sort_unstable();
-        layer.explicit_keyframes.dedup();
-
-        let old_layer_length = layer_frame_counts
-            .get(layer_id)
-            .copied()
-            .unwrap_or(frame_count);
-        let new_layer_length = old_layer_length.saturating_sub(removed_frames.len() as u16);
-        layer.timeline_frame_count = (new_layer_length < frame_count).then_some(new_layer_length);
-    }
-
-    sync_folder_timelines(project, q0rg_id);
-    Some(removed_by_layer.values().map(BTreeSet::len).sum())
-}
-
-fn compact_frame_after_removal(frame: u16, removed_frames: &BTreeSet<u16>) -> Option<u16> {
-    if removed_frames.contains(&frame) {
-        return None;
-    }
-    let shift = u16::try_from(removed_frames.range(..frame).count()).ok()?;
-    frame.checked_sub(shift)
+    q0rg_index(project, q0rg_id)?;
+    // For explicit cells the removed count is bounded by the input slice.
+    Some(
+        FrameRemoval::from_cells(project, q0rg_id, cells)
+            .map_or(0, |cut| cut.apply(project) as usize),
+    )
 }
 
 /// Remove source cells for a drag-move without turning every vacated cell into
@@ -2053,7 +2151,7 @@ fn remove_frames_for_move(
             .iter_mut()
             .find(|layer| layer.layer_id == layer_id)?;
         let before = layer.placements.len();
-        clear_frame_range(layer, first_frame, last_frame, false);
+        clear_frame_range(layer, first_frame, last_frame);
         if first_frame == 0 {
             layer.ensure_explicit_keyframe(0);
         }
@@ -2146,7 +2244,7 @@ pub fn paste_frames(
     project: &mut ProjectV2,
     q0rg_id: u16,
     target_layer_id: u16,
-    target_frame: u16,
+    target_frame: u32,
     clipboard: &TimelineFrameClipboard,
 ) -> Option<TimelineSelection> {
     if clipboard.width == 0
@@ -2155,6 +2253,7 @@ pub fn paste_frames(
     {
         return None;
     }
+    let last_frame = target_frame.checked_add(clipboard.width)? - 1;
     q0s_format::v2::validate_q0rg_insertions(
         project,
         q0rg_id,
@@ -2170,7 +2269,6 @@ pub fn paste_frames(
     if target_layer_ids.len() != clipboard.rows.len() {
         return None;
     }
-    let last_frame = target_frame.saturating_add(clipboard.width - 1);
     let q0rg_index = q0rg_index(project, q0rg_id)?;
     let mut used_ids = used_instance_ids(project);
     let mut next_id = 1_u32;
@@ -2204,22 +2302,23 @@ pub fn paste_frames(
         }
         prepared_rows.push(prepared);
     }
-    let target_layer_set = target_layer_ids.iter().copied().collect::<HashSet<_>>();
-    let selected_target_cells = target_layer_ids
+    let selected = |row: &TimelineFrameClipboardRow, frame: u32| {
+        (target_frame..=last_frame).contains(&frame)
+            && row
+                .selected_frames
+                .as_ref()
+                .is_none_or(|offsets| offsets.binary_search(&(frame - target_frame)).is_ok())
+    };
+    let targets = target_layer_ids
         .iter()
         .copied()
         .zip(&clipboard.rows)
-        .flat_map(|(layer_id, row)| {
-            row.selected_frames
-                .iter()
-                .copied()
-                .map(move |relative_frame| (layer_id, target_frame.saturating_add(relative_frame)))
-        })
-        .collect::<HashSet<_>>();
+        .collect::<HashMap<_, _>>();
     project.runtime.frame_scripts.retain(|script| {
         script.q0rg_id != q0rg_id
-            || !target_layer_set.contains(&script.layer_id)
-            || !selected_target_cells.contains(&(script.layer_id, script.frame))
+            || !targets
+                .get(&script.layer_id)
+                .is_some_and(|row| selected(row, script.frame))
     });
     let mut pasted_scripts = Vec::<FrameScript>::new();
     for (layer_id, row) in target_layer_ids.iter().copied().zip(&clipboard.rows) {
@@ -2245,13 +2344,14 @@ pub fn paste_frames(
                 .iter_mut()
                 .find(|layer| layer.layer_id == layer_id)?;
             layer.extend_timeline_through(last_frame);
-            for relative_frame in &row.selected_frames {
-                let frame = target_frame.saturating_add(*relative_frame);
-                clear_frame_range(layer, frame, frame, false);
-            }
-            for relative_frame in &row.explicit_keyframes {
-                layer.ensure_explicit_keyframe(target_frame.saturating_add(*relative_frame));
-            }
+            clear_matching_frames(layer, |frame| selected(row, frame));
+            layer.explicit_keyframes.extend(
+                row.explicit_keyframes
+                    .iter()
+                    .map(|&offset| target_frame + offset),
+            );
+            layer.explicit_keyframes.sort_unstable();
+            layer.explicit_keyframes.dedup();
             for mut placement in prepared {
                 placement.frame = target_frame.saturating_add(placement.frame);
                 if let Some(to_frame) = placement.tween.to_frame() {
@@ -2261,7 +2361,7 @@ pub fn paste_frames(
                 }
                 layer.push_placement(placement);
             }
-            if row.selected_frames.contains(&0) && !layer.has_keyframe(target_frame) {
+            if selected(row, target_frame) && !layer.has_keyframe(target_frame) {
                 layer.ensure_explicit_keyframe(target_frame);
             }
         }
@@ -2291,14 +2391,16 @@ pub fn pasted_frame_cells(
     project: &ProjectV2,
     q0rg_id: u16,
     target_layer_id: u16,
-    target_frame: u16,
+    target_frame: u32,
     clipboard: &TimelineFrameClipboard,
-) -> Vec<(u16, u16)> {
+) -> Vec<(u16, u32)> {
     target_frame_layer_ids(project, q0rg_id, target_layer_id, clipboard.rows.len())
         .into_iter()
         .zip(&clipboard.rows)
         .flat_map(|(layer_id, row)| {
             row.selected_frames
+                .as_deref()
+                .unwrap_or_default()
                 .iter()
                 .copied()
                 .map(move |relative_frame| (layer_id, target_frame.saturating_add(relative_frame)))
@@ -2323,7 +2425,7 @@ struct CrossingTween {
     layer_id: u16,
     /// Keyframe of the tweened placement and its position among that
     /// keyframe's placements, which survives the move.
-    frame: u16,
+    frame: u32,
     ordinal: usize,
     target: q0s_format::v2::Target,
     tween: Tween,
@@ -2349,7 +2451,7 @@ fn crossing_tweens(
         if !layer_ids.contains(&layer.layer_id) {
             continue;
         }
-        let mut ordinals = HashMap::<u16, usize>::new();
+        let mut ordinals = HashMap::<u32, usize>::new();
         for placement in &layer.placements {
             let ordinal = ordinals.entry(placement.frame).or_insert(0);
             let own = *ordinal;
@@ -2381,7 +2483,7 @@ fn reconnect_moved_tweens(
     q0rg_id: u16,
     crossing: Vec<CrossingTween>,
     stayed_on_layer: &HashSet<u16>,
-    delta: i32,
+    delta: i64,
 ) {
     let Some(q0rg) = project
         .q0rgs
@@ -2390,7 +2492,7 @@ fn reconnect_moved_tweens(
     else {
         return;
     };
-    let moved = |frame: u16| u16::try_from(i32::from(frame) + delta).ok();
+    let moved = |frame: u32| u32::try_from(i64::from(frame) + delta).ok();
     for link in crossing {
         if !stayed_on_layer.contains(&link.layer_id) {
             continue;
@@ -2445,7 +2547,7 @@ pub fn move_frames(
     q0rg_id: u16,
     selection: TimelineSelection,
     target_layer_id: u16,
-    target_frame: u16,
+    target_frame: u32,
 ) -> Option<TimelineSelection> {
     let crossing = crossing_tweens(project, q0rg_id, selection);
     let (source_layer_ids, first_frame, _) = selected_frame_bounds(project, q0rg_id, selection)?;
@@ -2453,6 +2555,7 @@ pub fn move_frames(
     if !compatible_frame_rows(project, q0rg_id, target_layer_id, &clipboard) {
         return None;
     }
+    target_frame.checked_add(clipboard.width)?;
     remove_frames_for_move(project, q0rg_id, selection)?;
     let moved = paste_frames(project, q0rg_id, target_layer_id, target_frame, &clipboard)?;
     let stayed_on_layer = source_layer_ids
@@ -2471,7 +2574,7 @@ pub fn move_frames(
         q0rg_id,
         crossing,
         &stayed_on_layer,
-        i32::from(target_frame) - i32::from(first_frame),
+        i64::from(target_frame) - i64::from(first_frame),
     );
     Some(moved)
 }
@@ -2793,8 +2896,8 @@ pub struct Q0rgifyResult {
     pub new_q0rg_id: u16,
     pub anchor_layer_id: u16,
     pub placement_idx: usize,
-    pub first_frame: u16,
-    pub last_frame: u16,
+    pub first_frame: u32,
+    pub last_frame: u32,
     pub layer_count: usize,
 }
 
@@ -2807,8 +2910,8 @@ pub fn q0rgify_frames(
     project: &mut ProjectV2,
     parent_q0rg_id: u16,
     layer_ids_bottom_to_top: &[u16],
-    first_frame: u16,
-    last_frame: u16,
+    first_frame: u32,
+    last_frame: u32,
     new_q0rg_name: String,
 ) -> Result<Q0rgifyResult, &'static str> {
     use q0s_format::v2::{Placement, PlacementFx, Q0rg, Target, Transform2D, Vec2};
@@ -2900,7 +3003,7 @@ pub fn q0rgify_frames(
                     None
                 };
                 let active_last = last_frame.min(eff_len.saturating_sub(1));
-                let mut explicit_keyframes: Vec<u16> = layer
+                let mut explicit_keyframes: Vec<u32> = layer
                     .explicit_keyframes
                     .iter()
                     .copied()
@@ -3171,7 +3274,7 @@ pub fn q0rgify_frames(
             let Some(layer) = parent.layers.iter_mut().find(|l| l.layer_id == layer_id) else {
                 continue;
             };
-            clear_frame_range(layer, first_frame, last_frame, false);
+            clear_frame_range(layer, first_frame, last_frame);
             if layer_id == anchor_layer_id {
                 layer.extend_timeline_through(last_frame);
                 let target = Target::Q0rg(new_q0rg_id);
@@ -3223,7 +3326,7 @@ pub fn q0rgify_frames(
 fn q0rg_registration_top_left(project: &ProjectV2, q0rg_id: u16) -> Option<(f32, f32)> {
     let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
     let mut sample_frames = BTreeSet::new();
-    sample_frames.insert(0_u16);
+    sample_frames.insert(0_u32);
     sample_frames.insert(q0rg.frame_count.saturating_sub(1));
     for layer in &q0rg.layers {
         for placement in &layer.placements {
@@ -3290,7 +3393,7 @@ mod tests {
         project
     }
 
-    fn placement(frame: u16, x: f32, tween: Tween) -> Placement {
+    fn placement(frame: u32, x: f32, tween: Tween) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,
@@ -3316,7 +3419,7 @@ mod tests {
         project
     }
 
-    fn tween_at(project: &ProjectV2, frame: u16) -> Tween {
+    fn tween_at(project: &ProjectV2, frame: u32) -> Tween {
         project.q0rgs[0].layers[0]
             .placements
             .iter()
@@ -3739,6 +3842,164 @@ mod tests {
     }
 
     #[test]
+    fn remove_two_billion_frames_moves_only_the_selected_track() {
+        let mut project = timeline_project();
+        let end = 2_000_000_010;
+        let stage = &mut project.q0rgs[0];
+        stage.frame_count = end + 5;
+        stage.layers[0].explicit_keyframes = vec![0, 9, 10, end - 1, end, end + 4];
+        stage.layers[0].placements = vec![
+            placement(0, 0., Tween::Linear { to_frame: end }),
+            placement(9, 1., Tween::Linear { to_frame: 10 }),
+            placement(10, 2., Tween::None),
+            placement(end - 1, 3., Tween::None),
+            placement(end, 4., Tween::None),
+        ];
+        let mut neighbor = stage.layers[0].clone();
+        neighbor.layer_id = 2;
+        stage.layers.truncate(1);
+        stage.layers.push(neighbor.clone());
+        project.runtime.frame_scripts = [9, 10, end - 1, end]
+            .map(|frame| FrameScript {
+                q0rg_id: 1,
+                layer_id: 1,
+                frame,
+                source: "x = 1".into(),
+            })
+            .to_vec();
+        let clip = q0s_format::v2::AudioClip {
+            q0rg_id: 1,
+            layer_id: 1,
+            asset_id: 1,
+            start_frame: 8,
+            duration_frames: Some(end - 6),
+            source_offset_samples: 15,
+            gain: 1.,
+            muted: false,
+            pan: 0.,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+        };
+        project.audio_clips = vec![
+            clip,
+            q0s_format::v2::AudioClip {
+                start_frame: 10,
+                duration_frames: Some(1),
+                ..clip
+            },
+            q0s_format::v2::AudioClip {
+                start_frame: end,
+                duration_frames: None,
+                ..clip
+            },
+        ];
+        let cut = FrameRemoval::from_range(
+            &project,
+            1,
+            TimelineSelection {
+                anchor_layer_id: 1,
+                anchor_frame: 10,
+                focus_layer_id: 1,
+                focus_frame: end - 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(cut.apply(&mut project), 2_000_000_000);
+        let stage = &project.q0rgs[0];
+        assert_eq!(stage.frame_count, end + 5);
+        assert_eq!(stage.layers[1], neighbor);
+        let layer = &stage.layers[0];
+        assert_eq!(layer.timeline_frame_count, Some(15));
+        assert_eq!(layer.explicit_keyframes, [0, 9, 10, 14]);
+        assert_eq!(layer.placements.len(), 3);
+        assert_eq!(layer.placements[0].tween, Tween::Linear { to_frame: 10 });
+        assert_eq!(layer.placements[1].tween, Tween::None);
+        assert_eq!(layer.placements[2].frame, 10);
+        assert_eq!(
+            project
+                .runtime
+                .frame_scripts
+                .iter()
+                .map(|s| s.frame)
+                .collect::<Vec<_>>(),
+            [9, 10]
+        );
+        assert_eq!(project.audio_clips.len(), 2);
+        assert_eq!(project.audio_clips[0].duration_frames, Some(4));
+        assert_eq!(project.audio_clips[1].start_frame, 10);
+        assert_eq!(project.audio_clips[1].duration_frames, None);
+    }
+
+    #[test]
+    fn removing_entire_tracks_clips_each_cut_and_counts_beyond_u32() {
+        let mut project = timeline_project();
+        let stage = &mut project.q0rgs[0];
+        stage.frame_count = u32::MAX;
+        let mut short = stage.layers[0].clone();
+        short.layer_id = 2;
+        short.timeline_frame_count = Some(20);
+        stage.layers.push(short);
+        let cut = FrameRemoval::from_range(
+            &project,
+            1,
+            TimelineSelection {
+                anchor_layer_id: 1,
+                anchor_frame: 0,
+                focus_layer_id: 2,
+                focus_frame: u32::MAX - 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(cut.apply(&mut project), u64::from(u32::MAX) + 20);
+        let stage = &project.q0rgs[0];
+        assert_eq!(stage.frame_count, 1);
+        assert!(stage
+            .layers
+            .iter()
+            .all(|l| l.timeline_frame_count == Some(0)));
+        q0s_format::v2::write(&project).unwrap();
+    }
+
+    #[test]
+    fn cut_and_paste_a_two_billion_frame_hold_stays_sparse() {
+        let mut project = timeline_project();
+        let stage = &mut project.q0rgs[0];
+        stage.frame_count = u32::MAX;
+        stage.layers[0].explicit_keyframes = vec![0, 1, 2_000_000_000, 2_000_000_050];
+        let selection = TimelineSelection {
+            anchor_layer_id: 1,
+            anchor_frame: 1,
+            focus_layer_id: 1,
+            focus_frame: 2_000_000_000,
+        };
+        let clipboard = capture_frames(&project, 1, selection).unwrap();
+        assert!(clipboard.rows[0].selected_frames.is_none());
+        assert_eq!(clipboard.width, 2_000_000_000);
+        clear_frames(&mut project, 1, selection).unwrap();
+        let at = u32::MAX - clipboard.width;
+        assert!(paste_frames(&mut project, 1, 1, at + 1, &clipboard).is_none());
+        paste_frames(&mut project, 1, 1, at, &clipboard).unwrap();
+        assert_eq!(
+            project.q0rgs[0].layers[0].explicit_keyframes,
+            [0, 1, 2_000_000_000, 2_000_000_050, at, u32::MAX - 1]
+        );
+    }
+
+    #[test]
+    fn disjoint_removals_deduplicate_and_respect_short_tracks() {
+        let mut project = timeline_project();
+        let layer = &mut project.q0rgs[0].layers[0];
+        layer.timeline_frame_count = Some(6);
+        layer.explicit_keyframes = vec![0, 1, 3, 4, 5];
+        let cells = [(1, 4), (1, 1), (1, 4), (1, 6), (1, u32::MAX)];
+        assert_eq!(
+            remove_selected_frame_cells(&mut project, 1, &cells),
+            Some(2)
+        );
+        assert_eq!(project.q0rgs[0].layers[0].explicit_keyframes, [0, 2, 3]);
+    }
+
+    #[test]
     fn removing_selected_frame_columns_shifts_keys_blanks_and_tween_targets() {
         let mut project = timeline_project();
         let q0rg = &mut project.q0rgs[0];
@@ -4081,7 +4342,7 @@ mod tests {
         assert!(!project.layer_is_folder(1, layer_id));
     }
 
-    fn add_timeline_test_rig(project: &mut ProjectV2, keys: &[(u16, f32)]) {
+    fn add_timeline_test_rig(project: &mut ProjectV2, keys: &[(u32, f32)]) {
         crate::rigging::ensure_rig(project, 1).expect("create test rig");
         let rig = q0s_format::rig::rig_for_q0rg_mut(project, 1).unwrap();
         rig.controls.push(q0s_format::v2::RigControl {
@@ -4109,7 +4370,7 @@ mod tests {
         });
     }
 
-    fn rig_key_frames(project: &ProjectV2) -> Vec<u16> {
+    fn rig_key_frames(project: &ProjectV2) -> Vec<u32> {
         q0s_format::rig::rig_for_q0rg(project, 1).unwrap().channels[0]
             .keys
             .iter()
@@ -4626,7 +4887,7 @@ mod tests {
         assert!(placed.fx.q0rg_playback.placement_relative);
 
         // Placement-relative playback starts at symbol frame 0 on parent frame 5.
-        for offset in 0..8_u16 {
+        for offset in 0..8_u32 {
             let resolved = placed
                 .fx
                 .q0rg_playback

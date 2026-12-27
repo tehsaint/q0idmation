@@ -47,23 +47,23 @@ fn linkable(project: &ProjectV2, q0rg: &Q0rg, layer_id: u16) -> bool {
 
 /// Where the camera's view sits on the stage at `frame`: the stage's own
 /// rectangle mapped through it, so the identity camera is the identity.
-fn camera_frame(project: &ProjectV2, q0rg_id: u16, frame: u16) -> Option<Affine> {
+fn camera_frame(project: &ProjectV2, q0rg_id: u16, frame: u32) -> Option<Affine> {
     project.camera_affine_in(q0rg_id, frame).inverse()
 }
 
 /// How far the camera's parent has carried it at `frame`: where the parent
 /// layer's object sits, added to the camera's own keyed centre. None when the
 /// camera follows nothing or its parent is empty there.
-pub fn camera_offset(project: &ProjectV2, frame: u16) -> Option<(f32, f32)> {
+pub fn camera_offset(project: &ProjectV2, frame: u32) -> Option<(f32, f32)> {
     camera_offset_in(project, project.meta.entry_q0rg_id, frame)
 }
 
 /// `camera_offset` for the camera of the scene rooted at `scene`.
-pub fn camera_offset_in(project: &ProjectV2, scene: u16, frame: u16) -> Option<(f32, f32)> {
+pub fn camera_offset_in(project: &ProjectV2, scene: u16, frame: u32) -> Option<(f32, f32)> {
     let parent = parent_of(project, scene, CAMERA_LAYER)?;
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == scene)?;
     let rig = crate::rig::rig_for_q0rg(project, scene)
-        .map(|rig| crate::rig::evaluate_rig(rig, f32::from(frame), &[]));
+        .map(|rig| crate::rig::evaluate_rig(rig, frame as f32, &[]));
     let world = layer_world(project, q0rg, parent, frame, rig.as_ref())?;
     Some((world.tx, world.ty))
 }
@@ -123,7 +123,7 @@ pub fn layer_world(
     project: &ProjectV2,
     q0rg: &Q0rg,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     rig: Option<&RigPose>,
 ) -> Option<Affine> {
     let mut chain = Vec::new();
@@ -161,7 +161,7 @@ pub fn layer_world(
 fn first_object(
     q0rg: &Q0rg,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     rig: Option<&RigPose>,
 ) -> Option<(Affine, bool)> {
     let layer = layer(q0rg, layer_id)?;
@@ -183,12 +183,12 @@ pub fn parent_world(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<Affine> {
     let parent = parent_of(project, q0rg_id, layer_id)?;
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let rig = crate::rig::rig_for_q0rg(project, q0rg_id)
-        .map(|rig| crate::rig::evaluate_rig(rig, f32::from(frame), &[]));
+        .map(|rig| crate::rig::evaluate_rig(rig, frame as f32, &[]));
     layer_world(project, q0rg, parent, frame, rig.as_ref())
 }
 
@@ -197,7 +197,7 @@ pub fn parent_world(
 pub fn parent_bindings(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rig: Option<&RigPose>,
 ) -> Vec<ResolvedRigBinding> {
     let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) else {
@@ -247,7 +247,7 @@ pub fn q0rg_pose(
 ) -> Option<RigPose> {
     let rig = crate::rig::rig_for_q0rg(project, q0rg_id)
         .map(|rig| crate::rig::evaluate_rig(rig, frame, overrides));
-    let whole_frame = frame.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+    let whole_frame = frame.round() as u32;
     merge_into(project, q0rg_id, whole_frame, rig)
 }
 
@@ -256,7 +256,7 @@ pub fn q0rg_pose(
 pub fn merge_into(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rig: Option<RigPose>,
 ) -> Option<RigPose> {
     if !has_parents(project, q0rg_id) {
@@ -370,7 +370,7 @@ pub fn set_parent(
         return Ok(());
     }
     // Each keyframe's place on the stage, under the old parent.
-    let frames: Vec<(usize, u16)> = project
+    let frames: Vec<(usize, u32)> = project
         .q0rgs
         .iter()
         .find(|q0rg| q0rg.q0rg_id == q0rg_id)
@@ -460,7 +460,7 @@ fn set_camera_parent(project: &mut ProjectV2, key: LayerKey, parent: Option<u16>
             }
         }
     }
-    let frames: Vec<u16> = project
+    let frames: Vec<u32> = project
         .scene_camera(scene)
         .keys
         .iter()
@@ -650,7 +650,7 @@ mod tests {
         Asset, Placement, PlacementFx, ProjectMeta, Rgba, Target, Transform2D, Tween, VectorAsset,
     };
 
-    fn placement(frame: u16, tx: f32, ty: f32, rotation: f32) -> Placement {
+    fn placement(frame: u32, tx: f32, ty: f32, rotation: f32) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,

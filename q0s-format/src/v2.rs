@@ -2,6 +2,11 @@
 //!
 //! Binary layout (little-endian):
 //!
+//! Since v57, timeline positions, frame counts, durations and counts of
+//! keyframes, labels, frame scripts and audio clips use four bytes. The
+//! two-byte layout below still applies to short projects through v56.
+//! Asset, layer and symbol ids and fps remain two bytes in all versions.
+//!
 //!   Header:
 //!     [4]   magic "Q1S\0"
 //!     [2]   version = 2 (legacy) | 3 (skew) | 4 (blank keyframes) | 5 (asset names) | 6 (layer folders) | 7 (q0v assets) | 8 (easing) | 9 (vector appearance masks) | 10 (post-material appearance fragments) | 11 (appearance field affine) | 12 (layer visibility/locks) | 13 (nested layer folders) | 14 (placement FX)
@@ -161,7 +166,10 @@ pub const Q1S_VERSION_BITMAP_SAMPLING: u16 = 55;
 /// Version 56 uses a u32 byte count for each symbol's q0lang source.
 /// Frame scripts, names and other short strings keep their previous layout.
 pub const Q1S_VERSION_LONG_SCRIPTS: u16 = 56;
-pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_LONG_SCRIPTS;
+/// v57 widens timeline positions, lengths and frame-key counts to 32 bits.
+/// Asset, layer and symbol identifiers retain their existing widths.
+pub const Q1S_VERSION_WIDE_FRAMES: u16 = 57;
+pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_WIDE_FRAMES;
 /// A packed `.q1s`: not a body version but a container around one, as
 /// `.q0s` v42 is. After it come the body's own version and length, then the
 /// body, with packed paths, deflated. A tenth of the size or less for most
@@ -636,7 +644,7 @@ impl RigPropertyRef {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RigKey {
-    pub frame: u16,
+    pub frame: u32,
     pub value: f32,
     pub easing: Easing,
 }
@@ -1099,23 +1107,23 @@ fn sample_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
 pub enum Tween {
     None,
     Linear {
-        to_frame: u16,
+        to_frame: u32,
     },
     Eased {
-        to_frame: u16,
+        to_frame: u32,
         easing: Easing,
     },
     /// Morph this keyframe's vector artwork into the vector artwork of the
     /// keyframe at `to_frame`. The placement itself keeps its transform; the
     /// geometry and paint are interpolated by `crate::shape_tween`.
     Shape {
-        to_frame: u16,
+        to_frame: u32,
         easing: Easing,
     },
 }
 
 impl Tween {
-    pub const fn to_frame(self) -> Option<u16> {
+    pub const fn to_frame(self) -> Option<u32> {
         match self {
             Self::None => None,
             Self::Linear { to_frame }
@@ -1142,7 +1150,7 @@ impl Tween {
         matches!(self, Self::Linear { .. } | Self::Eased { .. })
     }
 
-    pub const fn with_to_frame(self, to_frame: u16) -> Self {
+    pub const fn with_to_frame(self, to_frame: u32) -> Self {
         match self {
             Self::Eased { easing, .. } => Self::Eased { to_frame, easing },
             Self::Shape { easing, .. } => Self::Shape { to_frame, easing },
@@ -1233,11 +1241,11 @@ pub struct Q0rgPlayback {
     /// False preserves the parent-clock behavior of legacy all-default symbols.
     pub placement_relative: bool,
     /// Inclusive first frame of the playback range.
-    pub first_frame: u16,
+    pub first_frame: u32,
     /// Inclusive last frame. None follows the q0rg's current final frame.
-    pub last_frame: Option<u16>,
+    pub last_frame: Option<u32>,
     /// Frame used when mode is SingleFrame or Manual.
-    pub single_frame: u16,
+    pub single_frame: u32,
 }
 
 impl Default for Q0rgPlayback {
@@ -1256,7 +1264,7 @@ impl Default for Q0rgPlayback {
 impl Q0rgPlayback {
     /// A full range follows future symbol length changes. Any custom endpoint
     /// freezes both bounds until the user explicitly restores the full range.
-    pub fn set_range(&mut self, first: u16, last: u16, frame_count: u16) {
+    pub fn set_range(&mut self, first: u32, last: u32, frame_count: u32) {
         self.placement_relative = true;
         self.first_frame = first.min(last);
         self.last_frame = if self.first_frame == 0 && last == frame_count.saturating_sub(1) {
@@ -1276,7 +1284,7 @@ impl Q0rgPlayback {
         self == Self::default()
     }
 
-    pub fn resolve(self, parent_frame: u16, placement_frame: u16, frame_count: u16) -> u16 {
+    pub fn resolve(self, parent_frame: u32, placement_frame: u32, frame_count: u32) -> u32 {
         if frame_count == 0 {
             return 0;
         }
@@ -1301,18 +1309,18 @@ impl Q0rgPlayback {
             .unwrap_or(max_frame)
             .min(max_frame)
             .max(first);
-        let span = u32::from(last - first) + 1;
-        let elapsed = u32::from(parent_frame.saturating_sub(placement_frame))
-            * u32::from(self.speed_percent.clamp(1, 10_000))
+        let span = u64::from(last - first) + 1;
+        let elapsed = u64::from(parent_frame.saturating_sub(placement_frame))
+            * u64::from(self.speed_percent.clamp(1, 10_000))
             / 100;
         match self.mode {
-            Q0rgPlaybackMode::Loop => first + (elapsed % span) as u16,
+            Q0rgPlaybackMode::Loop => first + (elapsed % span) as u32,
             Q0rgPlaybackMode::PlayOnce => {
-                first.saturating_add(elapsed.min(u32::from(last - first)) as u16)
+                first.saturating_add(elapsed.min(u64::from(last - first)) as u32)
             }
-            Q0rgPlaybackMode::LoopReversed => last - (elapsed % span) as u16,
+            Q0rgPlaybackMode::LoopReversed => last - (elapsed % span) as u32,
             Q0rgPlaybackMode::PlayReversedOnce => last
-                .saturating_sub(elapsed.min(u32::from(last - first)) as u16)
+                .saturating_sub(elapsed.min(u64::from(last - first)) as u32)
                 .max(first),
             Q0rgPlaybackMode::SingleFrame => self.single_frame.min(max_frame),
             Q0rgPlaybackMode::Manual => self.single_frame.min(max_frame),
@@ -1323,13 +1331,13 @@ impl Q0rgPlayback {
 /// Playback origins for continuous display-object tracks. Keyframes capture
 /// visual state, but do not restart the same symbol/media instance. An absent
 /// instance, changed target or changed playback range starts a new segment.
-pub fn placement_playback_start_frames(layer: &Layer) -> Vec<u16> {
+pub fn placement_playback_start_frames(layer: &Layer) -> Vec<u32> {
     if layer.placements.is_empty() {
         return Vec::new();
     }
-    let mut by_frame: Vec<(u16, usize)> = Vec::with_capacity(layer.placements.len());
+    let mut by_frame: Vec<(u32, usize)> = Vec::with_capacity(layer.placements.len());
     let mut is_sorted = true;
-    let mut last_frame = 0u16;
+    let mut last_frame = 0u32;
     for (index, placement) in layer.placements.iter().enumerate() {
         if placement.frame < last_frame {
             is_sorted = false;
@@ -1345,9 +1353,9 @@ pub fn placement_playback_start_frames(layer: &Layer) -> Vec<u16> {
     explicit.sort_unstable();
     explicit.dedup();
 
-    let mut starts = vec![0u16; layer.placements.len()];
-    let mut previous = HashMap::<(u32, u8, u16, usize), (usize, u16)>::new();
-    let mut current = HashMap::<(u32, u8, u16, usize), (usize, u16)>::new();
+    let mut starts = vec![0u32; layer.placements.len()];
+    let mut previous = HashMap::<(u32, u8, u16, usize), (usize, u32)>::new();
+    let mut current = HashMap::<(u32, u8, u16, usize), (usize, u32)>::new();
     let mut occurrences = HashMap::<(u8, u16), usize>::new();
 
     let mut explicit_idx = 0usize;
@@ -1414,7 +1422,7 @@ pub fn placement_playback_start_frame(
     project: &ProjectV2,
     host_q0rg_id: u16,
     placement: &Placement,
-) -> u16 {
+) -> u32 {
     let Some(host) = project.q0rgs.iter().find(|q| q.q0rg_id == host_q0rg_id) else {
         return placement.frame;
     };
@@ -1446,10 +1454,10 @@ pub fn placement_playback_start_frame(
 pub fn resolve_q0rg_playback_frame(
     project: &ProjectV2,
     child_q0rg_id: u16,
-    parent_frame: u16,
-    placement_frame: u16,
+    parent_frame: u32,
+    placement_frame: u32,
     playback: Q0rgPlayback,
-) -> u16 {
+) -> u32 {
     let frame_count = project
         .q0rgs
         .iter()
@@ -1717,7 +1725,7 @@ pub struct Placement {
     /// and is valid for ordinary unrigged content; rig bindings always require
     /// a non-zero id.
     pub instance_id: u32,
-    pub frame: u16,
+    pub frame: u32,
     pub target: Target,
     pub transform: Transform2D,
     /// Authored transform anchor in the target's local coordinates. None keeps
@@ -1734,17 +1742,17 @@ pub struct Layer {
     /// `None` inherits the owning q0rg's shared duration. `Some(n)` stores a
     /// layer-local duration, so trailing held or empty cells can be removed
     /// without changing other layers or manufacturing a blank keyframe.
-    pub timeline_frame_count: Option<u16>,
+    pub timeline_frame_count: Option<u32>,
     pub name: String,
     /// Explicit keyframe markers. Placement frames are keyframes implicitly;
     /// this list is what lets a layer contain a real keyframe with no content.
-    pub explicit_keyframes: Vec<u16>,
+    pub explicit_keyframes: Vec<u32>,
     pub placements: Vec<Placement>,
 }
 
 impl Layer {
     /// Sorted, deduplicated union of explicit markers and placement frames.
-    pub fn keyframe_frames(&self) -> Vec<u16> {
+    pub fn keyframe_frames(&self) -> Vec<u32> {
         let mut frames = self.explicit_keyframes.clone();
         frames.extend(self.placements.iter().map(|placement| placement.frame));
         frames.sort_unstable();
@@ -1752,7 +1760,7 @@ impl Layer {
         frames
     }
 
-    pub fn has_keyframe(&self, frame: u16) -> bool {
+    pub fn has_keyframe(&self, frame: u32) -> bool {
         self.explicit_keyframes.contains(&frame)
             || self
                 .placements
@@ -1760,7 +1768,7 @@ impl Layer {
                 .any(|placement| placement.frame == frame)
     }
 
-    pub fn is_blank_keyframe(&self, frame: u16) -> bool {
+    pub fn is_blank_keyframe(&self, frame: u32) -> bool {
         self.explicit_keyframes.contains(&frame)
             && !self
                 .placements
@@ -1768,7 +1776,7 @@ impl Layer {
                 .any(|placement| placement.frame == frame)
     }
 
-    pub fn ensure_explicit_keyframe(&mut self, frame: u16) {
+    pub fn ensure_explicit_keyframe(&mut self, frame: u32) {
         self.extend_timeline_through(frame);
         if !self.explicit_keyframes.contains(&frame) {
             self.explicit_keyframes.push(frame);
@@ -1776,7 +1784,7 @@ impl Layer {
         }
     }
 
-    pub fn extend_timeline_through(&mut self, frame: u16) {
+    pub fn extend_timeline_through(&mut self, frame: u32) {
         let needed = frame.saturating_add(1);
         if let Some(frame_count) = &mut self.timeline_frame_count {
             *frame_count = (*frame_count).max(needed);
@@ -1791,7 +1799,7 @@ impl Layer {
         self.placements.push(placement);
     }
 
-    pub fn remove_keyframe(&mut self, frame: u16) -> usize {
+    pub fn remove_keyframe(&mut self, frame: u32) -> usize {
         self.explicit_keyframes
             .retain(|candidate| *candidate != frame);
         let before = self.placements.len();
@@ -1974,13 +1982,13 @@ impl LayerFx {
 pub struct AudioClip {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub start_frame: u16,
+    pub start_frame: u32,
     pub asset_id: u16,
     pub gain: f32,
     pub muted: bool,
     /// Offset in the source at the shared 48 kHz audio clock; cuts are lossless.
     pub source_offset_samples: u64,
-    pub duration_frames: Option<u16>,
+    pub duration_frames: Option<u32>,
     pub pan: f32,
     pub fade_in_ms: u32,
     pub fade_out_ms: u32,
@@ -2021,7 +2029,7 @@ pub struct ProjectGraph {
 pub struct FrameScript {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub source: String,
 }
 
@@ -2089,7 +2097,7 @@ impl CameraTrack {
     /// running across `frame` is split there: it now ends at the new key,
     /// which carries the rest of it on to where it was going, so the camera
     /// keeps moving instead of stopping dead and jumping at the end.
-    pub fn insert_key(&mut self, frame: u16, state: CameraState) {
+    pub fn insert_key(&mut self, frame: u32, state: CameraState) {
         if self.has_keyframe(frame) {
             return;
         }
@@ -2116,7 +2124,7 @@ impl CameraTrack {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CameraKey {
-    pub frame: u16,
+    pub frame: u32,
     pub state: CameraState,
     pub tween: Tween,
 }
@@ -2133,7 +2141,7 @@ pub struct CameraTrack {
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
-    pub frame_count: Option<u16>,
+    pub frame_count: Option<u32>,
 }
 
 /// A top-level Animate-style scene. Each scene owns one root q0rg timeline;
@@ -2147,7 +2155,7 @@ pub struct ProjectScene {
 }
 
 impl CameraTrack {
-    pub fn has_keyframe(&self, frame: u16) -> bool {
+    pub fn has_keyframe(&self, frame: u32) -> bool {
         self.keys.iter().any(|key| key.frame == frame)
     }
 }
@@ -2220,24 +2228,24 @@ fn valid_library_folder_path(path: &str) -> bool {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FrameLabelKey {
     pub q0rg_id: u16,
-    pub frame: u16,
+    pub frame: u32,
 }
 
 impl FrameLabelKey {
-    pub const fn new(q0rg_id: u16, frame: u16) -> Self {
+    pub const fn new(q0rg_id: u16, frame: u32) -> Self {
         Self { q0rg_id, frame }
     }
 }
 
 impl ProjectRuntimeData {
-    pub fn frame_label(&self, q0rg_id: u16, frame: u16) -> Option<&str> {
+    pub fn frame_label(&self, q0rg_id: u16, frame: u32) -> Option<&str> {
         self.frame_labels
             .get(&FrameLabelKey::new(q0rg_id, frame))
             .map(String::as_str)
     }
 
     /// Exact, case-sensitive lookup; another symbol's labels are never visible.
-    pub fn resolve_frame_label(&self, q0rg_id: u16, name: &str) -> Option<u16> {
+    pub fn resolve_frame_label(&self, q0rg_id: u16, name: &str) -> Option<u32> {
         self.frame_labels
             .iter()
             .find_map(|(key, label)| (key.q0rg_id == q0rg_id && label == name).then_some(key.frame))
@@ -2261,7 +2269,7 @@ pub fn validate_frame_label_name(name: &str) -> Result<(), Error> {
 pub struct Q0rg {
     pub q0rg_id: u16,
     pub name: String,
-    pub frame_count: u16,
+    pub frame_count: u32,
     pub script: String,
     pub layers: Vec<Layer>,
 }
@@ -2411,7 +2419,7 @@ impl ProjectV2 {
 
     /// How many frames the camera of the scene rooted at `q0rg_id` runs
     /// for: its own length when it ends early, else the whole timeline.
-    pub fn camera_frame_count(&self, q0rg_id: u16) -> u16 {
+    pub fn camera_frame_count(&self, q0rg_id: u16) -> u32 {
         let timeline = self
             .q0rgs
             .iter()
@@ -2444,12 +2452,12 @@ impl ProjectV2 {
 
     /// Evaluate authored camera animation without mutating any scene object.
     /// Disabled/empty camera tracks are exactly the legacy identity view.
-    pub fn camera_state_at(&self, frame: u16) -> CameraState {
+    pub fn camera_state_at(&self, frame: u32) -> CameraState {
         self.camera_state_in(self.meta.entry_q0rg_id, frame)
     }
 
     /// `camera_state_at` for the camera of the scene rooted at `q0rg_id`.
-    pub fn camera_state_in(&self, q0rg_id: u16, frame: u16) -> CameraState {
+    pub fn camera_state_in(&self, q0rg_id: u16, frame: u32) -> CameraState {
         let track = self.scene_camera(q0rg_id);
         let fallback = self.default_camera_state();
         if !track.enabled
@@ -2480,8 +2488,8 @@ impl ProjectV2 {
         let Some(target) = track.keys.iter().find(|key| key.frame == to_frame) else {
             return source.state;
         };
-        let span = f32::from(to_frame - source.frame);
-        let raw_t = f32::from(frame - source.frame) / span;
+        let span = (to_frame - source.frame) as f32;
+        let raw_t = ((frame - source.frame) as f32) / span;
         source
             .state
             .lerp(target.state, source.tween.easing().sample(raw_t))
@@ -2489,12 +2497,12 @@ impl ProjectV2 {
 
     /// Where the camera is at `frame`: `camera_state_at` (its own keys), carried
     /// along by the layer it follows, if any (see `parenting::CAMERA_LAYER`).
-    pub fn camera_world_state_at(&self, frame: u16) -> CameraState {
+    pub fn camera_world_state_at(&self, frame: u32) -> CameraState {
         self.camera_world_state_in(self.meta.entry_q0rg_id, frame)
     }
 
     /// `camera_world_state_at` for the scene rooted at `q0rg_id`.
-    pub fn camera_world_state_in(&self, q0rg_id: u16, frame: u16) -> CameraState {
+    pub fn camera_world_state_in(&self, q0rg_id: u16, frame: u32) -> CameraState {
         let mut state = self.camera_state_in(q0rg_id, frame);
         let track = self.scene_camera(q0rg_id);
         if track.enabled && !track.keys.is_empty() {
@@ -2508,12 +2516,12 @@ impl ProjectV2 {
 
     /// World/stage -> camera-stage affine. The identity camera produces the
     /// exact identity matrix, preserving legacy pixels and hit-test geometry.
-    pub fn camera_affine_at(&self, frame: u16) -> Affine {
+    pub fn camera_affine_at(&self, frame: u32) -> Affine {
         self.camera_affine_in(self.meta.entry_q0rg_id, frame)
     }
 
     /// `camera_affine_at` for the scene rooted at `q0rg_id`.
-    pub fn camera_affine_in(&self, q0rg_id: u16, frame: u16) -> Affine {
+    pub fn camera_affine_in(&self, q0rg_id: u16, frame: u32) -> Affine {
         let state = self.camera_world_state_in(q0rg_id, frame);
         let stage_cx = f32::from(self.meta.stage_width) * 0.5;
         let stage_cy = f32::from(self.meta.stage_height) * 0.5;
@@ -2564,7 +2572,7 @@ pub fn audio_clip_channel_gain(
         clip.gain * balance * attack * release
     }
 }
-pub fn audio_clip_end_frame(project: &ProjectV2, clip: AudioClip) -> Option<u16> {
+pub fn audio_clip_end_frame(project: &ProjectV2, clip: AudioClip) -> Option<u32> {
     let media = project.assets.iter().find_map(|asset| match asset {
         Asset::Q0v(media) if media.asset_id == clip.asset_id => Some(media),
         _ => None,
@@ -2592,7 +2600,7 @@ pub fn audio_clip_end_frame(project: &ProjectV2, clip: AudioClip) -> Option<u16>
         .min(frames);
     let mut end = u64::from(clip.start_frame)
         .saturating_add(duration)
-        .min(u64::from(u16::MAX));
+        .min(u64::from(u32::MAX));
     let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == clip.q0rg_id)?;
     let layer = q0rg
         .layers
@@ -2605,7 +2613,7 @@ pub fn audio_clip_end_frame(project: &ProjectV2, clip: AudioClip) -> Option<u16>
             .min(q0rg.frame_count),
     );
     end = end.min(layer_end).max(u64::from(clip.start_frame));
-    u16::try_from(end).ok()
+    u32::try_from(end).ok()
 }
 
 /// Return the exact deterministic ordering used by the current q1s/q0s writer.
@@ -4464,7 +4472,7 @@ pub fn validate(project: &ProjectV2) -> Result<(), Error> {
                     ));
                 }
             }
-            let mut instance_frames = HashSet::<(u32, u16)>::new();
+            let mut instance_frames = HashSet::<(u32, u32)>::new();
             for p in &layer.placements {
                 if p.instance_id != 0 {
                     if let Some(previous_layer) =
@@ -5265,9 +5273,65 @@ fn uses_device_sampling(project: &ProjectV2) -> bool {
         })
 }
 
+const WIDE_FRAME_REQUIRED: &str = "timeline value requires q1s v57";
+
+pub(crate) fn write_frame(out: &mut Vec<u8>, frame: u32, version: u16) -> Result<(), Error> {
+    if version >= Q1S_VERSION_WIDE_FRAMES {
+        out.extend_from_slice(&frame.to_le_bytes());
+    } else {
+        let value = u16::try_from(frame).map_err(|_| Error::Overflow(WIDE_FRAME_REQUIRED))?;
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+pub(crate) fn write_frame_count(
+    out: &mut Vec<u8>,
+    count: usize,
+    version: u16,
+) -> Result<(), Error> {
+    let count = u32::try_from(count).map_err(|_| Error::Overflow("too many timeline records"))?;
+    write_frame(out, count, version)
+}
+
+impl Cursor<'_> {
+    pub(crate) fn read_frame(&mut self, version: u16) -> Result<u32, Error> {
+        if version >= Q1S_VERSION_WIDE_FRAMES {
+            self.read_u32()
+        } else {
+            self.read_u16().map(u32::from)
+        }
+    }
+
+    // Validate record counts against the payload before reserving memory.
+    pub(crate) fn read_frame_count(
+        &mut self,
+        version: u16,
+        min_bytes: usize,
+    ) -> Result<usize, Error> {
+        let count = self.read_frame(version)? as usize;
+        if count > self.remaining() / min_bytes {
+            return Err(Error::Validation(
+                "timeline record count exceeds remaining data",
+            ));
+        }
+        Ok(count)
+    }
+}
+
 /// `write`, optionally packing vector paths. Packed bodies are for .q0s.
 pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, Error> {
-    let version = if project.q0rgs.iter().any(|q| q.script.len() > usize::from(u16::MAX)) {
+    let version = if project
+        .q0rgs
+        .iter()
+        .any(|q| q.frame_count > u32::from(u16::MAX))
+    {
+        Q1S_VERSION_WIDE_FRAMES
+    } else if project
+        .q0rgs
+        .iter()
+        .any(|q| q.script.len() > usize::from(u16::MAX))
+    {
         Q1S_VERSION_LONG_SCRIPTS
     } else if uses_device_sampling(project) {
         Q1S_VERSION_BITMAP_SAMPLING
@@ -5352,7 +5416,14 @@ pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, E
     } else {
         Q1S_VERSION_LAYER_FRAME_COUNTS
     };
-    write_version_with(project, version, packed)
+    // Independent simulation ranges and cross-scene key counts can also
+    // outgrow the legacy wire even when each individual scene is short.
+    match write_version_with(project, version, packed) {
+        Err(Error::Overflow(WIDE_FRAME_REQUIRED)) if version < Q1S_VERSION_WIDE_FRAMES => {
+            write_version_with(project, Q1S_VERSION_WIDE_FRAMES, packed)
+        }
+        result => result,
+    }
 }
 
 fn has_wide_placement_count(project: &ProjectV2) -> bool {
@@ -5559,6 +5630,7 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         && version != Q1S_VERSION_FORCE_OPTIONS
         && version != Q1S_VERSION_BITMAP_SAMPLING
         && version != Q1S_VERSION_LONG_SCRIPTS
+        && version != Q1S_VERSION_WIDE_FRAMES
     {
         return Err(Error::UnsupportedVersion(version));
     }
@@ -6083,7 +6155,7 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
                 out.push(u8::from(value.smooth_bitmaps));
             }
             if version >= Q1S_VERSION_LAYER_FX {
-                write_placement_fx(&mut out, value.fx.filters, version);
+                write_placement_fx(&mut out, value.fx.filters, version)?;
                 if let Some(outline) = value.fx.outline {
                     if !outline.width.is_finite() || !(0.0..=64.0).contains(&outline.width) {
                         return Err(Error::Validation("invalid layer outline width"));
@@ -6190,21 +6262,19 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
     }
 
     if version >= Q1S_VERSION_AUDIO_TIMELINE_CLIPS {
-        let clip_count = u16::try_from(project.audio_clips.len())
-            .map_err(|_| Error::Overflow("audio clip count exceeds u16"))?;
-        out.extend_from_slice(&clip_count.to_le_bytes());
+        write_frame_count(&mut out, project.audio_clips.len(), version)?;
         let mut clips = project.audio_clips.clone();
         clips.sort_by_key(|clip| (clip.q0rg_id, clip.layer_id, clip.start_frame, clip.asset_id));
         for clip in clips {
             out.extend_from_slice(&clip.q0rg_id.to_le_bytes());
             out.extend_from_slice(&clip.layer_id.to_le_bytes());
-            out.extend_from_slice(&clip.start_frame.to_le_bytes());
+            write_frame(&mut out, clip.start_frame, version)?;
             out.extend_from_slice(&clip.asset_id.to_le_bytes());
             out.extend_from_slice(&clip.gain.to_le_bytes());
             out.push(u8::from(clip.muted));
             if version >= Q1S_VERSION_AUDIO_EDITING {
                 out.extend_from_slice(&clip.source_offset_samples.to_le_bytes());
-                out.extend_from_slice(&clip.duration_frames.unwrap_or(0).to_le_bytes());
+                write_frame(&mut out, clip.duration_frames.unwrap_or(0), version)?;
                 out.extend_from_slice(&clip.pan.to_le_bytes());
                 out.extend_from_slice(&clip.fade_in_ms.to_le_bytes());
                 out.extend_from_slice(&clip.fade_out_ms.to_le_bytes());
@@ -6252,15 +6322,13 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
             }
         }
 
-        let script_count = u16::try_from(project.runtime.frame_scripts.len())
-            .map_err(|_| Error::Overflow("frame script count exceeds u16"))?;
-        out.extend_from_slice(&script_count.to_le_bytes());
+        write_frame_count(&mut out, project.runtime.frame_scripts.len(), version)?;
         let mut scripts = project.runtime.frame_scripts.iter().collect::<Vec<_>>();
         scripts.sort_by_key(|script| (script.q0rg_id, script.frame, script.layer_id));
         for script in scripts {
             out.extend_from_slice(&script.q0rg_id.to_le_bytes());
             out.extend_from_slice(&script.layer_id.to_le_bytes());
-            out.extend_from_slice(&script.frame.to_le_bytes());
+            write_frame(&mut out, script.frame, version)?;
             write_string_u16(&mut out, &script.source)?;
         }
 
@@ -6277,19 +6345,17 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
     }
 
     if version >= Q1S_VERSION_FRAME_LABELS {
-        let count = u16::try_from(project.runtime.frame_labels.len())
-            .map_err(|_| Error::Overflow("frame label count exceeds u16"))?;
-        out.extend_from_slice(&count.to_le_bytes());
+        write_frame_count(&mut out, project.runtime.frame_labels.len(), version)?;
         let mut labels = project.runtime.frame_labels.iter().collect::<Vec<_>>();
         labels.sort_by_key(|(key, _)| (key.q0rg_id, key.frame));
         for (key, label) in labels {
             out.extend_from_slice(&key.q0rg_id.to_le_bytes());
-            out.extend_from_slice(&key.frame.to_le_bytes());
+            write_frame(&mut out, key.frame, version)?;
             write_string_u16(&mut out, label)?;
         }
     }
     if version >= Q1S_VERSION_CAMERA_TRACK {
-        write_camera_track(&mut out, &project.runtime.camera)?;
+        write_camera_track(&mut out, &project.runtime.camera, version)?;
     }
     if version >= Q1S_VERSION_SCENES {
         let scenes = project.scenes();
@@ -6335,14 +6401,10 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         }
     }
     if version >= Q1S_VERSION_PHYSICS {
-        crate::physics::write(
-            &mut out,
-            &project.runtime.physics,
-            version >= Q1S_VERSION_PARTICLES,
-        )?;
+        crate::physics::write(&mut out, &project.runtime.physics, version)?;
     }
     if version >= Q1S_VERSION_PARTICLES {
-        crate::particles::write(&mut out, &project.runtime.particles)?;
+        crate::particles::write(&mut out, &project.runtime.particles, version)?;
         if version >= Q1S_VERSION_FORCE_OPTIONS {
             for emitter in &project.runtime.particles.emitters {
                 if emitter.force_group > crate::physics::MAX_COLLISION_GROUP {
@@ -6351,10 +6413,10 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
                 out.push(emitter.force_group);
             }
         }
-        crate::lighting::write(&mut out, &project.runtime.lighting)?;
+        crate::lighting::write(&mut out, &project.runtime.lighting, version)?;
     }
     if version >= Q1S_VERSION_THREE_D {
-        crate::three::wire::write_scene(&mut out, &project.runtime.scene3d)?;
+        crate::three::wire::write_scene(&mut out, &project.runtime.scene3d, version)?;
     }
     if version >= Q1S_VERSION_LAYER_PARENTS {
         crate::parenting::write(&mut out, project)?;
@@ -6371,11 +6433,11 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         out.extend_from_slice(&count.to_le_bytes());
         for (q0rg_id, track) in cameras {
             out.extend_from_slice(&q0rg_id.to_le_bytes());
-            write_camera_track(&mut out, track)?;
+            write_camera_track(&mut out, track, version)?;
         }
     }
     if version >= Q1S_VERSION_CAMERA_LENGTHS {
-        write_camera_lengths(&mut out, project)?;
+        write_camera_lengths(&mut out, project, version)?;
     }
     Ok(out)
 }
@@ -6425,11 +6487,11 @@ fn has_camera_lengths(project: &ProjectV2) -> bool {
 /// The starting scene's camera length (a flag, then the length when it has
 /// one), then how many other scenes' cameras end early and, for each, its
 /// scene and length.
-fn write_camera_lengths(out: &mut Vec<u8>, project: &ProjectV2) -> Result<(), Error> {
+fn write_camera_lengths(out: &mut Vec<u8>, project: &ProjectV2, version: u16) -> Result<(), Error> {
     match project.runtime.camera.frame_count {
         Some(count) => {
             out.push(1);
-            out.extend_from_slice(&count.to_le_bytes());
+            write_frame(out, count, version)?;
         }
         None => out.push(0),
     }
@@ -6444,21 +6506,25 @@ fn write_camera_lengths(out: &mut Vec<u8>, project: &ProjectV2) -> Result<(), Er
     out.extend_from_slice(&count.to_le_bytes());
     for (q0rg_id, frames) in ended {
         out.extend_from_slice(&q0rg_id.to_le_bytes());
-        out.extend_from_slice(&frames.to_le_bytes());
+        write_frame(out, frames, version)?;
     }
     Ok(())
 }
 
-fn read_camera_lengths(c: &mut Cursor, runtime: &mut ProjectRuntimeData) -> Result<(), Error> {
+fn read_camera_lengths(
+    c: &mut Cursor,
+    runtime: &mut ProjectRuntimeData,
+    version: u16,
+) -> Result<(), Error> {
     runtime.camera.frame_count = match c.read_u8()? {
         0 => None,
-        1 => Some(c.read_u16()?),
+        1 => Some(c.read_frame(version)?),
         _ => return Err(Error::Validation("invalid camera length flag")),
     };
     let count = c.read_u16()?;
     for _ in 0..count {
         let q0rg_id = c.read_u16()?;
-        let frames = c.read_u16()?;
+        let frames = c.read_frame(version)?;
         runtime
             .scene_cameras
             .entry(q0rg_id)
@@ -6477,15 +6543,13 @@ fn has_scene_cameras(project: &ProjectV2) -> bool {
         .any(|track| *track != CameraTrack::default())
 }
 
-fn write_camera_track(out: &mut Vec<u8>, track: &CameraTrack) -> Result<(), Error> {
+fn write_camera_track(out: &mut Vec<u8>, track: &CameraTrack, version: u16) -> Result<(), Error> {
     out.push(u8::from(track.enabled));
-    let count = u16::try_from(track.keys.len())
-        .map_err(|_| Error::Overflow("camera key count exceeds u16"))?;
-    out.extend_from_slice(&count.to_le_bytes());
+    write_frame_count(out, track.keys.len(), version)?;
     let mut keys = track.keys.clone();
     keys.sort_by_key(|key| key.frame);
     for key in keys {
-        out.extend_from_slice(&key.frame.to_le_bytes());
+        write_frame(out, key.frame, version)?;
         out.extend_from_slice(&key.state.center_x.to_le_bytes());
         out.extend_from_slice(&key.state.center_y.to_le_bytes());
         out.extend_from_slice(&key.state.zoom.to_le_bytes());
@@ -6494,11 +6558,11 @@ fn write_camera_track(out: &mut Vec<u8>, track: &CameraTrack) -> Result<(), Erro
             Tween::None => out.push(TWEEN_KIND_NONE),
             Tween::Linear { to_frame } => {
                 out.push(TWEEN_KIND_LINEAR);
-                out.extend_from_slice(&to_frame.to_le_bytes());
+                write_frame(out, to_frame, version)?;
             }
             Tween::Eased { to_frame, easing } | Tween::Shape { to_frame, easing } => {
                 out.push(TWEEN_KIND_EASED);
-                out.extend_from_slice(&to_frame.to_le_bytes());
+                write_frame(out, to_frame, version)?;
                 write_easing(out, easing);
             }
         }
@@ -6506,7 +6570,7 @@ fn write_camera_track(out: &mut Vec<u8>, track: &CameraTrack) -> Result<(), Erro
     Ok(())
 }
 
-fn read_camera_track(c: &mut Cursor) -> Result<CameraTrack, Error> {
+fn read_camera_track(c: &mut Cursor, version: u16) -> Result<CameraTrack, Error> {
     let mut track = CameraTrack {
         enabled: match c.read_u8()? {
             0 => false,
@@ -6516,10 +6580,10 @@ fn read_camera_track(c: &mut Cursor) -> Result<CameraTrack, Error> {
         keys: Vec::new(),
         frame_count: None,
     };
-    let count = c.read_u16()?;
-    track.keys.reserve(usize::from(count));
+    let count = c.read_frame_count(version, 19)?;
+    track.keys.reserve(count);
     for _ in 0..count {
-        let frame = c.read_u16()?;
+        let frame = c.read_frame(version)?;
         let state = CameraState {
             center_x: c.read_f32()?,
             center_y: c.read_f32()?,
@@ -6529,10 +6593,10 @@ fn read_camera_track(c: &mut Cursor) -> Result<CameraTrack, Error> {
         let tween = match c.read_u8()? {
             TWEEN_KIND_NONE => Tween::None,
             TWEEN_KIND_LINEAR => Tween::Linear {
-                to_frame: c.read_u16()?,
+                to_frame: c.read_frame(version)?,
             },
             TWEEN_KIND_EASED => Tween::Eased {
-                to_frame: c.read_u16()?,
+                to_frame: c.read_frame(version)?,
                 easing: read_easing(c)?,
             },
             _ => return Err(Error::Validation("invalid camera tween kind")),
@@ -7227,15 +7291,11 @@ fn write_rig_asset(
     }
     for channel in &rig.channels {
         write_rig_property_ref(out, channel.property);
-        out.extend_from_slice(
-            &u16::try_from(channel.keys.len())
-                .map_err(|_| Error::Overflow("rig key count exceeds u16"))?
-                .to_le_bytes(),
-        );
+        write_frame_count(out, channel.keys.len(), version)?;
         let mut keys = channel.keys.clone();
         keys.sort_by_key(|key| key.frame);
         for key in keys {
-            out.extend_from_slice(&key.frame.to_le_bytes());
+            write_frame(out, key.frame, version)?;
             out.extend_from_slice(&key.value.to_le_bytes());
             write_easing(out, key.easing);
         }
@@ -7513,7 +7573,7 @@ fn has_instance_outline(project: &ProjectV2) -> bool {
             .any(|layer| layer.fx.filters.outline.is_some())
 }
 
-fn write_placement_fx(out: &mut Vec<u8>, fx: PlacementFx, version: u16) {
+fn write_placement_fx(out: &mut Vec<u8>, fx: PlacementFx, version: u16) -> Result<(), Error> {
     let mut flags = 0u8;
     if (fx.opacity - 1.0).abs() > 1.0e-6 {
         flags |= PLACEMENT_FX_OPACITY;
@@ -7599,15 +7659,15 @@ fn write_placement_fx(out: &mut Vec<u8>, fx: PlacementFx, version: u16) {
             Q0rgPlaybackMode::SingleFrame => Q0RG_PLAYBACK_SINGLE_FRAME,
             Q0rgPlaybackMode::Manual => Q0RG_PLAYBACK_MANUAL,
         });
-        out.extend_from_slice(&fx.q0rg_playback.first_frame.to_le_bytes());
+        write_frame(out, fx.q0rg_playback.first_frame, version)?;
         match fx.q0rg_playback.last_frame {
             Some(last) => {
                 out.push(1);
-                out.extend_from_slice(&last.to_le_bytes());
+                write_frame(out, last, version)?;
             }
             None => out.push(0),
         }
-        out.extend_from_slice(&fx.q0rg_playback.single_frame.to_le_bytes());
+        write_frame(out, fx.q0rg_playback.single_frame, version)?;
         if version >= Q1S_VERSION_Q0RG_CLOCK {
             out.push(u8::from(fx.q0rg_playback.placement_relative));
         }
@@ -7640,6 +7700,7 @@ fn write_placement_fx(out: &mut Vec<u8>, fx: PlacementFx, version: u16) {
             ]);
         }
     }
+    Ok(())
 }
 
 fn read_placement_fx(c: &mut Cursor<'_>, version: u16) -> Result<PlacementFx, Error> {
@@ -7758,13 +7819,13 @@ fn read_placement_fx(c: &mut Cursor<'_>, version: u16) -> Result<PlacementFx, Er
             }
             _ => return Err(Error::Validation("invalid q0rg playback mode")),
         };
-        let first_frame = c.read_u16()?;
+        let first_frame = c.read_frame(version)?;
         let last_frame = match c.read_u8()? {
             0 => None,
-            1 => Some(c.read_u16()?),
+            1 => Some(c.read_frame(version)?),
             _ => return Err(Error::Validation("invalid q0rg playback last-frame flag")),
         };
-        let single_frame = c.read_u16()?;
+        let single_frame = c.read_frame(version)?;
         let placement_relative = if version >= Q1S_VERSION_Q0RG_CLOCK {
             match c.read_u8()? {
                 0 => false,
@@ -7857,7 +7918,7 @@ fn read_placement_fx(c: &mut Cursor<'_>, version: u16) -> Result<PlacementFx, Er
 fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error> {
     out.extend_from_slice(&q0rg.q0rg_id.to_le_bytes());
     write_string_u16(out, &q0rg.name)?;
-    out.extend_from_slice(&q0rg.frame_count.to_le_bytes());
+    write_frame(out, q0rg.frame_count, version)?;
     if version >= Q1S_VERSION_LONG_SCRIPTS {
         let len = u32::try_from(q0rg.script.len())
             .map_err(|_| Error::Overflow("symbol script exceeds u32 byte length"))?;
@@ -7895,7 +7956,7 @@ fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error>
             if version >= Q1S_VERSION_RIGGING {
                 out.extend_from_slice(&p.instance_id.to_le_bytes());
             }
-            out.extend_from_slice(&p.frame.to_le_bytes());
+            write_frame(out, p.frame, version)?;
             match p.target {
                 Target::Asset(id) => {
                     out.push(TARGET_KIND_ASSET);
@@ -7919,21 +7980,21 @@ fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error>
                 Tween::None => out.push(TWEEN_KIND_NONE),
                 Tween::Linear { to_frame } => {
                     out.push(TWEEN_KIND_LINEAR);
-                    out.extend_from_slice(&to_frame.to_le_bytes());
+                    write_frame(out, to_frame, version)?;
                 }
                 Tween::Eased { to_frame, easing } => {
                     out.push(TWEEN_KIND_EASED);
-                    out.extend_from_slice(&to_frame.to_le_bytes());
+                    write_frame(out, to_frame, version)?;
                     write_easing(out, easing);
                 }
                 Tween::Shape { to_frame, easing } => {
                     out.push(TWEEN_KIND_SHAPE);
-                    out.extend_from_slice(&to_frame.to_le_bytes());
+                    write_frame(out, to_frame, version)?;
                     write_easing(out, easing);
                 }
             }
             if version >= Q1S_VERSION_PLACEMENT_FX {
-                write_placement_fx(out, p.fx, version);
+                write_placement_fx(out, p.fx, version)?;
             }
             if version >= Q1S_VERSION_TRANSFORM_PIVOTS {
                 out.push(u8::from(p.pivot.is_some()));
@@ -7945,22 +8006,19 @@ fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error>
         }
 
         if version >= Q1S_VERSION_KEYFRAMES {
-            let explicit_keyframe_count = u16::try_from(layer.explicit_keyframes.len())
-                .map_err(|_| Error::Overflow("explicit keyframe count exceeds u16"))?;
-            out.extend_from_slice(&explicit_keyframe_count.to_le_bytes());
+            write_frame_count(out, layer.explicit_keyframes.len(), version)?;
             let mut explicit_keyframes = layer.explicit_keyframes.clone();
             explicit_keyframes.sort_unstable();
             for frame in explicit_keyframes {
-                out.extend_from_slice(&frame.to_le_bytes());
+                write_frame(out, frame, version)?;
             }
         }
         if version >= Q1S_VERSION_LAYER_FRAME_COUNTS {
-            out.extend_from_slice(
-                &layer
-                    .timeline_frame_count
-                    .unwrap_or(q0rg.frame_count)
-                    .to_le_bytes(),
-            );
+            write_frame(
+                out,
+                layer.timeline_frame_count.unwrap_or(q0rg.frame_count),
+                version,
+            )?;
         }
     }
     Ok(())
@@ -8050,7 +8108,8 @@ pub(crate) fn is_known_version(version: u16) -> bool {
         && version != Q1S_VERSION_FORCE
         && version != Q1S_VERSION_FORCE_OPTIONS
         && version != Q1S_VERSION_BITMAP_SAMPLING
-        && version != Q1S_VERSION_LONG_SCRIPTS)
+        && version != Q1S_VERSION_LONG_SCRIPTS
+        && version != Q1S_VERSION_WIDE_FRAMES)
 }
 
 /// Parse a project body after a six-byte wrapper header without copying the
@@ -8372,12 +8431,12 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
 
     let mut audio_clips = Vec::new();
     if version >= Q1S_VERSION_AUDIO_TIMELINE_CLIPS {
-        let count = c.read_u16()?;
-        audio_clips.reserve(usize::from(count));
+        let count = c.read_frame_count(version, 11)?;
+        audio_clips.reserve(count);
         for _ in 0..count {
             let q0rg_id = c.read_u16()?;
             let layer_id = c.read_u16()?;
-            let start_frame = c.read_u16()?;
+            let start_frame = c.read_frame(version)?;
             let asset_id = c.read_u16()?;
             let gain = c.read_f32()?;
             let muted = match c.read_u8()? {
@@ -8391,7 +8450,7 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
                 0
             };
             let duration_frames = if version >= Q1S_VERSION_AUDIO_EDITING {
-                match c.read_u16()? {
+                match c.read_frame(version)? {
                     0 => None,
                     frames => Some(frames),
                 }
@@ -8464,13 +8523,13 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
             });
         }
 
-        let script_count = c.read_u16()?;
-        runtime.frame_scripts.reserve(usize::from(script_count));
+        let script_count = c.read_frame_count(version, 8)?;
+        runtime.frame_scripts.reserve(script_count);
         for _ in 0..script_count {
             runtime.frame_scripts.push(FrameScript {
                 q0rg_id: c.read_u16()?,
                 layer_id: c.read_u16()?,
-                frame: c.read_u16()?,
+                frame: c.read_frame(version)?,
                 source: c.read_string_u16()?,
             });
         }
@@ -8487,10 +8546,10 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
     }
 
     if version >= Q1S_VERSION_FRAME_LABELS {
-        let count = c.read_u16()?;
-        runtime.frame_labels.reserve(usize::from(count));
+        let count = c.read_frame_count(version, 6)?;
+        runtime.frame_labels.reserve(count);
         for _ in 0..count {
-            let key = FrameLabelKey::new(c.read_u16()?, c.read_u16()?);
+            let key = FrameLabelKey::new(c.read_u16()?, c.read_frame(version)?);
             let label = c.read_string_u16()?;
             if runtime.frame_labels.insert(key, label).is_some() {
                 return Err(Error::Validation("duplicate frame label entry"));
@@ -8498,7 +8557,7 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
         }
     }
     if version >= Q1S_VERSION_CAMERA_TRACK {
-        runtime.camera = read_camera_track(&mut c)?;
+        runtime.camera = read_camera_track(&mut c, version)?;
     }
     if version >= Q1S_VERSION_SCENES {
         let count = c.read_u16()?;
@@ -8537,10 +8596,10 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
         }
     }
     if version >= Q1S_VERSION_PHYSICS {
-        runtime.physics = crate::physics::read(&mut c, version >= Q1S_VERSION_PARTICLES)?;
+        runtime.physics = crate::physics::read(&mut c, version)?;
     }
     if version >= Q1S_VERSION_PARTICLES {
-        runtime.particles = crate::particles::read(&mut c)?;
+        runtime.particles = crate::particles::read(&mut c, version)?;
         if version >= Q1S_VERSION_FORCE_OPTIONS {
             for emitter in &mut runtime.particles.emitters {
                 emitter.force_group = c.read_u8()?;
@@ -8551,11 +8610,11 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
         }
         // The first particle builds wrote no lighting block.
         if c.remaining() > 0 {
-            runtime.lighting = crate::lighting::read(&mut c)?;
+            runtime.lighting = crate::lighting::read(&mut c, version)?;
         }
     }
     if version >= Q1S_VERSION_THREE_D {
-        runtime.scene3d = crate::three::wire::read_scene(&mut c)?;
+        runtime.scene3d = crate::three::wire::read_scene(&mut c, version)?;
     }
     if version >= Q1S_VERSION_LAYER_PARENTS {
         runtime.layer_parents = crate::parenting::read(&mut c)?;
@@ -8564,14 +8623,14 @@ fn parse_body(mut c: Cursor<'_>, version: u16) -> Result<ProjectV2, Error> {
         let count = c.read_u16()?;
         for _ in 0..count {
             let q0rg_id = c.read_u16()?;
-            let track = read_camera_track(&mut c)?;
+            let track = read_camera_track(&mut c, version)?;
             if runtime.scene_cameras.insert(q0rg_id, track).is_some() {
                 return Err(Error::Validation("duplicate scene camera"));
             }
         }
     }
     if version >= Q1S_VERSION_CAMERA_LENGTHS {
-        read_camera_lengths(&mut c, &mut runtime)?;
+        read_camera_lengths(&mut c, &mut runtime, version)?;
     }
     c.finish()?;
 
@@ -8978,11 +9037,11 @@ fn read_rig_asset(c: &mut Cursor<'_>, asset_id: u16, version: u16) -> Result<Rig
     let mut channels = Vec::with_capacity(usize::from(channel_count));
     for _ in 0..channel_count {
         let property = read_rig_property_ref(c)?;
-        let key_count = c.read_u16()?;
-        let mut keys = Vec::with_capacity(usize::from(key_count));
+        let key_count = c.read_frame_count(version, 7)?;
+        let mut keys = Vec::with_capacity(key_count);
         for _ in 0..key_count {
             keys.push(RigKey {
-                frame: c.read_u16()?,
+                frame: c.read_frame(version)?,
                 value: c.read_f32()?,
                 easing: read_easing(c)?,
             });
@@ -9274,7 +9333,7 @@ fn read_easing(c: &mut Cursor) -> Result<Easing, Error> {
 fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
     let q0rg_id = c.read_u16()?;
     let name = c.read_string_u16()?;
-    let frame_count = c.read_u16()?;
+    let frame_count = c.read_frame(version)?;
     let script = if version >= Q1S_VERSION_LONG_SCRIPTS {
         let len = c.read_u32()? as usize;
         std::str::from_utf8(c.read_exact(len)?)
@@ -9302,7 +9361,7 @@ fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
             } else {
                 0
             };
-            let frame = c.read_u16()?;
+            let frame = c.read_frame(version)?;
             let target_kind = c.read_u8()?;
             let target_id = c.read_u16()?;
             let target = match target_kind {
@@ -9333,14 +9392,14 @@ fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
             let tween = match tween_kind {
                 TWEEN_KIND_NONE => Tween::None,
                 TWEEN_KIND_LINEAR => Tween::Linear {
-                    to_frame: c.read_u16()?,
+                    to_frame: c.read_frame(version)?,
                 },
                 TWEEN_KIND_EASED if version >= Q1S_VERSION_EASING => Tween::Eased {
-                    to_frame: c.read_u16()?,
+                    to_frame: c.read_frame(version)?,
                     easing: read_easing(c)?,
                 },
                 TWEEN_KIND_SHAPE if version >= Q1S_VERSION_SHAPE_TWEENS => Tween::Shape {
-                    to_frame: c.read_u16()?,
+                    to_frame: c.read_frame(version)?,
                     easing: read_easing(c)?,
                 },
                 _ => return Err(Error::Validation("invalid tween kind")),
@@ -9370,17 +9429,22 @@ fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
             });
         }
         let explicit_keyframes = if version >= Q1S_VERSION_KEYFRAMES {
-            let count = c.read_u16()?;
-            let mut frames = Vec::with_capacity(usize::from(count));
+            let frame_bytes = if version >= Q1S_VERSION_WIDE_FRAMES {
+                4
+            } else {
+                2
+            };
+            let count = c.read_frame_count(version, frame_bytes)?;
+            let mut frames = Vec::with_capacity(count);
             for _ in 0..count {
-                frames.push(c.read_u16()?);
+                frames.push(c.read_frame(version)?);
             }
             frames
         } else {
             Vec::new()
         };
         let timeline_frame_count = if version >= Q1S_VERSION_LAYER_FRAME_COUNTS {
-            let layer_frame_count = c.read_u16()?;
+            let layer_frame_count = c.read_frame(version)?;
             (layer_frame_count != frame_count).then_some(layer_frame_count)
         } else {
             None
@@ -12131,6 +12195,76 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn wide_frames_roundtrip_through_projects_and_published_movies() {
+        let mut project = legacy_project();
+        let q = &mut project.q0rgs[0];
+        q.frame_count = 1_000_000;
+        let layer = &mut q.layers[0];
+        layer.timeline_frame_count = Some(999_999);
+        layer.explicit_keyframes = (0..=65_536).chain([999_998]).collect();
+        layer.placements[0].frame = 65_536;
+        let mut last = layer.placements[0].clone();
+        last.frame = 999_998;
+        last.transform.tx = 500.0;
+        layer.placements[0].tween = Tween::Linear {
+            to_frame: last.frame,
+        };
+        layer.placements.push(last);
+        project.runtime.frame_scripts.push(FrameScript {
+            q0rg_id: 1,
+            layer_id: 1,
+            frame: 999_998,
+            source: "done = 1".into(),
+        });
+        project
+            .runtime
+            .frame_labels
+            .insert(FrameLabelKey::new(1, 999_998), "end".into());
+        project.runtime.camera = CameraTrack {
+            enabled: true,
+            frame_count: Some(900_000),
+            keys: vec![CameraKey {
+                frame: 80_000,
+                state: project.default_camera_state(),
+                tween: Tween::None,
+            }],
+        };
+
+        assert_eq!(
+            write_version(&project, Q1S_VERSION_LONG_SCRIPTS),
+            Err(Error::Overflow(WIDE_FRAME_REQUIRED))
+        );
+        let bytes = write(&project).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[4], bytes[5]]),
+            Q1S_VERSION_WIDE_FRAMES
+        );
+        let movie = crate::q0s_v2::write_q0s_v2_with_level(&project, 1).unwrap();
+        for loaded in [
+            parse(&bytes).unwrap(),
+            crate::q0s_v2::parse_q0s_v2(&movie).unwrap(),
+        ] {
+            assert_eq!(loaded.q0rgs, project.q0rgs);
+            assert_eq!(loaded.runtime.frame_scripts, project.runtime.frame_scripts);
+            assert_eq!(loaded.runtime.camera, project.runtime.camera);
+            assert_eq!(loaded.runtime.resolve_frame_label(1, "end"), Some(999_998));
+        }
+    }
+
+    #[test]
+    fn frame_width_changes_only_when_needed_and_empty_spans_stay_sparse() {
+        let mut project = legacy_project();
+        for count in [65_535, 65_536, u32::MAX] {
+            project.q0rgs[0].frame_count = count;
+            let bytes = write(&project).unwrap();
+            let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+            assert_eq!(version == Q1S_VERSION_WIDE_FRAMES, count > 65_535);
+            assert!(bytes.len() < 1024);
+            assert_eq!(parse(&bytes).unwrap().q0rgs[0].frame_count, count);
+        }
+    }
+
+    #[test]
     fn wide_placement_counts_roundtrip_in_q1s_and_q0s() {
         let mut project = legacy_project();
         project.q0rgs[0].frame_count = 700;
@@ -12148,7 +12282,7 @@ mod compatibility_tests {
         layer.explicit_keyframes = (0..700).collect();
         layer.placements = (0..count)
             .map(|i| Placement {
-                frame: (i % 700) as u16,
+                frame: (i % 700) as u32,
                 transform: Transform2D {
                     tx: i as f32,
                     ..Transform2D::IDENTITY

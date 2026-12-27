@@ -97,7 +97,7 @@ impl Stage3d {
     pub fn new(
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         root: Affine,
         to_screen: Affine,
         scene: &RuntimeSceneState,
@@ -120,7 +120,7 @@ impl Stage3d {
     pub fn new_tinted(
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         root: Affine,
         to_screen: Affine,
         scene: &RuntimeSceneState,
@@ -189,7 +189,7 @@ impl Stage3d {
         painter: &Painter,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         to_screen: Affine,
     ) {
         let Some(free) = free_view().filter(|_| q0rg_id == project.meta.entry_q0rg_id) else {
@@ -264,8 +264,8 @@ impl Stage3d {
         parent: Affine,
         local: Affine,
         fx: PlacementFx,
-        local_frame: u16,
-        playback_start_frame: u16,
+        local_frame: u32,
+        playback_start_frame: u32,
         lit_flat: bool,
         opacity: f32,
     ) {
@@ -283,7 +283,7 @@ impl Stage3d {
                 &model.data,
                 &matrix,
                 &space,
-                f32::from(elapsed),
+                elapsed as f32,
                 Some((q0rg_id, placement.instance_id, local_frame)),
                 opacity,
                 &mut self.items,

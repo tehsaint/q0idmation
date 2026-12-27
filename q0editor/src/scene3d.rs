@@ -24,7 +24,7 @@ pub struct Scene3dSession {
     /// A light (and whether its aim) being dragged on the stage.
     pub drag: Option<(u16, bool)>,
     /// How many frames a physics bake runs for.
-    pub bake_frames: u16,
+    pub bake_frames: u32,
     /// The liquid shown in the 3D window.
     pub selected_liquid: Option<u16>,
 }
@@ -640,8 +640,8 @@ pub(crate) fn placement_3d_properties(
     reference: PlacementRef,
     target: Target,
     fx: &mut PlacementFx,
-    current_frame: u16,
-    playback_start_frame: u16,
+    current_frame: u32,
+    playback_start_frame: u32,
 ) {
     let dim = app.settings.theme.text_dim.to_color32();
     let model: Option<(u16, Arc<ModelData>)> = match target {
@@ -745,7 +745,7 @@ pub(crate) fn placement_3d_properties(
                     .color(dim),
             );
         }
-        let elapsed = f32::from(current_frame.saturating_sub(playback_start_frame));
+        let elapsed = current_frame.saturating_sub(playback_start_frame) as f32;
         pose_bones(app, ui, reference, data, &space, current_frame, elapsed);
     }
     if fx.three != Some(space) && (model.is_some() || fx.three.is_some()) {
@@ -763,7 +763,7 @@ fn pose_bones(
     reference: PlacementRef,
     data: &ModelData,
     space: &Space3d,
-    frame: u16,
+    frame: u32,
     elapsed: f32,
 ) {
     let bones: Vec<(u16, String)> = data

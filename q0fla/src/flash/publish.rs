@@ -82,8 +82,8 @@ struct Edits {
 
 #[derive(Clone, Copy)]
 struct Cue {
-    frame: u16,
-    end: u16,
+    frame: u32,
+    end: u32,
     depth: u16,
     matrix: Option<Matrix>,
     alpha: Option<swf::Fixed8>,
@@ -208,14 +208,7 @@ fn changes(
                 }
                 old.transform = new.transform;
                 old.fx.opacity = new.fx.opacity;
-                let context = || {
-                    format!(
-                        "{} / {}, frame {}",
-                        q.name,
-                        layer.name,
-                        u32::from(old.frame) + 1
-                    )
-                };
+                let context = || format!("{} / {}, frame {}", q.name, layer.name, old.frame + 1);
                 if old != new {
                     return Err(format!(
                         "{}: only placement transforms and opacity are editable in a linked SWF",
@@ -319,7 +312,7 @@ impl Display {
     fn emit(
         &mut self,
         depth: u16,
-        frame: u16,
+        frame: u32,
         next: Option<Cue>,
         version: u8,
         out: &mut Vec<u8>,
@@ -389,7 +382,7 @@ fn rewrite(
         ));
     }
     let mut live: BTreeMap<u16, Display> = BTreeMap::new();
-    let mut frame = 0u16;
+    let mut frame = 0u32;
     let mut out = Vec::with_capacity(input.len());
     while !input.is_empty() {
         let mut reader = swf::read::Reader::new(input, version);

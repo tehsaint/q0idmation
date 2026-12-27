@@ -2792,7 +2792,7 @@ impl Online {
                                         }
                                     }
                                     if let Some(frame) = p.presence.frame {
-                                        bits.push(format!("frame {}", u32::from(frame) + 1));
+                                        bits.push(format!("frame {}", frame + 1));
                                     }
                                     if project.q0rgs.len() > 1 {
                                         if let Some(q) = p.presence.q0rg_id {

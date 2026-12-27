@@ -7,7 +7,7 @@ use std::collections::HashMap;
 pub fn single_q0rg_destination(
     placements: &[Placement],
     source: &Placement,
-    to_frame: u16,
+    to_frame: u32,
 ) -> Option<usize> {
     if !matches!(source.target, Target::Q0rg(_)) {
         return None;
@@ -31,7 +31,7 @@ pub fn single_q0rg_destination(
 }
 
 /// Match repeated targets in placement order before trying a symbol swap.
-pub fn destination_index(placements: &[Placement], index: usize, to_frame: u16) -> Option<usize> {
+pub fn destination_index(placements: &[Placement], index: usize, to_frame: u32) -> Option<usize> {
     let source = placements.get(index)?;
     let occurrence = placements[..index]
         .iter()

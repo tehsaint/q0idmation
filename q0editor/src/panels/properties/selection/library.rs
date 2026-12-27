@@ -303,7 +303,7 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     let mut wants_snapshot = false;
     let mut dirty = false;
     let mut queued_open_q0rg_id: Option<u16> = None;
-    let mut requested_frame_count: Option<u16> = None;
+    let mut requested_frame_count: Option<u32> = None;
     let mut name_draft = app.state.project.q0rgs[q0rg_idx].name.clone();
     {
         let q0rg = &app.state.project.q0rgs[q0rg_idx];
@@ -320,7 +320,7 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
         if c::row(ui, "Frames", |ui| {
             c::number(
                 ui,
-                egui::DragValue::new(&mut frames).clamp_range(1..=u16::MAX),
+                egui::DragValue::new(&mut frames).clamp_range(1..=u32::MAX),
             )
         })
         .changed()

@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Read;
 
-fn placed(target: Target, frame: u16) -> Placement {
+fn placed(target: Target, frame: u32) -> Placement {
     Placement {
         instance_id: 0,
         target,
@@ -88,8 +88,30 @@ fn read(bytes: &[u8]) -> ProjectV2 {
     result.project
 }
 
-fn pixels(p: &ProjectV2, f: u16) -> Vec<u8> {
+fn pixels(p: &ProjectV2, f: u32) -> Vec<u8> {
     q0s_format::raster::rasterize_q0rg_frame(p, p.meta.entry_q0rg_id, f, 64, 64, 1, [0; 4])
+}
+
+#[test]
+fn long_timeline_keeps_its_key_index_and_hold_duration_in_xfl() {
+    let mut p = project();
+    let stage = &mut p.q0rgs[0];
+    stage.frame_count = 1_000_000;
+    stage.layers[0] = layer(1, vec![placed(Target::Asset(1), 65_536)]);
+    let (bytes, _) = export_fla(&p).unwrap();
+    let loaded = read(&bytes);
+    let stage = loaded
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == loaded.meta.entry_q0rg_id)
+        .unwrap();
+    assert_eq!(stage.frame_count, 1_000_000);
+    assert!(stage
+        .layers
+        .iter()
+        .flat_map(|l| &l.placements)
+        .any(|p| p.frame == 65_536));
+    assert_ne!(pixels(&loaded, 65_535), pixels(&loaded, 999_999));
 }
 
 #[test]

@@ -28,8 +28,8 @@ const SWAP_PASSES: usize = 8;
 /// The shape-tween span a frame lies strictly inside.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeSpan {
-    pub from: u16,
-    pub to: u16,
+    pub from: u32,
+    pub to: u32,
     /// Eased progress in `0..=1`.
     pub t: f32,
 }
@@ -61,7 +61,7 @@ impl LayerMorph {
 
 /// True when `frame` needs morphed artwork on this layer. Cheap enough for
 /// render loops: it only looks at the held keyframe's placements.
-pub fn span_at(layer: &Layer, frame: u16) -> Option<ShapeSpan> {
+pub fn span_at(layer: &Layer, frame: u32) -> Option<ShapeSpan> {
     if layer
         .timeline_frame_count
         .is_some_and(|frame_count| frame >= frame_count)
@@ -84,7 +84,7 @@ pub fn span_at(layer: &Layer, frame: u16) -> Option<ShapeSpan> {
         .filter(|placement| placement.frame == keyframe)
         .find_map(|placement| match placement.tween {
             Tween::Shape { to_frame, easing } if to_frame > frame => {
-                let raw = f32::from(frame - keyframe) / f32::from(to_frame - keyframe);
+                let raw = ((frame - keyframe) as f32) / ((to_frame - keyframe) as f32);
                 Some(ShapeSpan {
                     from: keyframe,
                     to: to_frame,
@@ -99,7 +99,7 @@ pub fn span_at(layer: &Layer, frame: u16) -> Option<ShapeSpan> {
 /// tween. `vector` resolves an asset id to its vector asset.
 pub fn layer_morph<'a>(
     layer: &Layer,
-    frame: u16,
+    frame: u32,
     vector: impl Fn(u16) -> Option<&'a VectorAsset>,
 ) -> Option<LayerMorph> {
     let span = span_at(layer, frame)?;
@@ -188,7 +188,7 @@ pub fn prepare_layer_morph<'a>(
 pub fn project_layer_morph(
     project: &crate::v2::ProjectV2,
     layer: &Layer,
-    frame: u16,
+    frame: u32,
 ) -> Option<LayerMorph> {
     // Checked first so ordinary layers never pay for an asset scan.
     span_at(layer, frame)?;
@@ -923,7 +923,7 @@ mod tests {
         }
     }
 
-    fn placement(frame: u16, asset_id: u16, tween: Tween) -> Placement {
+    fn placement(frame: u32, asset_id: u16, tween: Tween) -> Placement {
         Placement {
             pivot: None,
             instance_id: 0,
@@ -935,7 +935,7 @@ mod tests {
         }
     }
 
-    fn shape_to(to_frame: u16) -> Tween {
+    fn shape_to(to_frame: u32) -> Tween {
         Tween::Shape {
             to_frame,
             easing: Easing::Linear,
@@ -990,7 +990,7 @@ mod tests {
         );
     }
 
-    fn morph_at(layer: &Layer, assets: &[VectorAsset], frame: u16) -> Option<LayerMorph> {
+    fn morph_at(layer: &Layer, assets: &[VectorAsset], frame: u32) -> Option<LayerMorph> {
         layer_morph(layer, frame, |id| {
             assets.iter().find(|asset| asset.asset_id == id)
         })

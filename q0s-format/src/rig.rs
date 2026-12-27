@@ -599,7 +599,7 @@ fn sample_keys(keys: &[RigKey], frame: f32) -> Option<f32> {
     let mut before: Option<&RigKey> = None;
     let mut after: Option<&RigKey> = None;
     for key in keys {
-        let key_frame = f32::from(key.frame);
+        let key_frame = key.frame as f32;
         if key_frame <= frame && before.is_none_or(|current| current.frame < key.frame) {
             before = Some(key);
         }
@@ -609,8 +609,8 @@ fn sample_keys(keys: &[RigKey], frame: f32) -> Option<f32> {
     }
     match (before, after) {
         (Some(a), Some(b)) => {
-            let span = f32::from(b.frame - a.frame).max(1.0);
-            let t = ((frame - f32::from(a.frame)) / span).clamp(0.0, 1.0);
+            let span = ((b.frame - a.frame) as f32).max(1.0);
+            let t = ((frame - (a.frame as f32)) / span).clamp(0.0, 1.0);
             let t = a.easing.sample(t);
             Some(a.value + (b.value - a.value) * t)
         }
@@ -1622,7 +1622,7 @@ pub fn build_skin_anchor_weights(
 
 /// Author a held pose without changing the rest value or earlier poses.
 /// Keep an explicitly chosen outgoing tween when updating an existing key.
-pub fn upsert_pose_key(rig: &mut RigAsset, property: RigPropertyRef, frame: u16, value: f32) {
+pub fn upsert_pose_key(rig: &mut RigAsset, property: RigPropertyRef, frame: u32, value: f32) {
     let baseline = rig
         .channels
         .iter()
@@ -1652,7 +1652,7 @@ pub fn upsert_pose_key(rig: &mut RigAsset, property: RigPropertyRef, frame: u16,
 pub fn upsert_channel_key(
     rig: &mut RigAsset,
     property: RigPropertyRef,
-    frame: u16,
+    frame: u32,
     value: f32,
     easing: Easing,
 ) {

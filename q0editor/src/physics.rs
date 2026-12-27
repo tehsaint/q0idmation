@@ -49,7 +49,7 @@ pub struct PhysicsSession {
     pub only_selected: bool,
     /// A key every this many frames, tweened in between; 0 and 1 key every
     /// frame.
-    pub key_step: u16,
+    pub key_step: u32,
     /// Narrows the body list.
     pub filter: String,
     /// The last result, shown in the window.
@@ -103,7 +103,7 @@ pub struct BakeOptions {
     /// left alone then.
     pub only: Option<u32>,
     /// A key every this many frames, with motion tweens in between.
-    pub key_step: u16,
+    pub key_step: u32,
 }
 
 impl Default for BakeOptions {
@@ -142,7 +142,7 @@ pub struct Track {
     pub start_pose: BodyPose,
     /// First frame this body participates in the simulation (either the scene's
     /// start frame or the later frame inside the range where it first appears).
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// One pose per frame; the first is `start_frame`.
     pub poses: Vec<BodyPose>,
 }
@@ -158,7 +158,7 @@ pub struct LiquidTrack {
 pub struct LinkTrack {
     pub link_id: u16,
     /// First frame this link becomes active (once all its endpoints exist).
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// Where the link runs on each frame, as lines from point to point
     /// (more than one once it has snapped); the first is `start_frame`.
     pub frames: Vec<Vec<Vec<[f32; 2]>>>,
@@ -170,7 +170,7 @@ pub struct LinkTrack {
 #[derive(Debug, Clone)]
 pub struct Simulation {
     pub q0rg_id: u16,
-    pub start_frame: u16,
+    pub start_frame: u32,
     pub tracks: Vec<Track>,
     pub liquids: Vec<LiquidTrack>,
     pub links: Vec<LinkTrack>,
@@ -179,14 +179,14 @@ pub struct Simulation {
 }
 
 impl Simulation {
-    pub fn pose_at(&self, track: &Track, frame: u16) -> Option<BodyPose> {
+    pub fn pose_at(&self, track: &Track, frame: u32) -> Option<BodyPose> {
         let offset = frame.checked_sub(track.start_frame)?;
-        track.poses.get(usize::from(offset)).copied()
+        track.poses.get(offset as usize).copied()
     }
 
-    pub fn last_frame(&self) -> u16 {
-        let end_of = |start: u16, len: usize| {
-            start.saturating_add(u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX))
+    pub fn last_frame(&self) -> u32 {
+        let end_of = |start: u32, len: usize| {
+            start.saturating_add(u32::try_from(len.saturating_sub(1)).unwrap_or(u32::MAX))
         };
         self.tracks
             .iter()
@@ -230,7 +230,7 @@ fn fit_body_on_layer(
     project: &ProjectV2,
     layer: &q0s_format::v2::Layer,
     instance_id: u32,
-    frame: u16,
+    frame: u32,
     bounds: &mut Bounds,
 ) -> Option<BodyFit> {
     for state in q0s_format::raster::active_placement_motion_at(layer, frame) {
@@ -257,7 +257,7 @@ pub fn fit_body_with(
     project: &ProjectV2,
     q0rg_id: u16,
     instance_id: u32,
-    frame: u16,
+    frame: u32,
     bounds: &mut Bounds,
 ) -> Option<BodyFit> {
     if instance_id == 0 {
@@ -287,14 +287,14 @@ pub fn body_start_frame(
     project: &ProjectV2,
     q0rg_id: u16,
     instance_id: u32,
-    start_frame: u16,
-    end_frame: u16,
-) -> Option<u16> {
+    start_frame: u32,
+    end_frame: u32,
+) -> Option<u32> {
     if instance_id == 0 || start_frame > end_frame {
         return None;
     }
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
-    let mut later_candidates: Vec<(u16, usize)> = Vec::new();
+    let mut later_candidates: Vec<(u32, usize)> = Vec::new();
     for (layer_idx, layer) in q0rg.layers.iter().enumerate() {
         let mut has_instance = false;
         for placement in &layer.placements {
@@ -344,7 +344,7 @@ pub fn fit_body(
     project: &ProjectV2,
     q0rg_id: u16,
     instance_id: u32,
-    frame: u16,
+    frame: u32,
 ) -> Option<BodyFit> {
     fit_body_with(project, q0rg_id, instance_id, frame, &mut Bounds::new())
 }
@@ -364,14 +364,14 @@ struct FitCache {
     bounds: Bounds,
     names: HashMap<u32, String>,
     instance_layers: HashMap<u32, Vec<usize>>,
-    start_frames: HashMap<(u32, u16, u16), Option<u16>>,
+    start_frames: HashMap<(u32, u32, u32), Option<u32>>,
     /// Cached artwork collider parts (`Hull` / `Outline`), keyed by
     /// `(instance_id, shape as u8, if follow_art { frame } else { 0 })`. Preserved
     /// across transform-only drags and playback frames so complex outlines are
     /// never decomposed every frame.
-    parts: HashMap<(u32, u8, u16), ColliderParts>,
-    fits: HashMap<(u32, u16), Option<BodyFit>>,
-    colliders: HashMap<(u32, u16), Option<(BodyPose, ColliderGeometry)>>,
+    parts: HashMap<(u32, u8, u32), ColliderParts>,
+    fits: HashMap<(u32, u32), Option<BodyFit>>,
+    colliders: HashMap<(u32, u32), Option<(BodyPose, ColliderGeometry)>>,
 }
 
 fn with_cache<R>(app: &EditorApp, work: impl FnOnce(&mut FitCache, &ProjectV2) -> R) -> R {
@@ -422,7 +422,7 @@ fn cached_instance_layers<'a>(
     })
 }
 
-pub(crate) fn cached_fit(app: &EditorApp, instance_id: u32, frame: u16) -> Option<BodyFit> {
+pub(crate) fn cached_fit(app: &EditorApp, instance_id: u32, frame: u32) -> Option<BodyFit> {
     if instance_id == 0 {
         return None;
     }
@@ -456,9 +456,9 @@ pub(crate) fn cached_fit(app: &EditorApp, instance_id: u32, frame: u16) -> Optio
 pub(crate) fn cached_body_start_frame(
     app: &EditorApp,
     instance_id: u32,
-    start_frame: u16,
-    end_frame: u16,
-) -> Option<u16> {
+    start_frame: u32,
+    end_frame: u32,
+) -> Option<u32> {
     if instance_id == 0 || start_frame > end_frame {
         return None;
     }
@@ -478,7 +478,7 @@ pub(crate) fn cached_body_start_frame(
 pub(crate) fn cached_collider(
     app: &EditorApp,
     body: &PhysicsBody,
-    frame: u16,
+    frame: u32,
 ) -> Option<(BodyFit, BodyPose, ColliderGeometry)> {
     let fit = cached_fit(app, body.instance_id, frame)?;
     let collider = with_cache(app, |cache, project| {
@@ -506,7 +506,7 @@ pub(crate) fn cached_collider(
 
 /// The artwork parts a hull or outline collider of `body` takes on `frame`,
 /// in the object's own space; nothing for other shapes.
-pub fn body_parts(project: &ProjectV2, body: &PhysicsBody, frame: u16) -> Vec<Vec<[f32; 2]>> {
+pub fn body_parts(project: &ProjectV2, body: &PhysicsBody, frame: u32) -> Vec<Vec<[f32; 2]>> {
     if !body.shape.follows_artwork() {
         return Vec::new();
     }
@@ -619,7 +619,7 @@ pub fn simulate_with(
         .ok_or("set up physics for this timeline first")?;
     let start = scene.start_frame;
     let end = scene.end_frame.max(start);
-    let frames = u32::from(end.saturating_sub(start)) + 1;
+    let frames = end.saturating_sub(start) + 1;
     if frames > MAX_SIMULATED_FRAMES {
         return Err(format!(
             "simulate at most {MAX_SIMULATED_FRAMES} frames at once"
@@ -635,10 +635,10 @@ pub fn simulate_with(
     let mut tracks = Vec::new();
     let mut track_world_indices = Vec::new();
     // (world_index, spawn_frame, poses starting at spawn_frame)
-    let mut animated = Vec::<(usize, u16, Vec<BodyPose>)>::new();
+    let mut animated = Vec::<(usize, u32, Vec<BodyPose>)>::new();
     // Bodies whose collider takes the artwork's shape again every frame.
     let mut reshaping = Vec::<(usize, &PhysicsBody, BodyFit)>::new();
-    let mut pending_bodies = BTreeMap::<u16, Vec<&PhysicsBody>>::new();
+    let mut pending_bodies = BTreeMap::<u32, Vec<&PhysicsBody>>::new();
     let mut missing = 0;
     for body in project
         .runtime
@@ -707,7 +707,7 @@ pub fn simulate_with(
                         spin,
                     });
                     if body.kind == BodyKind::Animated {
-                        let remaining = usize::from(end.saturating_sub($spawn_frame)) + 1;
+                        let remaining = (end.saturating_sub($spawn_frame) as usize) + 1;
                         let mut poses = Vec::with_capacity(remaining);
                         let mut last = pose;
                         for step_offset in 0..remaining {
@@ -715,7 +715,7 @@ pub fn simulate_with(
                                 project,
                                 q0rg_id,
                                 body.instance_id,
-                                $spawn_frame + step_offset as u16,
+                                $spawn_frame + step_offset as u32,
                                 &mut bounds,
                             ) {
                                 last = collider_pose(body, &now);
@@ -789,8 +789,8 @@ pub fn simulate_with(
         return Err(if missing > 0 {
             format!(
                 "none of the bodies appear in frames {} to {}",
-                u32::from(start) + 1,
-                u32::from(end) + 1
+                start + 1,
+                end + 1
             )
         } else {
             "add an object or a liquid to the physics first".to_string()
@@ -801,10 +801,10 @@ pub fn simulate_with(
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
             return Err("cancelled".to_string());
         }
-        let frame = start + offset as u16;
+        let frame = start + offset as u32;
         for (index, anim_start, poses) in &animated {
             if let Some(anim_offset) = frame.checked_sub(*anim_start) {
-                if let Some(&target_pose) = poses.get(usize::from(anim_offset)) {
+                if let Some(&target_pose) = poses.get(anim_offset as usize) {
                     world.drive(*index, target_pose);
                 }
             }
@@ -903,7 +903,7 @@ pub fn bake(
             .iter()
             .flat_map(|track| {
                 let track_start = track.start_frame;
-                let last = track_start + (track.poses.len() - 1) as u16;
+                let last = track_start + (track.poses.len() - 1) as u32;
                 key_frames(track_start, last, step).map(move |frame| (track.start.layer_id, frame))
             })
             .collect::<BTreeSet<_>>()
@@ -925,7 +925,7 @@ pub fn bake(
                 continue;
             };
             let track_start = track.start_frame;
-            let last = track_start + (track.poses.len() - 1) as u16;
+            let last = track_start + (track.poses.len() - 1) as u32;
             // Every key of the body in the range follows the simulation, keys
             // that were there already included, and tweens to the next one.
             // An authored blank key leaves the object gone on that frame.
@@ -943,7 +943,7 @@ pub fn bake(
             for (position, &(frame, index)) in keys.iter().enumerate() {
                 let placement = &mut layer.placements[index];
                 if frame > track_start {
-                    let pose = track.poses[usize::from(frame - track_start)];
+                    let pose = track.poses[(frame - track_start) as usize];
                     placement.transform =
                         posed_transform(track.start.transform, track.start_pose, pose);
                     keyed += 1;
@@ -995,7 +995,7 @@ fn bake_liquids(project: &mut ProjectV2, simulation: &Simulation) -> Result<usiz
         {
             stored.layer_id = Some(layer_id);
         }
-        let last = start + (track.frames.len().max(1) - 1) as u16;
+        let last = start + (track.frames.len().max(1) - 1) as u32;
         let folder = format!("{}/{}", sim_bake::PHYSICS_FOLDER, liquid.name);
         sim_bake::clear_range(
             project,
@@ -1006,7 +1006,7 @@ fn bake_liquids(project: &mut ProjectV2, simulation: &Simulation) -> Result<usiz
             sim_bake::PHYSICS_FOLDER,
         );
         for (offset, particles) in track.frames.iter().enumerate() {
-            let frame = start + offset as u16;
+            let frame = start + offset as u32;
             let outlines =
                 q0physics::contour::liquid_outline(particles, liquid.spacing, liquid.smoothness);
             let placements = if outlines.is_empty() {
@@ -1021,7 +1021,7 @@ fn bake_liquids(project: &mut ProjectV2, simulation: &Simulation) -> Result<usiz
                     &mut ids,
                     paths,
                     liquid.color,
-                    format!("{} {}", liquid.name, u32::from(frame) + 1),
+                    format!("{} {}", liquid.name, frame + 1),
                     &folder,
                 )?;
                 vec![Placement {
@@ -1044,7 +1044,7 @@ fn bake_liquids(project: &mut ProjectV2, simulation: &Simulation) -> Result<usiz
 
 /// The frames a bake keys: every frame after the start, or with a wider
 /// step the start itself, every step-th frame and the last one.
-fn key_frames(start: u16, last: u16, step: u16) -> impl Iterator<Item = u16> {
+fn key_frames(start: u32, last: u32, step: u32) -> impl Iterator<Item = u32> {
     let step = step.max(1);
     let first = if step == 1 {
         start.saturating_add(1)
@@ -1069,7 +1069,7 @@ pub fn clear_baked(
         .cloned()
         .ok_or("this timeline has no physics")?;
     let mut bounds = Bounds::new();
-    let mut layer_starts = BTreeMap::<u16, u16>::new();
+    let mut layer_starts = BTreeMap::<u16, u32>::new();
     for body in project.runtime.physics.bodies.iter().filter(|body| {
         body.q0rg_id == q0rg_id
             && body.kind == BodyKind::Dynamic
@@ -1696,8 +1696,8 @@ fn render_contents(app: &mut EditorApp, ui: &mut Ui) {
             let scene = app.state.project.runtime.physics.scene_mut(q0rg_id);
             scene.start_frame = start;
             scene.end_frame = start
-                .saturating_add(fps.saturating_mul(2) - 1)
-                .min(u16::MAX - 1);
+                .saturating_add(u32::from(fps) * 2 - 1)
+                .min(u32::MAX - 1);
             app.state.mark_dirty();
             app.session.status = "physics set up".to_string();
         }
@@ -1793,7 +1793,7 @@ fn store_scene(app: &mut EditorApp, edit: &Edit, scene: PhysicsScene) {
 }
 
 /// The frames selected on the timeline of `q0rg_id`, first and last.
-pub(crate) fn selected_timeline_frames(app: &EditorApp, q0rg_id: u16) -> Option<(u16, u16)> {
+pub(crate) fn selected_timeline_frames(app: &EditorApp, q0rg_id: u16) -> Option<(u32, u32)> {
     if let Some((selected_q0rg, cells)) = &app.session.timeline_cell_selection {
         if *selected_q0rg == q0rg_id && !cells.is_empty() {
             let first = cells.iter().map(|(_, frame)| *frame).min()?;
@@ -1814,9 +1814,9 @@ pub(crate) fn render_range(
     app: &EditorApp,
     ui: &mut Ui,
     q0rg_id: u16,
-    range: (u16, u16),
+    range: (u32, u32),
     dim: Color32,
-) -> (Option<(u16, u16)>, Edit) {
+) -> (Option<(u32, u32)>, Edit) {
     let fps = app.state.project.meta.fps.max(1);
     let timeline_last = app
         .state
@@ -1830,17 +1830,16 @@ pub(crate) fn render_range(
     ui.horizontal_wrapped(|ui| {
         // Frames are numbered from 1, the way the timeline shows them.
         ui.label("Frames");
-        let mut first = u32::from(start) + 1;
-        let mut last = u32::from(end) + 1;
-        let response =
-            ui.add(egui::DragValue::new(&mut first).clamp_range(1..=u32::from(u16::MAX)));
+        let mut first = start.saturating_add(1);
+        let mut last = end.saturating_add(1);
+        let response = ui.add(egui::DragValue::new(&mut first).clamp_range(1..=u32::MAX));
         edit.note(&response);
         ui.label("to");
-        let response = ui.add(egui::DragValue::new(&mut last).clamp_range(1..=u32::from(u16::MAX)));
+        let response = ui.add(egui::DragValue::new(&mut last).clamp_range(1..=u32::MAX));
         edit.note(&response);
-        start = u16::try_from(first - 1).unwrap_or(u16::MAX - 1);
-        end = u16::try_from(last - 1).unwrap_or(u16::MAX - 1).max(start);
-        let frames = u32::from(end - start) + 1;
+        start = first.saturating_sub(1);
+        end = last.saturating_sub(1).max(start);
+        let frames = (end - start) + 1;
         ui.label(
             RichText::new(format!(
                 "{frames} frames, {:.1} s",
@@ -1887,7 +1886,7 @@ pub(crate) fn render_range(
             pick = selection;
         }
         if let Some((first, last)) = pick {
-            start = first.min(u16::MAX - 1);
+            start = first.min(u32::MAX - 1);
             end = last.max(start);
             edit.snapshot = true;
             edit.changed = true;
@@ -2001,8 +2000,8 @@ pub(crate) fn bake_into_project(app: &mut EditorApp, q0rg_id: u16) {
                 app,
                 format!(
                     "Baked {keyed} keys and liquid frames on frames {} to {}. Undo takes them back.",
-                    u32::from(start) + 1,
-                    u32::from(last) + 1
+                    start + 1,
+                    last + 1
                 ),
             );
         }
@@ -2309,16 +2308,12 @@ fn render_bodies(
                             format!("{name} · {}", kind_label(*kind, mode))
                         }
                         Some(f) => {
-                            format!(
-                                "{name} · {} · from f.{}",
-                                kind_label(*kind, mode),
-                                u32::from(f) + 1
-                            )
+                            format!("{name} · {} · from f.{}", kind_label(*kind, mode), f + 1)
                         }
                         None => format!(
                             "{name} · outside frames {}–{}",
-                            u32::from(scene.start_frame) + 1,
-                            u32::from(scene.end_frame) + 1
+                            scene.start_frame + 1,
+                            scene.end_frame + 1
                         ),
                     };
                     if ui.selectable_label(selected, label).clicked() {
@@ -3676,7 +3671,7 @@ mod tests {
         })
     }
 
-    fn placed(instance_id: u32, frame: u16, x: f32, y: f32) -> Placement {
+    fn placed(instance_id: u32, frame: u32, x: f32, y: f32) -> Placement {
         Placement {
             pivot: None,
             instance_id,
@@ -3734,7 +3729,7 @@ mod tests {
         }
     }
 
-    fn scene(end_frame: u16) -> PhysicsScene {
+    fn scene(end_frame: u32) -> PhysicsScene {
         PhysicsScene {
             end_frame,
             ..PhysicsScene::new(1)
@@ -3950,7 +3945,7 @@ mod tests {
         assert_eq!(bake(&mut project, &simulation, options).unwrap(), 3);
         let layer = &project.q0rgs[0].layers[0];
         assert_eq!(layer.keyframe_frames(), vec![0, 4, 8, 11]);
-        let tween_of = |frame: u16| {
+        let tween_of = |frame: u32| {
             layer
                 .placements
                 .iter()
@@ -4383,7 +4378,7 @@ mod tests {
         )]);
         let mut particle_placements = Vec::new();
         let mut next_id = 1u32;
-        for frame in 0..100u16 {
+        for frame in 0..100u32 {
             for slot in 0..30u16 {
                 particle_placements.push(Placement {
                     pivot: None,
@@ -4392,7 +4387,7 @@ mod tests {
                     target: Target::Asset(1),
                     transform: Transform2D {
                         tx: f32::from(slot) * 4.0,
-                        ty: f32::from(frame),
+                        ty: (frame as f32),
                         ..Transform2D::IDENTITY
                     },
                     tween: Tween::None,

@@ -486,7 +486,7 @@ pub(crate) struct LibraryCache {
 struct LibraryPreviewBoundsKey {
     tab_id: u64,
     item: LibraryKey,
-    frame: u16,
+    frame: u32,
     project_revision: u64,
 }
 
@@ -494,7 +494,7 @@ struct LibraryPreviewBoundsKey {
 struct LibraryPreviewBackgroundKey {
     tab_id: u64,
     item: LibraryKey,
-    frame: u16,
+    frame: u32,
     library_revision: u64,
     /// The backgrounds allowed when it was picked.
     shown: u8,
@@ -2879,7 +2879,7 @@ impl PreviewColorStats {
 fn preview_background_for_key(
     project: &ProjectV2,
     key: LibraryKey,
-    frame: u16,
+    frame: u32,
 ) -> PreviewBackground {
     let mut stats = PreviewColorStats::default();
     match key {
@@ -2932,7 +2932,7 @@ fn preview_label_for_key(project: &ProjectV2, key: LibraryKey) -> String {
 fn collect_q0rg_color_stats(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     depth: u8,
     stats: &mut PreviewColorStats,
 ) {
@@ -3097,7 +3097,7 @@ pub(crate) fn draw_cached_q0rg_frame_preview(
     painter: &egui::Painter,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     rect: Rect,
     textures: &mut crate::render::TextureCache,
     ctx: &egui::Context,

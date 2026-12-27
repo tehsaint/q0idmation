@@ -89,7 +89,7 @@ pub struct ParticleDraw {
 pub fn follow_point(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene: &RuntimeSceneState,
     cache: Option<&RuntimeBoundsCache>,

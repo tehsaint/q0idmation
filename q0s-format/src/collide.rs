@@ -575,7 +575,7 @@ pub fn find_layer(
 pub fn layer_drawing(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     layer_ids: &[u16],
     scene: &RuntimeSceneState,
     cache: &mut CollisionCache,
@@ -606,7 +606,7 @@ pub fn layer_drawing(
 pub fn instance_drawing(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene: &RuntimeSceneState,
     cache: &mut CollisionCache,
@@ -636,7 +636,7 @@ pub fn instance_drawing(
 pub fn instance_hit(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene: &RuntimeSceneState,
     cache: &mut CollisionCache,
@@ -672,7 +672,7 @@ pub fn instance_hit(
 pub fn instance_origin(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     instance_id: u32,
     scene: &RuntimeSceneState,
 ) -> Option<Vec2> {
@@ -688,7 +688,7 @@ pub fn instance_origin(
     let rig_pose = crate::rig::rig_for_q0rg(project, q0rg_id).map(|rig| {
         crate::rig::evaluate_rig(
             rig,
-            f32::from(local_frame),
+            local_frame as f32,
             scene
                 .rig_overrides
                 .get(&q0rg_id)
@@ -724,7 +724,7 @@ pub fn instance_origin(
 pub fn layer_object_count(
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     layer_ids: &[u16],
 ) -> usize {
     let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) else {
@@ -793,7 +793,7 @@ impl Walk<'_, '_> {
     fn timeline(
         &mut self,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         parent: Affine,
         scene: &RuntimeSceneState,
         depth: u8,
@@ -806,7 +806,7 @@ impl Walk<'_, '_> {
     fn timeline_as(
         &mut self,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         parent: Affine,
         scene: &RuntimeSceneState,
         depth: u8,
@@ -865,7 +865,7 @@ impl Walk<'_, '_> {
         &mut self,
         q0rg_id: u16,
         layer: &Layer,
-        local_frame: u16,
+        local_frame: u32,
         parent: Affine,
         scene: &RuntimeSceneState,
         depth: u8,
@@ -877,7 +877,7 @@ impl Walk<'_, '_> {
         let rig_pose = rig.map(|rig| {
             crate::rig::evaluate_rig(
                 rig,
-                f32::from(local_frame),
+                local_frame as f32,
                 scene
                     .rig_overrides
                     .get(&q0rg_id)

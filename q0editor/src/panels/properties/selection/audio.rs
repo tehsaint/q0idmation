@@ -165,7 +165,7 @@ fn pick_clip(
     ui: &mut Ui,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<AudioClipRef> {
     let clips = crate::audio::audio_clips_at_frame(&app.state.project, q0rg_id, layer_id, frame);
     if clips.is_empty() {
@@ -214,7 +214,7 @@ fn clip_controls(
     clip: &mut AudioClip,
     reference: AudioClipRef,
     source_seconds: f64,
-    timeline_length: u16,
+    timeline_length: u32,
     fps: u16,
     locked: bool,
 ) {

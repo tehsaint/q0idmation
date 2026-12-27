@@ -595,13 +595,13 @@ fn render_frame_source(
         state.entire_timeline = false;
         state.last_frame = state.first_frame;
         ui.horizontal(|ui| {
-            let mut frame = u32::from(state.first_frame) + 1;
+            let mut frame = state.first_frame + 1;
             ui.label("frame");
             if ui
-                .add(egui::DragValue::new(&mut frame).clamp_range(1..=u32::from(max_frame) + 1))
+                .add(egui::DragValue::new(&mut frame).clamp_range(1..=max_frame + 1))
                 .changed()
             {
-                state.first_frame = frame.saturating_sub(1) as u16;
+                state.first_frame = frame.saturating_sub(1);
                 state.last_frame = state.first_frame;
             }
         });
@@ -609,22 +609,22 @@ fn render_frame_source(
         crate::ui::switch(ui, &mut state.entire_timeline, "entire timeline");
         ui.add_enabled_ui(!state.entire_timeline, |ui| {
             ui.horizontal(|ui| {
-                let mut first = u32::from(state.first_frame) + 1;
-                let mut last = u32::from(state.last_frame) + 1;
+                let mut first = state.first_frame + 1;
+                let mut last = state.last_frame + 1;
                 ui.label("frames");
                 if ui
-                    .add(egui::DragValue::new(&mut first).clamp_range(1..=u32::from(max_frame) + 1))
+                    .add(egui::DragValue::new(&mut first).clamp_range(1..=max_frame + 1))
                     .changed()
                 {
-                    state.first_frame = first.saturating_sub(1) as u16;
+                    state.first_frame = first.saturating_sub(1);
                     state.last_frame = state.last_frame.max(state.first_frame);
                 }
                 ui.label("to");
                 if ui
-                    .add(egui::DragValue::new(&mut last).clamp_range(1..=u32::from(max_frame) + 1))
+                    .add(egui::DragValue::new(&mut last).clamp_range(1..=max_frame + 1))
                     .changed()
                 {
-                    state.last_frame = last.saturating_sub(1) as u16;
+                    state.last_frame = last.saturating_sub(1);
                     state.first_frame = state.first_frame.min(state.last_frame);
                 }
             });

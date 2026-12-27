@@ -137,7 +137,7 @@ fn linear_camera_zoom_moves_authored_viewport_edges_linearly() {
     let first = edge_x(project.camera_state_at(0));
     let last = edge_x(project.camera_state_at(23));
     for frame in 0..=23 {
-        let t = f32::from(frame) / 23.0;
+        let t = (frame as f32) / 23.0;
         let expected = first + (last - first) * t;
         let actual = edge_x(project.camera_state_at(frame));
         assert!(
@@ -190,7 +190,7 @@ fn linear_camera_pan_and_zoom_move_viewport_corners_linearly() {
     let first = corners(project.camera_state_at(0));
     let last = corners(project.camera_state_at(30));
     for frame in 0..=30 {
-        let t = f32::from(frame) / 30.0;
+        let t = (frame as f32) / 30.0;
         let actual = corners(project.camera_state_at(frame));
         for index in 0..4 {
             let expected_x = first[index].0 + (last[index].0 - first[index].0) * t;

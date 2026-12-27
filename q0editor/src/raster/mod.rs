@@ -456,7 +456,7 @@ impl NoCanvas {
 }
 
 /// The keyframe that shows on `frame`: the last at or before it.
-fn showing_keyframe(layer: &Layer, frame: u16) -> Option<u16> {
+fn showing_keyframe(layer: &Layer, frame: u32) -> Option<u32> {
     layer
         .keyframe_frames()
         .into_iter()

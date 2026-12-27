@@ -20,7 +20,7 @@ pub struct ForceSession {
     filter: String,
     bake_message: String,
     drag: Option<Drag>,
-    editing: Option<(u16, u16, u16)>,
+    editing: Option<(u16, u16, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +35,7 @@ enum Grip {
 struct Drag {
     owner: u16,
     layer: u16,
-    frame: u16,
+    frame: u32,
     grip: Grip,
     press: Vec2,
     start: Transform2D,
@@ -812,7 +812,7 @@ fn contents(app: &mut EditorApp, ui: &mut Ui) {
             .to_frame()
             .is_some_and(|end| end > source_frame.saturating_add(1));
     ui.horizontal_wrapped(|ui| {
-        ui.strong(format!("Frame {}", u32::from(frame) + 1));
+        ui.strong(format!("Frame {}", frame + 1));
         ui.weak(if keyed {
             "Key"
         } else if in_span {

@@ -226,6 +226,37 @@ fn v2_roundtrip_binary() {
 }
 
 #[test]
+fn simulation_and_light_keys_can_require_wide_frames_on_a_short_stage() {
+    let mut project = sample_v2_project();
+    let stage = project.meta.entry_q0rg_id;
+    let scene = project.runtime.physics.scene_mut(stage);
+    scene.start_frame = 65_534;
+    scene.end_frame = 80_000;
+    let mut emitter = q0s_format::particles::ParticleEmitter::new(stage, 1, [10.0, 20.0]);
+    emitter.start_frame = 75_000;
+    emitter.end_frame = 90_000;
+    project.runtime.particles.emitters.push(emitter);
+    let mut light = q0s_format::lighting::Light::new(1, [30.0, 40.0]);
+    light.set_key(78_000);
+    project.runtime.lighting.setup_mut(stage).lights.push(light);
+
+    let bytes = write(&project).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        q0s_format::v2::Q1S_VERSION_WIDE_FRAMES
+    );
+    let decoded = parse(&bytes).unwrap();
+    assert_eq!(decoded.q0rgs[0].frame_count, 10);
+    assert_eq!(decoded.runtime.physics.scenes[0].end_frame, 80_000);
+    assert_eq!(decoded.runtime.particles.emitters[0].start_frame, 75_000);
+    assert_eq!(decoded.runtime.particles.emitters[0].end_frame, 90_000);
+    assert_eq!(
+        decoded.runtime.lighting.setups[0].lights[0].keys[0].frame,
+        78_000
+    );
+}
+
+#[test]
 fn placement_fx_survive_q1s_roundtrip_without_touching_symbol_contents() {
     let mut project = sample_v2_project();
     let child_before = project.q0rgs[1].clone();

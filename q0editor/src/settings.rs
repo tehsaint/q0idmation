@@ -2349,7 +2349,7 @@ pub struct Settings {
     #[serde(default = "default_new_project_fps")]
     pub new_project_fps: u16,
     #[serde(default = "default_new_project_frame_count")]
-    pub new_project_frame_count: u16,
+    pub new_project_frame_count: u32,
     /// The stage colour a new project starts with, last one chosen.
     #[serde(default = "default_new_project_background")]
     pub new_project_background: [u8; 3],
@@ -2413,7 +2413,7 @@ fn default_new_project_height() -> u16 {
 fn default_new_project_fps() -> u16 {
     24
 }
-fn default_new_project_frame_count() -> u16 {
+fn default_new_project_frame_count() -> u32 {
     24
 }
 

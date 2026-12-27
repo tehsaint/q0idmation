@@ -11,7 +11,7 @@ use q0s_format::v2::{
     Q1S_VERSION_RASTER,
 };
 
-fn placement(frame: u16, asset_id: u16) -> Placement {
+fn placement(frame: u32, asset_id: u16) -> Placement {
     Placement {
         instance_id: 0,
         frame,

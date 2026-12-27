@@ -4,7 +4,7 @@ use q0editor::q0enc::{ExportFormat, JobState, Q0EncState};
 use q0s_format::v2::*;
 use std::{path::PathBuf, time::Instant};
 
-fn sample_project(frames: u16) -> ProjectV2 {
+fn sample_project(frames: u32) -> ProjectV2 {
     let mut project = q0editor::state::default_project();
     project.meta.stage_width = 640;
     project.meta.stage_height = 360;
@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&output)?;
     let width: u32 = args.get(2).map(String::as_str).unwrap_or("3840").parse()?;
     let height: u32 = args.get(3).map(String::as_str).unwrap_or("2160").parse()?;
-    let frames: u16 = args.get(4).map(String::as_str).unwrap_or("48").parse()?;
+    let frames: u32 = args.get(4).map(String::as_str).unwrap_or("48").parse()?;
     let ss: u8 = args.get(5).map(String::as_str).unwrap_or("2").parse()?;
     let project = if let Some(path) = args.get(6) {
         q0editor::file_io::load_project(std::path::Path::new(path))

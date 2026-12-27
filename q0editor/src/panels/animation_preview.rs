@@ -19,7 +19,7 @@ pub(crate) struct Preview {
 #[derive(PartialEq)]
 struct FrameKey {
     root: u16,
-    frame: u16,
+    frame: u32,
     rect: Rect,
     clip: Rect,
     density: f32,
@@ -29,9 +29,9 @@ struct FrameKey {
 #[derive(Clone, Copy)]
 struct Timeline {
     root: u16,
-    last: u16,
-    start: u16,
-    end: u16,
+    last: u32,
+    start: u32,
+    end: u32,
     fps: u16,
 }
 
@@ -80,7 +80,7 @@ impl Timeline {
         if steps > 0 {
             let offset = u128::from(s.animation_preview_frame - self.start);
             let count = u128::from(self.end - self.start) + 1;
-            s.animation_preview_frame = self.start + ((offset + steps) % count) as u16;
+            s.animation_preview_frame = self.start + ((offset + steps) % count) as u32;
             s.animation_preview_tick = now - Duration::from_nanos((elapsed % interval) as u64);
         }
     }
@@ -108,7 +108,7 @@ fn play_pause(app: &mut EditorApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-fn seek(s: &mut Session, frame: u16) {
+fn seek(s: &mut Session, frame: u32) {
     s.animation_preview_playing = false;
     s.animation_preview_frame = frame;
 }
@@ -213,7 +213,7 @@ fn player(app: &mut EditorApp, ui: &mut Ui, t: Timeline) {
     let range = bar
         .shrink2(vec2(6_f32.min(bar.width() * 0.25), 0.))
         .x_range();
-    let frame_at = |x: f32| egui::remap_clamp(x, range, 0.0..=f32::from(t.last)).round() as u16;
+    let frame_at = |x: f32| egui::remap_clamp(x, range, 0.0..=(t.last as f32)).round() as u32;
     if let Some(pos) = scrub.interact_pointer_pos() {
         if scrub.clicked() || scrub.is_pointer_button_down_on() {
             seek(&mut app.session, frame_at(pos.x));
@@ -225,7 +225,7 @@ fn player(app: &mut EditorApp, ui: &mut Ui, t: Timeline) {
     );
     transport(app, ui, t, row);
     paint_scene(app, ui, t.root, screen, scrub.dragged());
-    let at = |f: u16| egui::lerp(range, f32::from(f) / f32::from(t.last.max(1)));
+    let at = |f: u32| egui::lerp(range, (f as f32) / (t.last.max(1) as f32));
     let p = ui.painter();
     let y = bar.center().y;
     let strip = |a, b, h, color| {
@@ -353,12 +353,12 @@ fn transport(app: &mut EditorApp, ui: &mut Ui, t: Timeline, row: Rect) {
         }
         if ui.available_width() > 140. {
             let f = app.session.animation_preview_frame;
-            let sec = f / t.fps;
+            let sec = f / u32::from(t.fps);
             let tc = format!(
                 "{:02}:{:02}:{:02}   {} fps",
                 sec / 60,
                 sec % 60,
-                f % t.fps,
+                f % u32::from(t.fps),
                 t.fps
             );
             ui.label(egui::RichText::new(tc).monospace().color(ch.text));

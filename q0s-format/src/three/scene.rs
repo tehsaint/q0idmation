@@ -219,7 +219,7 @@ impl CameraPose {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CameraKey3d {
-    pub frame: u16,
+    pub frame: u32,
     pub pose: CameraPose,
 }
 
@@ -245,7 +245,7 @@ impl Camera3d {
         }
     }
 
-    pub fn pose_at(&self, frame: u16, width: u16, height: u16) -> CameraPose {
+    pub fn pose_at(&self, frame: u32, width: u16, height: u16) -> CameraPose {
         if !self.enabled {
             return CameraPose::stage(width, height);
         }
@@ -259,7 +259,7 @@ impl Camera3d {
         .unwrap_or(self.pose)
     }
 
-    pub fn set_key(&mut self, frame: u16) {
+    pub fn set_key(&mut self, frame: u32) {
         let key = CameraKey3d {
             frame,
             pose: self.pose,
@@ -274,8 +274,8 @@ impl Camera3d {
 /// Values on keyframes, smoothly eased in between and held outside.
 fn eased_keys<K, V>(
     keys: &[K],
-    frame: u16,
-    frame_of: impl Fn(&K) -> u16,
+    frame: u32,
+    frame_of: impl Fn(&K) -> u32,
     value_of: impl Fn(&K) -> V,
     lerp: impl Fn(&V, &V, f32) -> V,
 ) -> Option<V> {
@@ -288,8 +288,8 @@ fn eased_keys<K, V>(
     }
     let next = keys.partition_point(|key| frame_of(key) <= frame);
     let (a, b) = (&keys[next - 1], &keys[next]);
-    let span = f32::from((frame_of(b) - frame_of(a)).max(1));
-    let t = f32::from(frame - frame_of(a)) / span;
+    let span = (frame_of(b) - frame_of(a)).max(1) as f32;
+    let t = ((frame - frame_of(a)) as f32) / span;
     let t = t * t * (3.0 - 2.0 * t);
     Some(lerp(&value_of(a), &value_of(b), t))
 }
@@ -309,7 +309,7 @@ pub enum Light3dKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Light3dKey {
-    pub frame: u16,
+    pub frame: u32,
     pub position: V3,
     pub target: V3,
     pub color: Rgba,
@@ -368,7 +368,7 @@ impl Light3d {
         }
     }
 
-    fn own_key(&self, frame: u16) -> Light3dKey {
+    fn own_key(&self, frame: u32) -> Light3dKey {
         Light3dKey {
             frame,
             position: self.position,
@@ -379,7 +379,7 @@ impl Light3d {
         }
     }
 
-    pub fn set_key(&mut self, frame: u16) {
+    pub fn set_key(&mut self, frame: u32) {
         let key = self.own_key(frame);
         match self.keys.binary_search_by_key(&frame, |key| key.frame) {
             Ok(index) => self.keys[index] = key,
@@ -387,7 +387,7 @@ impl Light3d {
         }
     }
 
-    pub fn animated(&self, frame: u16) -> Light3dKey {
+    pub fn animated(&self, frame: u32) -> Light3dKey {
         eased_keys(
             &self.keys,
             frame,
@@ -421,7 +421,7 @@ impl Light3d {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PoseKey {
-    pub frame: u16,
+    pub frame: u32,
     /// Nodes and the local transforms they take instead of the clip's.
     pub bones: Vec<(u16, Trs)>,
 }
@@ -437,7 +437,7 @@ pub struct PoseTrack {
 impl PoseTrack {
     /// Applies the keyed bones at `frame` over `locals`, easing each bone
     /// between the keys that hold it.
-    pub fn apply(&self, frame: u16, locals: &mut [Trs]) {
+    pub fn apply(&self, frame: u32, locals: &mut [Trs]) {
         let mut nodes: Vec<u16> = self
             .keys
             .iter()
@@ -446,7 +446,7 @@ impl PoseTrack {
         nodes.sort_unstable();
         nodes.dedup();
         for node in nodes {
-            let held: Vec<(u16, Trs)> = self
+            let held: Vec<(u32, Trs)> = self
                 .keys
                 .iter()
                 .filter_map(|key| {
@@ -469,7 +469,7 @@ impl PoseTrack {
         }
     }
 
-    pub fn key_at_mut(&mut self, frame: u16) -> &mut PoseKey {
+    pub fn key_at_mut(&mut self, frame: u32) -> &mut PoseKey {
         let index = match self.keys.binary_search_by_key(&frame, |key| key.frame) {
             Ok(index) => index,
             Err(index) => {
@@ -567,7 +567,7 @@ pub struct Liquid3d {
     /// Walls at the stage's sides, front and back keep it in.
     pub tank: bool,
     /// The frame its first baked frame shows on.
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// Every drop on every baked frame, in whole stage pixels.
     pub frames: Vec<Vec<[i16; 3]>>,
 }
@@ -599,8 +599,8 @@ impl Liquid3d {
 
     /// The drops showing on `frame`: the last baked ones after the bake
     /// runs out, none before it starts.
-    pub fn drops_at(&self, frame: u16) -> Option<&[[i16; 3]]> {
-        let index = usize::from(frame.checked_sub(self.start_frame)?);
+    pub fn drops_at(&self, frame: u32) -> Option<&[[i16; 3]]> {
+        let index = frame.checked_sub(self.start_frame)? as usize;
         self.frames
             .get(index)
             .or_else(|| self.frames.last())
@@ -946,7 +946,7 @@ impl Scene3dSetup {
     /// The lights of `frame`. `anchor` says where a followed object is.
     pub fn light_rig(
         &self,
-        frame: u16,
+        frame: u32,
         camera: &CameraPose,
         mut anchor: impl FnMut(u32) -> Option<Mat4>,
     ) -> LightRig {

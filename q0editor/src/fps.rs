@@ -138,13 +138,13 @@ const PLAYBACK_ID: &str = "q0editor.playback_rate";
 
 /// How many timeline frames a second playback really shows, measured over
 /// the last moment of playing; None while stopped or just started.
-pub(crate) fn playback_rate(ctx: &Context, playing: bool, frame: u16) -> Option<f32> {
+pub(crate) fn playback_rate(ctx: &Context, playing: bool, frame: u32) -> Option<f32> {
     let id = Id::new(PLAYBACK_ID);
     let now = ctx.input(|input| input.time);
-    let mut seen: VecDeque<(f64, u16)> = ctx.data(|data| data.get_temp(id)).unwrap_or_default();
+    let mut seen: VecDeque<(f64, u32)> = ctx.data(|data| data.get_temp(id)).unwrap_or_default();
     if !playing {
         if !seen.is_empty() {
-            ctx.data_mut(|data| data.remove::<VecDeque<(f64, u16)>>(id));
+            ctx.data_mut(|data| data.remove::<VecDeque<(f64, u32)>>(id));
         }
         return None;
     }

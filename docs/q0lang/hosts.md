@@ -46,7 +46,7 @@ gorun! start
 
 `gorun! target` starts playback and jumps to target. `gostop! target` stops playback and jumps to target. A jump runs the destination's code and skips the frames in between. The command does not end the current script: the whole script runs first, then the host applies the collected actions in order.
 
-Frame indices in code start at zero. A non-negative numeric target becomes a u16: the fraction is dropped and values that are too large saturate at 65535. The host clamps it to the last frame. Use finite whole numbers within the timeline.
+Frame indices in code start at zero. For example, `gostop! 65536` jumps to frame 65,537 in the editor. The runtime drops the fractional part of a non-negative number and stores the index as a `u32`. The host clamps jumps beyond the timeline to its last frame.
 
 A string target like `"12"` is taken as a numeric index; any other string names a frame label, such as `gorun! "intro"`. A label that does not exist is reported and leaves playback as it was. There is no automatic `frame` or `label` variable in the root runtime; inside an object script, `frame` holds that object's own frame.
 

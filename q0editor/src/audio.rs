@@ -22,8 +22,8 @@ pub struct AudioWaveform {
 pub struct AudioClipRef {
     pub clip_idx: usize,
     pub asset_id: u16,
-    pub start_frame: u16,
-    pub end_frame_exclusive: u16,
+    pub start_frame: u32,
+    pub end_frame_exclusive: u32,
 }
 
 pub fn is_supported_audio_path(path: &Path) -> bool {
@@ -295,7 +295,7 @@ impl AudioWaveformCache {
 pub fn keyframe_audio_clip(
     project: &mut ProjectV2,
     clip_idx: usize,
-    frame: u16,
+    frame: u32,
     continue_audio: bool,
 ) -> bool {
     let Some(reference) = audio_clip_ref(project, clip_idx) else {
@@ -338,7 +338,7 @@ pub fn keyframe_audio(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     continue_audio: bool,
 ) -> bool {
     let Some(reference) = audio_clip_at_frame(project, q0rg_id, layer_id, frame) else {
@@ -364,7 +364,7 @@ pub fn audio_clips_at_frame(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Vec<AudioClipRef> {
     let mut clips: Vec<AudioClipRef> = project
         .audio_clips
@@ -383,7 +383,7 @@ fn audio_clip_end_frame_from_spec(
     clip: q0s_format::v2::AudioClip,
     audio_sample_rate: u32,
     audio_samples_per_channel: u64,
-) -> Option<u16> {
+) -> Option<u32> {
     let source_samples = audio_samples_per_channel
         .saturating_mul(48_000)
         .div_ceil(u64::from(audio_sample_rate.max(1)));
@@ -401,7 +401,7 @@ fn audio_clip_end_frame_from_spec(
         .unwrap_or(frames)
         .min(frames);
     let end = u64::from(clip.start_frame).saturating_add(duration);
-    Some(end.min(u64::from(u16::MAX)) as u16)
+    Some(end.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Packs all clips on `(q0rg_id, layer_id)` into non-overlapping horizontal
@@ -411,7 +411,7 @@ pub fn audio_clip_lanes_for_layer(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    max_frame: u16,
+    max_frame: u32,
 ) -> (Vec<(AudioClipRef, usize)>, usize) {
     let mut matching_indices = Vec::new();
     let mut needed_assets = std::collections::HashSet::new();
@@ -463,7 +463,7 @@ pub fn audio_clip_lanes_for_layer(
         })
         .collect();
     clips.sort_by_key(|clip| (clip.start_frame, clip.clip_idx));
-    let mut lane_ends: Vec<u16> = Vec::new();
+    let mut lane_ends: Vec<u32> = Vec::new();
     let mut placed = Vec::with_capacity(clips.len());
     for clip in clips {
         let end = clip.end_frame_exclusive.min(max_frame);
@@ -488,7 +488,7 @@ pub fn audio_clip_at_frame(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
 ) -> Option<AudioClipRef> {
     audio_clips_at_frame(project, q0rg_id, layer_id, frame)
         .into_iter()
@@ -499,8 +499,8 @@ pub fn audio_range_intersects(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    start_frame: u16,
-    end_frame_exclusive: u16,
+    start_frame: u32,
+    end_frame_exclusive: u32,
 ) -> bool {
     project
         .audio_clips
@@ -520,8 +520,8 @@ pub fn visual_content_conflicts_with_audio_range(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    start_frame: u16,
-    end_frame_exclusive: u16,
+    start_frame: u32,
+    end_frame_exclusive: u32,
 ) -> bool {
     let Some(layer) = project
         .q0rgs
@@ -908,7 +908,7 @@ impl EditorAudioPlayback {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        start_frame: u16,
+        start_frame: u32,
         playing: bool,
     ) -> Result<(), String> {
         self.sync_with_wrap(project, q0rg_id, start_frame, playing, true)
@@ -918,7 +918,7 @@ impl EditorAudioPlayback {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        start_frame: u16,
+        start_frame: u32,
         playing: bool,
         wrap_timeline: bool,
     ) -> Result<(), String> {
@@ -987,7 +987,7 @@ impl EditorAudioPlayback {
         };
     }
 
-    pub fn scrub(&mut self, project: &ProjectV2, q0rg_id: u16, frame: u16) -> Result<(), String> {
+    pub fn scrub(&mut self, project: &ProjectV2, q0rg_id: u16, frame: u32) -> Result<(), String> {
         let now = std::time::Instant::now();
         if self
             .last_scrub
@@ -1072,7 +1072,7 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    fn project_with_audio(bytes: Vec<u8>, start_frame: u16) -> ProjectV2 {
+    fn project_with_audio(bytes: Vec<u8>, start_frame: u32) -> ProjectV2 {
         ProjectV2 {
             meta: ProjectMeta {
                 name: "audio-test".to_string(),

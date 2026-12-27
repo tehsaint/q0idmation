@@ -47,7 +47,7 @@ pub struct LayerRename {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLabelEdit {
     pub q0rg_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub draft: String,
     pub focus_requested: bool,
 }
@@ -109,7 +109,7 @@ pub struct AudioClipDrag {
     pub clip_idx: usize,
     pub mode: AudioClipDragMode,
     /// For a move: how many frames into the clip it was grabbed.
-    pub grab: u16,
+    pub grab: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,24 +122,24 @@ pub struct TimelineFrameDrag {
 pub struct TimelineRigKeySelection {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub frame: u16,
+    pub frame: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CameraTimelineSelection {
-    pub anchor_frame: u16,
-    pub focus_frame: u16,
+    pub anchor_frame: u32,
+    pub focus_frame: u32,
 }
 
 impl CameraTimelineSelection {
-    pub const fn single(frame: u16) -> Self {
+    pub const fn single(frame: u32) -> Self {
         Self {
             anchor_frame: frame,
             focus_frame: frame,
         }
     }
 
-    pub const fn first_frame(self) -> u16 {
+    pub const fn first_frame(self) -> u32 {
         if self.anchor_frame < self.focus_frame {
             self.anchor_frame
         } else {
@@ -147,7 +147,7 @@ impl CameraTimelineSelection {
         }
     }
 
-    pub const fn last_frame(self) -> u16 {
+    pub const fn last_frame(self) -> u32 {
         if self.anchor_frame > self.focus_frame {
             self.anchor_frame
         } else {
@@ -375,13 +375,13 @@ pub enum Selection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineSelection {
     pub anchor_layer_id: u16,
-    pub anchor_frame: u16,
+    pub anchor_frame: u32,
     pub focus_layer_id: u16,
-    pub focus_frame: u16,
+    pub focus_frame: u32,
 }
 
 impl TimelineSelection {
-    pub const fn single(layer_id: u16, frame: u16) -> Self {
+    pub const fn single(layer_id: u16, frame: u32) -> Self {
         Self {
             anchor_layer_id: layer_id,
             anchor_frame: frame,
@@ -397,10 +397,10 @@ pub struct TimelineFrameClipboardRow {
     /// the same track from a spatial copy into another layer.
     pub source_layer_id: u16,
     pub force: bool,
-    /// Relative frame offsets that were actually selected. Ordinary range
-    /// selections store every offset; ctrl-selected cells can stay sparse.
-    pub selected_frames: Vec<u16>,
-    pub explicit_keyframes: Vec<u16>,
+    /// None covers the clipboard's full width. Ctrl-selected rows store
+    /// sorted relative offsets, including an empty list for a skipped row.
+    pub selected_frames: Option<Vec<u32>>,
+    pub explicit_keyframes: Vec<u32>,
     pub placements: Vec<Placement>,
     /// Frame scripts are timeline data, not display objects. Frames are stored
     /// relative to the copied range, exactly like placements/keyframe markers.
@@ -409,7 +409,7 @@ pub struct TimelineFrameClipboardRow {
 
 #[derive(Debug, Clone)]
 pub struct TimelineFrameClipboard {
-    pub width: u16,
+    pub width: u32,
     pub rows: Vec<TimelineFrameClipboardRow>,
     /// Rig keys are included only when the frame selection spans every drawable
     /// layer in the q0rg. That makes whole-character time edits coherent without
@@ -948,8 +948,8 @@ pub struct OnionSettings {
     pub enabled: bool,
     pub edit_frames: bool,
     pub all_unlocked_layers: bool,
-    pub before: u16,
-    pub after: u16,
+    pub before: u32,
+    pub after: u32,
 }
 
 impl Default for OnionSettings {
@@ -1093,22 +1093,22 @@ pub enum BrushSizePreview {
 pub struct FrameScriptEditor {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub source: String,
 }
 
 pub struct Session {
     pub current_q0rg_id: u16,
     pub current_layer_id: u16,
-    pub current_frame: u16,
+    pub current_frame: u32,
     /// Timeline-only cursor beyond the current q0rg tail. Stage tools keep using
     /// current_frame until F5/F6/F7 materialises this virtual destination.
-    pub pending_timeline_frame: Option<u16>,
+    pub pending_timeline_frame: Option<u32>,
     /// Rectangular frame-cell selection in the timeline, separate from stage selection.
     pub timeline_selection: Option<TimelineSelection>,
     /// Individually ctrl-selected frame cells. The q0rg id keeps selections
     /// from a previously open scene from appearing in the current timeline.
-    pub timeline_cell_selection: Option<(u16, Vec<(u16, u16)>)>,
+    pub timeline_cell_selection: Option<(u16, Vec<(u16, u32)>)>,
     /// View-only Animate-style wireframe display for the active stage.
     pub outline_mode: bool,
     /// Per-layer wireframe display, keyed by q0rg and layer id.
@@ -1128,7 +1128,7 @@ pub struct Session {
     pub timeline_layer_selection: Option<TimelineLayerSelection>,
     /// One-shot timeline scroll request from selecting a stage object.
     pub timeline_scroll_to_layer: Option<(u16, u16)>,
-    pub timeline_scroll_to_frame: Option<(u16, u16)>,
+    pub timeline_scroll_to_frame: Option<(u16, u32)>,
     /// Project-level camera track selection. Kept separate from layer ids so
     /// the camera never becomes selectable artwork.
     pub camera_track_selected: bool,
@@ -1151,11 +1151,11 @@ pub struct Session {
     pub(crate) frame_edit_clip: Option<crate::frame_edit::FrameEditClip>,
     #[allow(clippy::type_complexity)]
     pub symbol_edit_click: Option<(u16, Option<(u16, usize)>, f64, egui::Pos2)>,
-    pub timeline_horizontal_scroll: f32,
-    pub preview_loop_ranges: HashMap<u16, (bool, u16, u16)>,
+    pub timeline_horizontal_scroll: f64,
+    pub preview_loop_ranges: HashMap<u16, (bool, u32, u32)>,
     pub show_animation_preview: bool,
     pub animation_preview_floating: bool,
-    pub animation_preview_frame: u16,
+    pub animation_preview_frame: u32,
     pub animation_preview_playing: bool,
     pub animation_preview_tick: Instant,
     pub breadcrumb: Vec<u16>,
@@ -1320,7 +1320,7 @@ pub struct Session {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditInPlaceContext {
     pub parent_q0rg_id: u16,
-    pub parent_frame: u16,
+    pub parent_frame: u32,
     pub layer_id: u16,
     pub placement_idx: usize,
     pub parent_to_stage: Affine,
@@ -1618,11 +1618,11 @@ impl Session {
         }
     }
 
-    pub fn timeline_frame(&self) -> u16 {
+    pub fn timeline_frame(&self) -> u32 {
         self.pending_timeline_frame.unwrap_or(self.current_frame)
     }
 
-    pub fn set_timeline_frame(&mut self, frame: u16, frame_count: u16) {
+    pub fn set_timeline_frame(&mut self, frame: u32, frame_count: u32) {
         if frame < frame_count {
             self.current_frame = frame;
             self.pending_timeline_frame = None;
@@ -2031,7 +2031,7 @@ impl Session {
         let frame = self.current_frame;
         let current_q0rg_id = self.current_q0rg_id;
         let current_q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == current_q0rg_id);
-        let mut active_keyframes = std::collections::BTreeMap::<u16, Option<u16>>::new();
+        let mut active_keyframes = std::collections::BTreeMap::<u16, Option<u32>>::new();
         let mut placement_on_current_frame = |r: PlacementRef| {
             if r.q0rg_id != current_q0rg_id {
                 return false;
@@ -2769,19 +2769,19 @@ pub(crate) fn room_patch_bytes(patch: &q0online::ProjectPatch) -> usize {
 pub struct TimelineHistoryPosition {
     pub q0rg_id: u16,
     pub layer_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub camera_track_selected: bool,
 }
 
 #[derive(Clone, PartialEq)]
 pub struct HistoryPivotState {
     pub(crate) q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     layer_id: u16,
     selection: Selection,
     pending_raw_edit: Option<crate::tools::PendingRawEdit>,
     timeline_selection: Option<TimelineSelection>,
-    timeline_cell_selection: Option<(u16, Vec<(u16, u16)>)>,
+    timeline_cell_selection: Option<(u16, Vec<(u16, u32)>)>,
     timeline_layer_selection: Option<TimelineLayerSelection>,
     camera_track_selected: bool,
     camera_timeline_selection: Option<CameraTimelineSelection>,
@@ -2815,7 +2815,7 @@ pub(crate) struct SavedAsset {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LayerPatch {
     /// Saved `(q0rg_id, q0rg_frame_count, layer_id, Layer)` snapshots before the edit.
-    pub layers: Vec<(u16, u16, u16, q0s_format::v2::Layer)>,
+    pub layers: Vec<(u16, u32, u16, q0s_format::v2::Layer)>,
     /// Optional saved `RigAsset`s (for `rig_bound` edits).
     pub rigs: Vec<q0s_format::v2::RigAsset>,
     /// Optional saved non-rig assets (for brush/eraser/raw vector edits).
@@ -2937,7 +2937,7 @@ impl LayerPatch {
         for (_, _, _, layer) in &self.layers {
             bytes += 64
                 + layer.name.len()
-                + layer.explicit_keyframes.len() * size_of::<u16>()
+                + layer.explicit_keyframes.len() * size_of::<u32>()
                 + layer.placements.len() * size_of::<q0s_format::v2::Placement>();
         }
         for rig in &self.rigs {

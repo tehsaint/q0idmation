@@ -22,7 +22,7 @@ use crate::state::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameRef {
     pub reference: PlacementRef,
-    pub frame: u16,
+    pub frame: u32,
 }
 
 /// Active partial marquee/lasso clip over raw vector placements in Edit frames.
@@ -260,7 +260,7 @@ pub(crate) fn select_all(app: &mut EditorApp) {
     sync_selection(app);
 }
 
-fn samples(project: &ProjectV2, session: &Session) -> BTreeMap<u16, Vec<u16>> {
+fn samples(project: &ProjectV2, session: &Session) -> BTreeMap<u16, Vec<u32>> {
     let mut result = BTreeMap::new();
     let Some(q) = project
         .q0rgs
@@ -335,8 +335,8 @@ fn samples(project: &ProjectV2, session: &Session) -> BTreeMap<u16, Vec<u16>> {
     result
 }
 
-pub(crate) fn preview_layers(app: &EditorApp) -> BTreeMap<u16, BTreeSet<u16>> {
-    let mut result: BTreeMap<u16, BTreeSet<u16>> = BTreeMap::new();
+pub(crate) fn preview_layers(app: &EditorApp) -> BTreeMap<u32, BTreeSet<u16>> {
+    let mut result: BTreeMap<u32, BTreeSet<u16>> = BTreeMap::new();
     let Some(q) = app
         .state
         .project
@@ -485,7 +485,7 @@ pub(crate) fn sync_from_current_selection(app: &mut EditorApp) {
 
 /// Returns `Some(frame)` if every selected item in Edit frames lives on the
 /// same single frame, or `None` if empty or spanning multiple frames.
-pub(crate) fn single_selected_frame(app: &mut EditorApp) -> Option<u16> {
+pub(crate) fn single_selected_frame(app: &mut EditorApp) -> Option<u32> {
     refresh_session(&mut app.session, &app.state.project);
     let first = app.session.frame_edit_selection.first()?.frame;
     app.session
@@ -634,7 +634,7 @@ fn sync_selection(app: &mut EditorApp) {
     };
 }
 
-pub(crate) fn frame_for(app: &EditorApp, reference: PlacementRef) -> u16 {
+pub(crate) fn frame_for(app: &EditorApp, reference: PlacementRef) -> u32 {
     if app.session.onion.edit_frames {
         app.session
             .frame_edit_selection
@@ -666,7 +666,7 @@ pub(crate) fn frame_for(app: &EditorApp, reference: PlacementRef) -> u16 {
 pub(crate) fn set_transform_at_frame(
     app: &mut EditorApp,
     reference: PlacementRef,
-    frame: u16,
+    frame: u32,
     transform: Transform2D,
 ) -> bool {
     let saved = app.session.current_frame;
@@ -701,7 +701,7 @@ pub(crate) fn remap(app: &mut EditorApp, original: &[PlacementRef], mapped: &[Pl
 pub(crate) fn materialize_refs(
     project: &mut ProjectV2,
     refs: &[PlacementRef],
-    frames: &[u16],
+    frames: &[u32],
 ) -> Option<Vec<PlacementRef>> {
     let mut mappings = BTreeMap::new();
     for (r, frame) in refs.iter().zip(frames) {
@@ -1042,7 +1042,7 @@ fn materialize_clip_if_needed(app: &mut EditorApp) -> bool {
         .iter()
         .map(|r| r.reference)
         .collect();
-    let orig_frames: Vec<u16> = app
+    let orig_frames: Vec<u32> = app
         .session
         .frame_edit_selection
         .iter()
@@ -1212,7 +1212,7 @@ fn prepare(
         }
     }
     sync_selection(app);
-    let mut raw_groups: BTreeMap<(u16, u16, u16), BTreeSet<u16>> = BTreeMap::new();
+    let mut raw_groups: BTreeMap<(u16, u16, u32), BTreeSet<u16>> = BTreeMap::new();
     for r in &app.session.frame_edit_selection {
         if let Some(p) = placement(app, *r) {
             if crate::tools::is_raw_graphics_placement(&app.state.project, &p) {
@@ -1456,7 +1456,7 @@ pub(crate) fn key_held_gesture(app: &mut EditorApp, undo_step: bool) {
     } else {
         anchor_frame
     };
-    let cells: Vec<(u16, u16)> = layers.iter().map(|layer_id| (*layer_id, target)).collect();
+    let cells: Vec<(u16, u32)> = layers.iter().map(|layer_id| (*layer_id, target)).collect();
     let before_project = undo_step.then(|| app.state.project.clone());
     let old_assets_len = app.state.project.assets.len();
     let old_frame_count = app
@@ -1542,7 +1542,7 @@ pub(crate) fn key_held_gesture(app: &mut EditorApp, undo_step: bool) {
             // Fork shared raw vector assets on the new keyframe so the previous
             // keyframe stays frozen at the current dragged pose while the live
             // drag continues mutating `target`.
-            let mut raw_groups: BTreeMap<(u16, u16, u16), BTreeSet<u16>> = BTreeMap::new();
+            let mut raw_groups: BTreeMap<(u16, u16, u32), BTreeSet<u16>> = BTreeMap::new();
             for pose in &poses {
                 if pose.reference.frame == target {
                     if let Some(asset_id) = pose.raw_asset {
@@ -1616,7 +1616,7 @@ pub(crate) fn key_held_gesture(app: &mut EditorApp, undo_step: bool) {
                         .map(Asset::id),
                 );
             }
-            app.session.status = format!("keyed frame {}", u32::from(target) + 1);
+            app.session.status = format!("keyed frame {}", target + 1);
         }
         _ => {
             if let Some(before) = before_project {
@@ -2865,7 +2865,7 @@ pub(crate) fn reorder_selection(app: &mut EditorApp, to_front: bool, one_step: b
         return false;
     }
     let build_orders = |project: &ProjectV2, items: &[FrameRef]| {
-        let mut groups: BTreeMap<(u16, u16, u16), BTreeSet<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<(u16, u16, u32), BTreeSet<usize>> = BTreeMap::new();
         for item in items {
             groups
                 .entry((item.reference.q0rg_id, item.reference.layer_id, item.frame))
@@ -3007,7 +3007,7 @@ fn prepare_selected_raw_assets(app: &mut EditorApp) -> BTreeSet<u16> {
         }
         sync_selection(app);
     }
-    let mut groups: BTreeMap<(u16, u16, u16), BTreeSet<u16>> = BTreeMap::new();
+    let mut groups: BTreeMap<(u16, u16, u32), BTreeSet<u16>> = BTreeMap::new();
     for r in &app.session.frame_edit_selection {
         if let Some(p) = placement(app, *r) {
             if crate::tools::is_raw_graphics_placement(&app.state.project, &p) {
@@ -3793,7 +3793,7 @@ mod tests {
         // leaving the left half [0, 50] intact on both frames!
         assert!(nudge(&mut app, Vec2::new(40.0, 0.0)));
         assert!(app.session.frame_edit_clip.is_none());
-        for frame in [0_u16, 2_u16] {
+        for frame in [0_u32, 2_u32] {
             let layer = &app.state.project.q0rgs[0].layers[0];
             let frame_placements: Vec<_> = layer
                 .placements
@@ -3953,7 +3953,7 @@ mod tests {
         }
         app.session.frame_edit_gesture = None;
 
-        let left_edge = |frame: u16| -> f32 {
+        let left_edge = |frame: u32| -> f32 {
             let layer = &app.state.project.q0rgs[0].layers[0];
             let p = layer
                 .placements

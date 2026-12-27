@@ -1759,7 +1759,7 @@ impl PlayerApp {
             .iter()
             .filter(|(key, _)| key.q0rg_id == entry)
             .map(|(key, name)| chrome::Marker {
-                frame: usize::from(key.frame),
+                frame: (key.frame as usize),
                 name: name.clone(),
             })
             .collect::<Vec<_>>();
@@ -1950,7 +1950,7 @@ impl PlayerApp {
                                     );
                                 }
                                 let q0rg_id = project.meta.entry_q0rg_id;
-                                let frame = player.current_frame() as u16;
+                                let frame = player.current_frame() as u32;
                                 let scene_started = Instant::now();
                                 crate::ui::render::paint_v2_frame_with_runtime_overrides(
                                     &painter,

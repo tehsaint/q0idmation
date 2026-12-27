@@ -67,13 +67,13 @@ fn ptr(buffer: &[u8]) -> usize {
 pub(crate) fn begin_root(
     project: &ProjectV2,
     q0rg_id: u16,
-    local_frame: u16,
+    local_frame: u32,
     root: Affine,
     buffer: &[u8],
     w: u32,
     h: u32,
     scene_state: &RuntimeSceneState,
-    timeline_camera_frame: Option<u16>,
+    timeline_camera_frame: Option<u32>,
 ) -> bool {
     if !frame::project_uses_3d(project) {
         return false;
@@ -249,8 +249,8 @@ pub(crate) fn take(
     fx: &PlacementFx,
     parent: Affine,
     local: Affine,
-    local_frame: u16,
-    playback_start_frame: u16,
+    local_frame: u32,
+    playback_start_frame: u32,
     buffer: &[u8],
 ) -> bool {
     STACK.with(|stack| {
@@ -281,7 +281,7 @@ pub(crate) fn take(
                 &model.data,
                 &matrix,
                 &space,
-                f32::from(elapsed),
+                elapsed as f32,
                 Some((q0rg_id, placement.instance_id, local_frame)),
                 opacity,
                 &mut top.items,

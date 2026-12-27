@@ -119,7 +119,7 @@ impl Transport {
                         .iter()
                         .filter(|(key, _)| key.q0rg_id == project.meta.entry_q0rg_id)
                         .map(|(key, name)| chrome::Marker {
-                            frame: usize::from(key.frame),
+                            frame: (key.frame as usize),
                             name: name.clone(),
                         })
                 })

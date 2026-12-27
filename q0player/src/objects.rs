@@ -195,7 +195,7 @@ pub(crate) struct ObjectWorld {
 struct ObjectInstance {
     symbol: u16,
     name: String,
-    frame: u16,
+    frame: u32,
     playing: bool,
     runtime: Option<Runtime>,
     children: ObjectWorld,
@@ -245,7 +245,7 @@ impl ObjectWorld {
         })
     }
 
-    pub(crate) fn playback(&self, key: InstanceKey) -> Option<(u16, bool)> {
+    pub(crate) fn playback(&self, key: InstanceKey) -> Option<(u32, bool)> {
         self.instances
             .get(&key)
             .filter(|object| object.runtime.is_some())
@@ -306,9 +306,9 @@ impl ObjectWorld {
             };
             let next_frame = number(runtime, &format!("{name}.frame"))
                 .filter(|value| {
-                    *value >= 0.0 && *value <= f64::from(u16::MAX) && value.fract() == 0.0
+                    *value >= 0.0 && *value <= f64::from(u32::MAX) && value.fract() == 0.0
                 })
-                .map(|value| value as u16)
+                .map(|value| value as u32)
                 .filter(|value| *value != frame);
             let next_playing =
                 boolean(runtime, &format!("{name}.playing")).filter(|value| *value != playing);
@@ -352,7 +352,7 @@ impl ObjectPass<'_> {
         world: &mut ObjectWorld,
         scene: &mut RuntimeSceneState,
         owner: u16,
-        frame: u16,
+        frame: u32,
         parent: Affine,
         depth: u8,
     ) {
@@ -367,7 +367,7 @@ impl ObjectPass<'_> {
         let rig_pose = rig.map(|rig| {
             q0s_format::rig::evaluate_rig(
                 rig,
-                f32::from(frame),
+                frame as f32,
                 scene
                     .rig_overrides
                     .get(&owner)
@@ -733,7 +733,7 @@ impl ObjectPass<'_> {
         object: &mut ObjectInstance,
         scene: &mut RuntimeSceneState,
         report: ExecutionReport,
-    ) -> Option<u16> {
+    ) -> Option<u32> {
         self.instructions = self
             .instructions
             .saturating_sub(report.instructions_executed);

@@ -133,7 +133,7 @@ pub struct TweenRef {
     pub placement_idx: usize,
     /// Source camera keyframe for project-camera tweens. Placement refs keep
     /// this as None; camera refs use zeroes in the placement identity fields.
-    pub camera_frame: Option<u16>,
+    pub camera_frame: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +212,8 @@ impl TweenCreateError {
 #[derive(Debug, Clone)]
 struct TweenCreationPlan {
     layer_id: u16,
-    source_frame: u16,
-    destination_frame: u16,
+    source_frame: u32,
+    destination_frame: u32,
     placement_indices: Vec<usize>,
 }
 
@@ -553,7 +553,7 @@ impl EasingEditorState {
     }
 }
 
-fn tween_for_target(app: &EditorApp, target: TweenRef) -> Option<(u16, Tween)> {
+fn tween_for_target(app: &EditorApp, target: TweenRef) -> Option<(u32, Tween)> {
     if let Some(camera_frame) = target.camera_frame {
         return app
             .state
@@ -679,9 +679,8 @@ fn render_tween_controls(app: &mut EditorApp, ui: &mut Ui, targets: &[TweenRef])
                 .unwrap_or(first)
                 .saturating_sub(first)
                 .max(1);
-            let progress = (f32::from(app.session.current_frame.saturating_sub(first))
-                / f32::from(span))
-            .min(1.);
+            let progress =
+                ((app.session.current_frame.saturating_sub(first) as f32) / (span as f32)).min(1.);
             paint_easing_preview(ui, easing, progress);
         }
         None => {

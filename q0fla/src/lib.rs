@@ -243,7 +243,7 @@ pub(crate) fn normalize_folder_layer_order(
 #[derive(Debug, Clone)]
 struct ImportedLayer {
     name: String,
-    keyframes: Vec<u16>,
+    keyframes: Vec<u32>,
     frame_end: u64,
     kind: LayerKind,
     masked: bool,
@@ -830,10 +830,10 @@ fn import_dom_document(
     }
 
     let frame_count_u64 = max_frame_end.max(1);
-    let frame_count = u16::try_from(frame_count_u64).map_err(|_| {
+    let frame_count = u32::try_from(frame_count_u64).map_err(|_| {
         ImportError::Invalid(format!(
             "timeline has {frame_count_u64} frames; q1s supports at most {}",
-            u16::MAX
+            u32::MAX
         ))
     })?;
 
@@ -852,7 +852,7 @@ fn import_dom_document(
             .map_err(|_| ImportError::Invalid("layer id overflow".to_string()))?;
         q0_layers.push(Layer {
             layer_id,
-            timeline_frame_count: Some(imported.frame_end.max(1).min(u64::from(frame_count)) as u16),
+            timeline_frame_count: Some(imported.frame_end.max(1).min(u64::from(frame_count)) as u32),
             name: imported.name.clone(),
             explicit_keyframes: imported.keyframes.clone(),
             placements: Vec::new(),
@@ -981,12 +981,12 @@ fn import_frame(
     let end = index
         .checked_add(duration)
         .ok_or_else(|| ImportError::Invalid("DOMFrame index/duration overflow".to_string()))?;
-    if index >= u64::from(u16::MAX) || end > u64::from(u16::MAX) {
+    if index >= u64::from(u32::MAX) || end > u64::from(u32::MAX) {
         return Err(ImportError::Invalid(format!(
             "DOMFrame range {index}..{end} exceeds q1s timeline limits"
         )));
     }
-    layer.keyframes.push(index as u16);
+    layer.keyframes.push(index as u32);
     layer.frame_end = layer.frame_end.max(end);
     *max_frame_end = (*max_frame_end).max(end);
     Ok(())

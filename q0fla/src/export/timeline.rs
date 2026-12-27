@@ -1,7 +1,7 @@
 use super::*;
 use q0s_format::raster::{active_placement_states_with, ActivePlacementState, LayerTimeline};
 
-pub(super) fn blank(out: &mut String, frame: u16, duration: u16) {
+pub(super) fn blank(out: &mut String, frame: u32, duration: u32) {
     write!(
         out,
         r#"<DOMFrame index="{frame}" duration="{duration}" keyMode="9728"><elements/></DOMFrame>"#
@@ -132,7 +132,7 @@ fn classic(
     layer: &Layer,
     states: &[ActivePlacementState],
     index: &LayerTimeline,
-    end: u16,
+    end: u32,
 ) -> Option<Easing> {
     let [state] = states else { return None };
     let p = &layer.placements[state.index];
@@ -231,7 +231,7 @@ fn frames(
         } else {
             None
         };
-        report.baked_frames += usize::from(count - 1);
+        report.baked_frames += (count - 1) as usize;
         for frame in start..start + count {
             let duration = if bake { 1 } else { end - start };
             let key_mode = if tween.is_some() { 22017 } else { 9728 };
@@ -267,7 +267,7 @@ fn frames(
             } else {
                 world
             };
-            let pose = rig.map(|r| q0s_format::rig::evaluate_rig(r, f32::from(frame), &[]));
+            let pose = rig.map(|r| q0s_format::rig::evaluate_rig(r, frame as f32, &[]));
             // Animate has one merge-drawing surface per layer/keyframe. Loose
             // DOMShape siblings overwrite each other and sit behind instances.
             // Keep a lone path raw, but give stacked artwork independent depth
@@ -405,8 +405,8 @@ fn symbol(
     pivot: Option<Vec2>,
     m: Affine,
     state: &ActivePlacementState,
-    frame: u16,
-    frames: u16,
+    frame: u32,
+    frames: u32,
     report: &mut ExportReport,
 ) {
     let fx = state.fx;

@@ -118,7 +118,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
         app.history
             .snapshot_with_session(&app.state.project, &app.session);
     }
-    let mut edited_layers = BTreeMap::<u16, BTreeMap<u16, u16>>::new();
+    let mut edited_layers = BTreeMap::<u16, BTreeMap<u16, u32>>::new();
     for (reference, frame) in refs.iter().zip(&frames) {
         edited_layers
             .entry(reference.q0rg_id)
@@ -151,7 +151,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui, mut refs: Vec<PlacementRe
 fn active_effects(
     app: &mut EditorApp,
     refs: &[PlacementRef],
-    frames: &[u16],
+    frames: &[u32],
 ) -> Option<Vec<PlacementFx>> {
     let revision = (
         app.active_project_tab_id().unwrap_or(0),

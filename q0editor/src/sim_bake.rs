@@ -89,8 +89,8 @@ pub fn clear_range(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    start: u16,
-    end: u16,
+    start: u32,
+    end: u32,
     folder: &str,
 ) {
     let mut released = BTreeSet::new();
@@ -204,7 +204,7 @@ pub fn key_frame(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    frame: u16,
+    frame: u32,
     placements: Vec<Placement>,
 ) {
     let Some(layer) = layer_mut(project, q0rg_id, layer_id) else {
@@ -217,7 +217,7 @@ pub fn key_frame(
 }
 
 /// Makes the timeline of `q0rg_id` reach `frame` on `layer_id`.
-pub fn reach_frame(project: &mut ProjectV2, q0rg_id: u16, layer_id: u16, frame: u16) {
+pub fn reach_frame(project: &mut ProjectV2, q0rg_id: u16, layer_id: u16, frame: u32) {
     let _ =
         crate::timeline_edit::extend_layer_through_frame(project, q0rg_id, layer_id, frame, false);
 }

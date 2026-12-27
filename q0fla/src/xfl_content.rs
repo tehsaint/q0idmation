@@ -20,7 +20,7 @@ use crate::{ImportError, ImportedProject};
 struct RawTimeline {
     name: String,
     layers: Vec<RawLayer>,
-    frame_count: u16,
+    frame_count: u32,
     warnings: Vec<String>,
 }
 
@@ -46,8 +46,8 @@ enum RawTweenType {
 
 #[derive(Debug, Clone)]
 struct RawFrame {
-    index: u16,
-    duration: u16,
+    index: u32,
+    duration: u32,
     tween_type: RawTweenType,
     ease_method: Option<String>,
     ease_intensity: f32,
@@ -813,7 +813,7 @@ struct BuiltQ0rg {
 
 fn import_frame_tween(
     frame: &RawFrame,
-    next_frame: Option<u16>,
+    next_frame: Option<u32>,
     q0rg_name: &str,
     layer_name: &str,
     warnings: &mut Vec<String>,
@@ -1022,7 +1022,7 @@ fn camera_track_from_timeline(timeline: &RawTimeline, warnings: &mut Vec<String>
 struct SymbolIndex {
     exact: HashMap<String, u16>,
     normalized: HashMap<String, u16>,
-    frame_counts: HashMap<u16, u16>,
+    frame_counts: HashMap<u16, u32>,
 }
 
 impl SymbolIndex {
@@ -1035,7 +1035,7 @@ impl SymbolIndex {
             .copied()
     }
 
-    fn frame_count(&self, id: u16) -> u16 {
+    fn frame_count(&self, id: u16) -> u32 {
         self.frame_counts.get(&id).copied().unwrap_or(1).max(1)
     }
 }
@@ -1376,9 +1376,9 @@ fn build_q0rg(
 #[allow(clippy::too_many_arguments)]
 fn apply_frame_effects(
     layer: &RawLayer,
-    frame_count: u16,
+    frame_count: u32,
     placements: &mut Vec<Placement>,
-    keyframes: &[u16],
+    keyframes: &[u32],
     project: &mut ProjectV2,
     next_q0rg_id: &mut u16,
     warnings: &mut Vec<String>,
@@ -2306,7 +2306,7 @@ fn parse_timeline_index(
                         .is_some_and(|(_, layer)| layer.kind != LayerKind::Folder)
                     {
                         max_frame_end =
-                            max_frame_end.max(u32::from(frame.index) + u32::from(frame.duration));
+                            max_frame_end.max(frame.index.saturating_add(frame.duration));
                     }
                     current_frame = Some((depth, frame));
                 } else if current_frame.is_some() && name == b"frameColor" {
@@ -2432,7 +2432,7 @@ fn parse_timeline_index(
                         .is_some_and(|(_, layer)| layer.kind != LayerKind::Folder)
                     {
                         max_frame_end =
-                            max_frame_end.max(u32::from(frame.index) + u32::from(frame.duration));
+                            max_frame_end.max(frame.index.saturating_add(frame.duration));
                     }
                     if let Some((_, layer)) = current_layer.as_mut() {
                         layer.frames.push(frame);
@@ -2684,8 +2684,7 @@ fn parse_timeline_index(
         return Ok(None);
     }
     warnings.extend(unsupported);
-    let frame_count = u16::try_from(max_frame_end.min(u32::from(u16::MAX)))
-        .map_err(|_| ImportError::Invalid("timeline frame count overflow".to_string()))?;
+    let frame_count = max_frame_end;
     Ok(Some(RawTimeline {
         name: if symbol_document {
             root_name
@@ -2843,8 +2842,8 @@ fn raw_layer(
 }
 
 fn raw_frame(reader: &Reader<&[u8]>, element: &BytesStart<'_>) -> Result<RawFrame, ImportError> {
-    let index = parse_u16_attr(reader, element, b"index", 0)?;
-    let duration = parse_u16_attr(reader, element, b"duration", 1)?.max(1);
+    let index = parse_u32_attr(reader, element, b"index", 0)?;
+    let duration = parse_u32_attr(reader, element, b"duration", 1)?.max(1);
     let tween_type = match attr(reader, element, b"tweenType")?.as_deref() {
         Some("motion") => RawTweenType::Motion,
         Some("shape") => RawTweenType::Shape,
@@ -3141,8 +3140,8 @@ fn raw_instance(
     element: &BytesStart<'_>,
 ) -> Result<RawSymbolInstance, ImportError> {
     let library_item_name = attr(reader, element, b"libraryItemName")?.unwrap_or_default();
-    let first = parse_u16_attr(reader, element, b"firstFrame", 0)?;
-    let last = optional_u16_attr(reader, element, b"lastFrame")?;
+    let first = parse_u32_attr(reader, element, b"firstFrame", 0)?;
+    let last = optional_u32_attr(reader, element, b"lastFrame")?;
     let loop_mode = attr(reader, element, b"loop")?
         .unwrap_or_else(|| "loop".to_string())
         .to_ascii_lowercase();
@@ -4428,6 +4427,32 @@ fn parse_hex_color(value: &str) -> Result<Rgba, ImportError> {
         b: parse(4..6)?,
         a: 255,
     })
+}
+
+fn parse_u32_attr(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    key: &[u8],
+    default: u32,
+) -> Result<u32, ImportError> {
+    Ok(optional_u32_attr(reader, element, key)?.unwrap_or(default))
+}
+
+fn optional_u32_attr(
+    reader: &Reader<&[u8]>,
+    element: &BytesStart<'_>,
+    key: &[u8],
+) -> Result<Option<u32>, ImportError> {
+    attr(reader, element, key)?
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                ImportError::Invalid(format!(
+                    "invalid {}='{value}'",
+                    String::from_utf8_lossy(key)
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn parse_u16_attr(

@@ -309,7 +309,7 @@ fn playback(app: &mut EditorApp, ui: &Ui, r: Rect, ch: Chrome) {
     let x0 = r.left() + 29.;
     let x1 = label.left() - 12.;
     if x1 > x0 + 12. {
-        let t = f32::from(frame) / f32::from((count - 1).max(1));
+        let t = (frame as f32) / ((count - 1).max(1) as f32);
         let x = egui::lerp(x0..=x1, t);
         let highlight = if playing { ink } else { ch.accent };
         p.hline(x0..=x1, y, (2., ink.gamma_multiply(0.28)));

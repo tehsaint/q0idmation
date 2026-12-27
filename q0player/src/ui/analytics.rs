@@ -26,7 +26,7 @@ pub struct V1Stats {
     pub bytes: usize,
     pub version: u16,
     pub fps: u16,
-    pub frame_count: u16,
+    pub frame_count: u32,
     pub duration_sec: f32,
     pub bitmap_count: usize,
     pub total_bitmap_pixels: u64,
@@ -49,7 +49,7 @@ pub struct Q0vStats {
 pub struct V2Stats {
     pub bytes: usize,
     pub fps: u16,
-    pub frame_count: u16,
+    pub frame_count: u32,
     pub duration_sec: f32,
     pub stage_size: (u16, u16),
     pub q0rg_count: usize,
@@ -65,7 +65,7 @@ pub struct V2Stats {
 impl FileStats {
     pub fn from_movie(movie: &Movie, bytes: usize) -> Self {
         let h = &movie.header;
-        let frame_count = h.frame_count.max(1);
+        let frame_count = u32::from(h.frame_count.max(1));
         let fps = h.fps.max(1);
         let duration_sec = frame_count as f32 / fps as f32;
 

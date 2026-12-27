@@ -294,7 +294,7 @@ pub fn material_of(liquid: &Liquid3d) -> Material {
 
 /// The liquid on `frame`, ready to draw with the 3D items, if any of it is
 /// there.
-pub fn liquid_item(liquid: &Liquid3d, frame: u16) -> Option<DrawItem> {
+pub fn liquid_item(liquid: &Liquid3d, frame: u32) -> Option<DrawItem> {
     let drops = liquid.drops_at(frame)?;
     if drops.is_empty() {
         return None;

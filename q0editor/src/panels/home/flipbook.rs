@@ -133,7 +133,7 @@ impl Book {
         project.meta.background_color = rgba(self.paper());
         project.meta.fps = self.fps;
         let stage = &mut project.q0rgs[0];
-        stage.frame_count = self.duration().max(1);
+        stage.frame_count = u32::from(self.duration().max(1));
         let layer = &mut stage.layers[0];
         let mut frame = 0;
         for sheet in &self.sheets {
@@ -186,7 +186,7 @@ impl Book {
                     fx: Default::default(),
                 });
             }
-            frame += sheet.hold;
+            frame += u32::from(sheet.hold);
         }
         project
     }

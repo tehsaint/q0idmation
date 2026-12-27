@@ -1,6 +1,6 @@
 //! End-to-end pointer and keyboard interactions through the real inspector.
 use super::*;
-fn symbol_panel(frame: u16, count: usize) -> (EditorApp, egui::Context) {
+fn symbol_panel(frame: u32, count: usize) -> (EditorApp, egui::Context) {
     use crate::state::{LibraryItem, PlacementRef};
     use q0s_format::v2::Vec2;
     let mut app = EditorApp::default();

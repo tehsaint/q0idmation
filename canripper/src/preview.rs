@@ -60,7 +60,7 @@ pub fn preview_frame_count(document: &Document, reference: &PreviewRef) -> u32 {
                         .q0rgs
                         .iter()
                         .find(|q0rg| q0rg.q0rg_id == *q0rg_id)
-                        .map(|q0rg| u32::from(q0rg.frame_count.max(1)))
+                        .map(|q0rg| q0rg.frame_count.max(1))
                 })
                 .unwrap_or(1)
         }
@@ -470,7 +470,7 @@ fn preview_q0rg(project: &ProjectV2, q0rg_id: u16, frame: u32) -> Result<Preview
     let local_frame = if q0rg.frame_count == 0 {
         0
     } else {
-        (frame % u32::from(q0rg.frame_count)) as u16
+        frame % q0rg.frame_count
     };
     let (width, height) = fitted_size(
         u32::from(project.meta.stage_width.max(1)),

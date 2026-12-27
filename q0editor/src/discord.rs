@@ -73,10 +73,7 @@ fn activity(app: &EditorApp) -> Activity {
     let mut state = if app.session.playing {
         "Watching it play".to_string()
     } else {
-        format!(
-            "Frame {} of {frames}",
-            u32::from(app.session.current_frame) + 1
-        )
+        format!("Frame {} of {frames}", app.session.current_frame + 1)
     };
     if let Some(people) = app.online.room_size() {
         state.push_str(&format!(" · in a room of {people}"));

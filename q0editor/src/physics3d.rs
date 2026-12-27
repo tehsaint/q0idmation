@@ -17,7 +17,7 @@ use crate::physics::Edit;
 use crate::state::PlacementRef;
 
 /// Frames baked when nothing else is asked for: two seconds at 24 fps.
-pub(crate) const DEFAULT_FRAMES: u16 = 48;
+pub(crate) const DEFAULT_FRAMES: u32 = 48;
 
 fn setup_of(app: &EditorApp, q0rg_id: u16) -> Scene3dSetup {
     let project = &app.state.project;
@@ -133,7 +133,7 @@ pub(crate) fn body_controls(
 }
 
 /// Gravity, the floor and the bake, in the 3D window.
-pub(crate) fn world_controls(app: &mut EditorApp, ui: &mut Ui, frames: &mut u16) {
+pub(crate) fn world_controls(app: &mut EditorApp, ui: &mut Ui, frames: &mut u32) {
     let dim = app.settings.theme.text_dim.to_color32();
     let q0rg_id = app.session.current_q0rg_id;
     let mut physics = setup_of(app, q0rg_id).physics;
@@ -204,7 +204,7 @@ fn store_liquids(app: &mut EditorApp, edit: &Edit, q0rg_id: u16, liquids: Vec<Li
 }
 
 /// The liquids of the timeline: pour one, shape it, bake it.
-fn liquid_controls(app: &mut EditorApp, ui: &mut Ui, frames: u16) {
+fn liquid_controls(app: &mut EditorApp, ui: &mut Ui, frames: u32) {
     let dim = app.settings.theme.text_dim.to_color32();
     let q0rg_id = app.session.current_q0rg_id;
     let mut liquids = setup_of(app, q0rg_id).liquids;
@@ -369,7 +369,7 @@ fn liquid_controls(app: &mut EditorApp, ui: &mut Ui, frames: u16) {
 
 /// Lets liquid `liquid_id` go on the current frame and keeps where its
 /// drops are for `frames` frames. Returns how many drops it has.
-pub fn bake_liquid(app: &mut EditorApp, liquid_id: u16, frames: u16) -> Result<usize, String> {
+pub fn bake_liquid(app: &mut EditorApp, liquid_id: u16, frames: u32) -> Result<usize, String> {
     let q0rg_id = app.session.current_q0rg_id;
     let start = app.session.current_frame;
     let setup = setup_of(app, q0rg_id);
@@ -449,7 +449,7 @@ pub fn bake_liquid(app: &mut EditorApp, liquid_id: u16, frames: u16) -> Result<u
         tank,
         &obstacles,
         fps,
-        usize::from(frames),
+        frames as usize,
     );
     app.history
         .snapshot_with_session(&app.state.project, &app.session);
@@ -474,7 +474,7 @@ pub fn bake_liquid(app: &mut EditorApp, liquid_id: u16, frames: u16) -> Result<u
 }
 
 /// The placement of `instance_id` showing on `frame`.
-fn find(project: &ProjectV2, q0rg_id: u16, instance_id: u32, frame: u16) -> Option<PlacementRef> {
+fn find(project: &ProjectV2, q0rg_id: u16, instance_id: u32, frame: u32) -> Option<PlacementRef> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     q0rg.layers.iter().find_map(|layer| {
         crate::render::active_placements_at(layer, frame)
@@ -580,7 +580,7 @@ fn posed(
 
 /// Simulates from the current frame for `frames` frames and keys every
 /// falling body on each of them. Returns how many keys were written.
-pub fn bake(app: &mut EditorApp, frames: u16) -> Result<usize, String> {
+pub fn bake(app: &mut EditorApp, frames: u32) -> Result<usize, String> {
     let q0rg_id = app.session.current_q0rg_id;
     let start = app.session.current_frame;
     let physics = setup_of(app, q0rg_id).physics;
@@ -651,7 +651,7 @@ pub fn bake(app: &mut EditorApp, frames: u16) -> Result<usize, String> {
         .floor
         .then(|| f32::from(project.meta.stage_height) + physics.floor_offset);
     let fps = f32::from(project.meta.fps.max(1));
-    let poses = simulate(&inputs, physics.gravity, floor, fps, usize::from(frames));
+    let poses = simulate(&inputs, physics.gravity, floor, fps, frames as usize);
 
     app.history
         .snapshot_with_session(&app.state.project, &app.session);
@@ -659,7 +659,7 @@ pub fn bake(app: &mut EditorApp, frames: u16) -> Result<usize, String> {
     for layer in &layers {
         crate::sim_bake::reach_frame(&mut app.state.project, q0rg_id, *layer, last);
     }
-    let cells: Vec<(u16, u16)> = layers
+    let cells: Vec<(u16, u32)> = layers
         .iter()
         .flat_map(|layer| (start + 1..=last).map(move |frame| (*layer, frame)))
         .collect();
@@ -689,7 +689,7 @@ pub fn bake(app: &mut EditorApp, frames: u16) -> Result<usize, String> {
         for placement in layer.placements.iter_mut().filter(|placement| {
             placement.instance_id == *instance_id && (start + 1..=last).contains(&placement.frame)
         }) {
-            let Some(pose) = track.get(usize::from(placement.frame - start)) else {
+            let Some(pose) = track.get((placement.frame - start) as usize) else {
                 continue;
             };
             let (moved, turned) = posed(*transform, *space, *pivot, pose.position, pose.rotation);

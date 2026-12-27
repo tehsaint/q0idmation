@@ -80,7 +80,7 @@ impl ParticleSession {
 #[derive(Debug, Clone)]
 pub struct EmitterTrack {
     pub emitter_id: u16,
-    pub start_frame: u16,
+    pub start_frame: u32,
     /// The particles of every frame from the start frame on, back to front.
     pub frames: Vec<Vec<ParticleDraw>>,
 }
@@ -117,14 +117,14 @@ pub fn simulate_with(
     for emitter in project.runtime.particles.emitters.iter().filter(|emitter| {
         emitter.q0rg_id == q0rg_id && only.is_none_or(|only| only == emitter.emitter_id)
     }) {
-        let frames = u32::from(emitter.end_frame.saturating_sub(emitter.start_frame)) + 1;
+        let frames = emitter.end_frame.saturating_sub(emitter.start_frame) + 1;
         if frames > MAX_SIMULATED_FRAMES {
             return Err(format!(
                 "\"{}\" runs over more than {MAX_SIMULATED_FRAMES} frames",
                 emitter.name
             ));
         }
-        let mut anchor_at = |frame: u16| {
+        let mut anchor_at = |frame: u32| {
             let instance_id = emitter.follow?;
             let cache = bounds.get_or_insert_with(|| RuntimeBoundsCache::new(project));
             follow_point(project, q0rg_id, frame, instance_id, &scene, Some(cache))
@@ -140,7 +140,7 @@ pub fn simulate_with(
                 return Err("cancelled".to_string());
             }
             if offset > 0 {
-                let frame = emitter.start_frame.saturating_add(offset as u16);
+                let frame = emitter.start_frame.saturating_add(offset);
                 if let Some(anchor) = anchor_at(frame) {
                     system.set_anchor(anchor);
                 }
@@ -181,7 +181,7 @@ pub fn bake(project: &mut ProjectV2, simulation: &Simulation) -> Result<usize, S
             stored.layer_id = Some(layer_id);
         }
         let start = track.start_frame;
-        let last = start + (track.frames.len().max(1) - 1) as u16;
+        let last = start + (track.frames.len().max(1) - 1) as u32;
         sim_bake::clear_range(
             project,
             q0rg_id,
@@ -195,7 +195,7 @@ pub fn bake(project: &mut ProjectV2, simulation: &Simulation) -> Result<usize, S
             look => (Target::Asset(shape_asset(project, &mut ids, look)?), true),
         };
         for (offset, draws) in track.frames.iter().enumerate() {
-            let frame = start + offset as u16;
+            let frame = start + offset as u32;
             let placements = draws
                 .iter()
                 .filter(|draw| draw.style.color.a > 0 && draw.style.size > 0.0)
@@ -209,7 +209,7 @@ pub fn bake(project: &mut ProjectV2, simulation: &Simulation) -> Result<usize, S
     Ok(keyed)
 }
 
-fn placement(frame: u16, target: Target, built_in: bool, draw: &ParticleDraw) -> Placement {
+fn placement(frame: u32, target: Target, built_in: bool, draw: &ParticleDraw) -> Placement {
     let style = draw.style;
     let scale = if built_in {
         style.size / UNIT
@@ -424,29 +424,10 @@ fn layer_keys(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> usize {
     else {
         return 0;
     };
-    // Stack bitset over u16 frame indices: O(N) single pass with zero heap
-    // allocation or sorting even on 65k+ baked particle layers.
-    let mut seen = [0u64; 1024];
-    let mut count = 0usize;
-    for &frame in &layer.explicit_keyframes {
-        let idx = usize::from(frame);
-        let mask = 1u64 << (idx & 63);
-        let word = &mut seen[idx >> 6];
-        if (*word & mask) == 0 {
-            *word |= mask;
-            count += 1;
-        }
-    }
-    for placement in &layer.placements {
-        let idx = usize::from(placement.frame);
-        let mask = 1u64 << (idx & 63);
-        let word = &mut seen[idx >> 6];
-        if (*word & mask) == 0 {
-            *word |= mask;
-            count += 1;
-        }
-    }
-    count
+    let mut seen = std::collections::HashSet::new();
+    seen.extend(layer.explicit_keyframes.iter().copied());
+    seen.extend(layer.placements.iter().map(|p| p.frame));
+    seen.len()
 }
 
 /// What the preview job should bake for particles right now, if anything.
@@ -624,8 +605,8 @@ fn render_emitter_list(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, dim: Colo
             let mut emitter = ParticleEmitter::new(q0rg_id, emitter_id, position);
             emitter.start_frame = start;
             emitter.end_frame = start
-                .saturating_add(fps.saturating_mul(2) - 1)
-                .min(u16::MAX - 1);
+                .saturating_add(u32::from(fps) * 2 - 1)
+                .min(u32::MAX - 1);
             particles.emitters.push(emitter);
             app.session.particles.selected = Some(emitter_id);
             app.state.mark_dirty();
@@ -1348,7 +1329,7 @@ fn followed_name(app: &EditorApp, q0rg_id: u16, instance_id: u32) -> String {
 fn emitter_anchor_with_cache(
     project: &ProjectV2,
     emitter: &ParticleEmitter,
-    frame: u16,
+    frame: u32,
     cache: Option<&RuntimeBoundsCache>,
 ) -> Option<Follow> {
     emitter.follow.and_then(|instance_id| {

@@ -171,7 +171,7 @@ pub struct ScenePerfContext {
     pub pointer_over_stage: bool,
     pub cursor_stage: Option<[f32; 2]>,
     pub q0rg_id: u16,
-    pub frame: u16,
+    pub frame: u32,
     pub tool: &'static str,
     pub q0rg_visits: u64,
     pub active_placements: u64,

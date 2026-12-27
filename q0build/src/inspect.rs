@@ -19,7 +19,7 @@ pub struct ProjectReport {
     pub symbols: usize,
     pub layers: usize,
     pub raster_layers: usize,
-    pub longest_timeline: u16,
+    pub longest_timeline: u32,
     pub placements: usize,
     pub scripts: usize,
     pub script_lines: usize,

@@ -41,7 +41,7 @@ pub enum EditRef {
         path: Vec<u16>,
         q0rg_id: u16,
         layer_id: u16,
-        frame: u16,
+        frame: u32,
     },
     QProjectQ0lang {
         path: Vec<u16>,

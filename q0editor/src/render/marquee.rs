@@ -13,7 +13,7 @@ pub(crate) struct MarqueeCandidates<'a> {
 pub(crate) fn marquee_candidates<'a>(
     project: &'a ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     bounds: Bounds,
     textures: &mut TextureCache,
     revision: Option<(u64, u64)>,
@@ -58,7 +58,7 @@ pub(crate) fn marquee_candidates<'a>(
 pub(crate) fn frame_region_hits(
     project: &ProjectV2,
     q0rg_id: u16,
-    poses: &[(PlacementRef, u16)],
+    poses: &[(PlacementRef, u32)],
     bounds: Bounds,
     textures: &mut TextureCache,
     revision: (u64, u64),
@@ -109,7 +109,7 @@ pub(super) fn masked_layer_bounds(
     project: &ProjectV2,
     symbol: &Q0rg,
     layer: &Layer,
-    frame: u16,
+    frame: u32,
     textures: &mut Option<Box<TextureCache>>,
 ) -> Option<Bounds> {
     let textures = textures.get_or_insert_with(Box::default);
@@ -135,7 +135,7 @@ pub(crate) fn masked_layer_hits_point(
     project: &ProjectV2,
     symbol: &Q0rg,
     layer: &Layer,
-    frame: u16,
+    frame: u32,
     point: Vec2,
     textures: Option<&mut TextureCache>,
     revision: Option<(u64, u64)>,
@@ -203,7 +203,7 @@ impl<'a, 'cache> Picker<'a, 'cache> {
     fn symbol_hits(
         &mut self,
         symbol: &Q0rg,
-        frame: u16,
+        frame: u32,
         area: Area,
         stroke_space: (Area, Affine),
         depth: u8,
@@ -228,7 +228,7 @@ impl<'a, 'cache> Picker<'a, 'cache> {
         &mut self,
         symbol: &Q0rg,
         layer: &Layer,
-        frame: u16,
+        frame: u32,
         area: Area<'_>,
         (stroke_area, affine): (Area<'_>, Affine),
         depth: u8,
@@ -323,7 +323,7 @@ impl<'a, 'cache> Picker<'a, 'cache> {
         &mut self,
         q0rg_id: u16,
         layer: &Layer,
-        frame: u16,
+        frame: u32,
         area: Area,
         (stroke_area, to_stroke_space): (Area, Affine),
         depth: u8,
@@ -1027,7 +1027,7 @@ mod tests {
         }
     }
 
-    fn placement(target: Target, frame: u16) -> Placement {
+    fn placement(target: Target, frame: u32) -> Placement {
         Placement {
             instance_id: 0,
             target,

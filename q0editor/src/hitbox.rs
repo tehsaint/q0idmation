@@ -48,7 +48,7 @@ pub fn object_loops(
     project: &ProjectV2,
     q0rg_id: u16,
     instance_id: u32,
-    frame: u16,
+    frame: u32,
 ) -> Vec<ArtLoop> {
     let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) else {
         return Vec::new();
@@ -162,7 +162,7 @@ fn rect_loop(min: [f32; 2], max: [f32; 2], affine: Affine) -> ArtLoop {
 fn target_loops(
     project: &ProjectV2,
     target: Target,
-    frame: u16,
+    frame: u32,
     affine: Affine,
     depth: u8,
     out: &mut Vec<ArtLoop>,

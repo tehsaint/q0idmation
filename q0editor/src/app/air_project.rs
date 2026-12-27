@@ -30,7 +30,7 @@ pub(super) fn is_profile(path: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("q0build"))
 }
 
-pub(super) fn first_art_frame(project: &ProjectV2) -> u16 {
+pub(super) fn first_art_frame(project: &ProjectV2) -> u32 {
     project
         .q0rgs
         .iter()

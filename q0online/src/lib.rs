@@ -254,7 +254,7 @@ pub enum ResourceKey {
 pub struct Q0rgRecord {
     pub q0rg_id: u16,
     pub name: String,
-    pub frame_count: u16,
+    pub frame_count: u32,
     pub script: String,
     pub position: usize,
     pub library_folder: Option<String>,
@@ -364,7 +364,7 @@ pub struct RoomSnapshot {
 pub struct Presence {
     pub q0rg_id: Option<u16>,
     pub layer_id: Option<u16>,
-    pub frame: Option<u16>,
+    pub frame: Option<u32>,
     pub x: Option<f32>,
     pub y: Option<f32>,
 }
@@ -492,7 +492,7 @@ enum ResourceRef<'a> {
     Q0rg {
         id: u16,
         name: &'a str,
-        frame_count: u16,
+        frame_count: u32,
         script: &'a str,
         position: usize,
         folder: Option<&'a String>,
@@ -2945,7 +2945,7 @@ mod tests {
 
     /// What the editor does for a stroke: a new vector asset with the next id
     /// at the end of the asset list, placed on a layer at a frame.
-    fn draw(project: &ProjectV2, layer_id: u16, frame: u16, size: f32) -> ProjectV2 {
+    fn draw(project: &ProjectV2, layer_id: u16, frame: u32, size: f32) -> ProjectV2 {
         let mut next = project.clone();
         let id = next.assets.iter().map(Asset::id).max().unwrap_or(0) + 1;
         let mut asset = next.assets[0].clone();
@@ -2974,7 +2974,7 @@ mod tests {
         });
         next
     }
-    fn strokes(project: &ProjectV2, layer_id: u16) -> Vec<(u16, f32)> {
+    fn strokes(project: &ProjectV2, layer_id: u16) -> Vec<(u32, f32)> {
         let layer = project.q0rgs[0]
             .layers
             .iter()

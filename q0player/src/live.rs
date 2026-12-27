@@ -42,7 +42,7 @@ struct LiveWorld {
 
 #[derive(Default)]
 pub(crate) struct Live {
-    force_frame: Option<(u16, u16)>,
+    force_frame: Option<(u16, u32)>,
     physics: Option<LiveWorld>,
     emitters: HashMap<String, ParticleSystem>,
 }
@@ -71,7 +71,7 @@ impl LiveDraws {
 }
 
 /// Where the timeline puts object `instance_id` on `frame`.
-fn placed(project: &ProjectV2, q0rg_id: u16, instance_id: u32, frame: u16) -> Option<Transform2D> {
+fn placed(project: &ProjectV2, q0rg_id: u16, instance_id: u32, frame: u32) -> Option<Transform2D> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     q0rg.layers.iter().find_map(|layer| {
         q0s_format::raster::active_placement_states_at(layer, frame)
@@ -106,7 +106,7 @@ impl Live {
     fn build_world(
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &RuntimeSceneState,
     ) -> Result<LiveWorld, String> {
         let scene = project.runtime.physics.scene(q0rg_id).ok_or(
@@ -215,7 +215,7 @@ impl Live {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &RuntimeSceneState,
     ) -> Result<&mut LiveWorld, String> {
         if self
@@ -234,7 +234,7 @@ impl Live {
         command: &PhysicsCommand,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &mut RuntimeSceneState,
     ) -> Result<(), String> {
         let body_index = |live: &LiveWorld, name: &str| -> Result<usize, String> {
@@ -308,7 +308,7 @@ impl Live {
         command: &ParticlesCommand,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &RuntimeSceneState,
     ) -> Result<(), String> {
         let name = match command {
@@ -367,7 +367,7 @@ impl Live {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &mut RuntimeSceneState,
     ) -> Result<(), String> {
         // Physics first, so emitters riding on bodies see where they are now.
@@ -390,7 +390,7 @@ impl Live {
         &mut self,
         project: &ProjectV2,
         q0rg_id: u16,
-        frame: u16,
+        frame: u32,
         scene_state: &mut RuntimeSceneState,
         fields: &[q0physics::force::Field],
     ) -> Result<(), String> {
@@ -436,13 +436,13 @@ impl Live {
     pub(crate) fn draws_for_scene(
         &self,
         project: &ProjectV2,
-        frame: u16,
+        frame: u32,
         scene_state: &RuntimeSceneState,
     ) -> LiveDraws {
         self.draws_with_scene(Some((project, frame, scene_state)))
     }
 
-    fn draws_with_scene(&self, scene: Option<(&ProjectV2, u16, &RuntimeSceneState)>) -> LiveDraws {
+    fn draws_with_scene(&self, scene: Option<(&ProjectV2, u32, &RuntimeSceneState)>) -> LiveDraws {
         let mut draws = LiveDraws::default();
         if let Some(live) = &self.physics {
             for (index, liquid) in live.liquids.iter().enumerate() {
@@ -579,7 +579,7 @@ fn follow(
     system: &mut ParticleSystem,
     project: &ProjectV2,
     q0rg_id: u16,
-    frame: u16,
+    frame: u32,
     scene_state: &RuntimeSceneState,
 ) {
     if let Some(instance_id) = system.emitter().follow {

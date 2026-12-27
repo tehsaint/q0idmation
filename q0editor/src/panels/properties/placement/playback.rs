@@ -23,7 +23,7 @@ pub(super) fn q0rg_playback_mode_name(mode: Q0rgPlaybackMode) -> &'static str {
 
 /// Legacy loops store zero even when the instance entered mid-cycle. Show
 /// the frame at the start of its track, not the one under the playhead.
-pub(super) fn q0rg_first_frame(playback: Q0rgPlayback, start: u16, frame_count: u16) -> u16 {
+pub(super) fn q0rg_first_frame(playback: Q0rgPlayback, start: u32, frame_count: u32) -> u32 {
     if playback.uses_parent_clock() {
         playback.resolve(start, start, frame_count)
     } else {
@@ -31,7 +31,7 @@ pub(super) fn q0rg_first_frame(playback: Q0rgPlayback, start: u16, frame_count: 
     }
 }
 
-pub(super) fn set_q0rg_first_frame(playback: &mut Q0rgPlayback, first: u16, frame_count: u16) {
+pub(super) fn set_q0rg_first_frame(playback: &mut Q0rgPlayback, first: u32, frame_count: u32) {
     let last = playback
         .last_frame
         .unwrap_or(frame_count.saturating_sub(1))
@@ -44,7 +44,7 @@ pub(super) fn render(
     ui: &mut Ui,
     draft: &mut PlacementEdit,
     child_id: u16,
-    child_frames: u16,
+    child_frames: u32,
     unlocked: bool,
 ) {
     let PlacementRef {
@@ -105,7 +105,7 @@ pub(super) fn render(
     }
 }
 
-fn mode(app: &EditorApp, ui: &mut Ui, draft: &mut PlacementEdit, child_id: u16, max_frame: u16) {
+fn mode(app: &EditorApp, ui: &mut Ui, draft: &mut PlacementEdit, child_id: u16, max_frame: u32) {
     let playback = &mut draft.fx.q0rg_playback;
     let before = *playback;
     egui::ComboBox::from_id_source("placement_q0rg_playback_mode")
@@ -192,8 +192,8 @@ fn speed(ui: &mut Ui, playback: &mut Q0rgPlayback) {
 fn frames(
     ui: &mut Ui,
     playback: &mut Q0rgPlayback,
-    playback_start_frame: u16,
-    child_frames: u16,
+    playback_start_frame: u32,
+    child_frames: u32,
     unlocked: bool,
 ) {
     let max_frame = child_frames - 1;
@@ -211,7 +211,7 @@ fn frames(
             c::number(
                 ui,
                 egui::DragValue::new(&mut first)
-                    .clamp_range(1..=u16::MAX)
+                    .clamp_range(1..=u32::MAX)
                     .speed(1),
             )
         });
@@ -231,7 +231,7 @@ fn frames(
             c::number(
                 ui,
                 egui::DragValue::new(&mut last)
-                    .clamp_range(playback.first_frame.saturating_add(1)..=u16::MAX)
+                    .clamp_range(playback.first_frame.saturating_add(1)..=u32::MAX)
                     .speed(1),
             )
         })
@@ -262,7 +262,7 @@ fn frames(
 
 /// A miniature ruler follows the resolved frame. Hovering inspects a
 /// different frame without changing either the playhead or the symbol.
-fn preview_strip(app: &mut EditorApp, ui: &mut Ui, child_id: u16, frame: u16, count: u16) {
+fn preview_strip(app: &mut EditorApp, ui: &mut Ui, child_id: u16, frame: u32, count: u32) {
     use egui::{pos2, vec2, Sense, Stroke};
     ui.horizontal(|ui| {
         let text = format!("{} / {}", frame + 1, count);
@@ -282,9 +282,9 @@ fn preview_strip(app: &mut EditorApp, ui: &mut Ui, child_id: u16, frame: u16, co
         let (r, resp) = ui.allocate_exact_size(vec2(width, 20.), sense);
         if ui.is_rect_visible(r) {
             let p = ui.painter();
-            let ticks = usize::from(count).min((width / 4.).floor() as usize).max(1);
+            let ticks = (count as usize).min((width / 4.).floor() as usize).max(1);
             let dx = width / ticks as f32;
-            let t = (f32::from(frame) + 0.5) / f32::from(count.max(1));
+            let t = ((frame as f32) + 0.5) / (count.max(1) as f32);
             let x =
                 r.left() + crate::panels::timeline_look::glide(ui.ctx(), resp.id, t, 0.11) * width;
             let ink = c::surface(ui, 0.32);
@@ -319,9 +319,9 @@ fn preview_strip(app: &mut EditorApp, ui: &mut Ui, child_id: u16, frame: u16, co
             app.queue(Action::OpenFramePicker);
         }
         if let Some(pos) = resp.hover_pos() {
-            let inspect = (((pos.x - r.left()) / r.width() * f32::from(count)) as u16)
+            let inspect = (((pos.x - r.left()) / r.width() * (count as f32)) as u32)
                 .min(count.saturating_sub(1));
-            let x = r.left() + (f32::from(inspect) + 0.5) / f32::from(count.max(1)) * r.width();
+            let x = r.left() + ((inspect as f32) + 0.5) / (count.max(1) as f32) * r.width();
             ui.painter().vline(
                 x,
                 r.y_range(),
@@ -343,12 +343,12 @@ pub(super) fn q0rg_frame_grid(
     app: &mut EditorApp,
     ui: &mut Ui,
     child_id: u16,
-    child_frames: u16,
-    selected_frame: u16,
-) -> Option<u16> {
+    child_frames: u32,
+    selected_frame: u32,
+) -> Option<u32> {
     let mut picked = None;
-    crate::ui::preview_card_grid(ui, usize::from(child_frames), None, |ui, index, rect| {
-        let frame = index as u16;
+    crate::ui::preview_card_grid(ui, child_frames as usize, None, |ui, index, rect| {
+        let frame = index as u32;
         let (response, preview_rect) =
             crate::ui::preview_card_at(ui, &(frame + 1).to_string(), frame == selected_frame, rect);
         frame_preview(app, ui, child_id, frame, preview_rect);
@@ -364,7 +364,7 @@ fn frame_preview(
     app: &mut EditorApp,
     ui: &Ui,
     child_id: u16,
-    frame: u16,
+    frame: u32,
     preview_rect: egui::Rect,
 ) {
     let render_revision = (

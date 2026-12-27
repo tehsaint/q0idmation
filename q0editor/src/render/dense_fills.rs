@@ -364,7 +364,7 @@ mod tests {
                     target: Target::Asset(id),
                     instance_id: 0,
                     pivot: None,
-                    frame: id % 2,
+                    frame: u32::from(id % 2),
                     tween: Tween::None,
                     transform: Transform2D::IDENTITY,
                     fx: Default::default(),

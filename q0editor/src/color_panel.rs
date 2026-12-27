@@ -735,7 +735,7 @@ fn paint_selection(app: &mut EditorApp, slot: Slot, paint: &Paint) -> bool {
 
     // Raw parts. Their helpers may lift parts into drawings of their own
     // and select those, which would drop the selected objects: keep them.
-    let kept_objects: Vec<(PlacementRef, Target, u16)> =
+    let kept_objects: Vec<(PlacementRef, Target, u32)> =
         crate::selection_edit::selected_object_refs(&app.state.project, &app.session.selection)
             .into_iter()
             .filter_map(|reference| {
@@ -768,7 +768,7 @@ fn paint_selection(app: &mut EditorApp, slot: Slot, paint: &Paint) -> bool {
 
 /// Puts objects that were selected back into a selection a raw-part edit
 /// replaced, as long as they are still where they were.
-fn keep_objects(app: &mut EditorApp, objects: &[(PlacementRef, Target, u16)]) {
+fn keep_objects(app: &mut EditorApp, objects: &[(PlacementRef, Target, u32)]) {
     if objects.is_empty()
         || !crate::selection_edit::selected_object_refs(&app.state.project, &app.session.selection)
             .is_empty()

@@ -157,7 +157,7 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// The hitbox pose and half size of object `instance_id` on `frame`: its
 /// body's, or the plain fit of an object that is no body yet.
-fn hitbox(app: &EditorApp, instance_id: u32, frame: u16) -> Option<(BodyPose, [f32; 2])> {
+fn hitbox(app: &EditorApp, instance_id: u32, frame: u32) -> Option<(BodyPose, [f32; 2])> {
     let q0rg_id = app.session.current_q0rg_id;
     let fallback = PhysicsBody::new(q0rg_id, instance_id);
     let body = app
@@ -182,7 +182,7 @@ fn hitbox(app: &EditorApp, instance_id: u32, frame: u16) -> Option<(BodyPose, [f
 }
 
 /// Where the ends of `link` are on the stage on `frame`.
-fn link_ends(app: &EditorApp, link: &PhysicsLink, frame: u16) -> Option<([f32; 2], [f32; 2])> {
+fn link_ends(app: &EditorApp, link: &PhysicsLink, frame: u32) -> Option<([f32; 2], [f32; 2])> {
     let (to_pose, _) = hitbox(app, link.to, frame)?;
     let to_point = pose_point(to_pose, link.to_anchor);
     let from_point = if !link.kind.spans() {
@@ -607,7 +607,7 @@ pub(crate) fn paint_links(
                 .find(|track| track.link_id == link.link_id)
                 .and_then(|track| {
                     let offset = frame.checked_sub(track.start_frame)?;
-                    track.frames.get(usize::from(offset))
+                    track.frames.get(offset as usize)
                 })
             else {
                 continue;
@@ -807,7 +807,7 @@ fn drawn_anchors(
     simulation: &Simulation,
     instance_id: u32,
     anchor: [f32; 2],
-    start_frame: u16,
+    start_frame: u32,
     frames: usize,
 ) -> Vec<Option<[f32; 2]>> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -835,7 +835,7 @@ fn drawn_anchors(
         return missing();
     };
     let keys = layer.keyframe_frames();
-    let mut cells = BTreeMap::<u16, Vec<&Placement>>::new();
+    let mut cells = BTreeMap::<u32, Vec<&Placement>>::new();
     for placement in &layer.placements {
         cells.entry(placement.frame).or_default().push(placement);
     }
@@ -849,7 +849,7 @@ fn drawn_anchors(
     };
     (0..frames)
         .map(|offset| {
-            let frame = start_frame.checked_add(u16::try_from(offset).ok()?)?;
+            let frame = start_frame.checked_add(u32::try_from(offset).ok()?)?;
             let key = keys.get(keys.partition_point(|key| *key <= frame).checked_sub(1)?)?;
             if active_key != Some(*key) {
                 active_key = Some(*key);
@@ -932,7 +932,7 @@ pub(crate) fn bake_links(
         if let Some(stored) = project.runtime.physics.link_mut(q0rg_id, link.link_id) {
             stored.layer_id = Some(layer_id);
         }
-        let last = start + (track.frames.len().max(1) - 1) as u16;
+        let last = start + (track.frames.len().max(1) - 1) as u32;
         let folder = format!("{}/{}", sim_bake::PHYSICS_FOLDER, link.name);
         sim_bake::clear_range(
             project,
@@ -943,7 +943,7 @@ pub(crate) fn bake_links(
             sim_bake::PHYSICS_FOLDER,
         );
         for (offset, lines) in track.frames.iter().enumerate() {
-            let frame = start + offset as u16;
+            let frame = start + offset as u32;
             let lines = q0physics::links::fit_link_lines(
                 lines,
                 track.attached_ends.get(offset).map_or(&[], Vec::as_slice),
@@ -980,7 +980,7 @@ pub(crate) fn bake_links(
                         cap: q0s_format::geom::CapShape::Round,
                         join: q0s_format::geom::JoinShape::Round,
                     },
-                    format!("{} {}", link.name, u32::from(frame) + 1),
+                    format!("{} {}", link.name, frame + 1),
                     &folder,
                 )?;
                 placements.push(Placement {

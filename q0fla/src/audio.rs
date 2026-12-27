@@ -285,9 +285,9 @@ pub(crate) fn append_clip(
     project: &mut ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
-    start_frame: u16,
-    duration: u16,
-    frame_count: u16,
+    start_frame: u32,
+    duration: u32,
+    frame_count: u32,
     warnings: &mut Vec<String>,
 ) {
     let Some(sound) = sounds.get(&reference(&raw.name)) else {
@@ -306,7 +306,7 @@ pub(crate) fn append_clip(
             {
                 clip.duration_frames = Some(
                     clip.duration_frames
-                        .unwrap_or(u16::MAX)
+                        .unwrap_or(u32::MAX)
                         .min(start_frame - clip.start_frame),
                 );
             }
@@ -341,7 +341,7 @@ pub(crate) fn append_clip(
     let source_frames = ((end_44.saturating_sub(raw.in_point) as f64 / 44_100.0)
         * f64::from(project.meta.fps))
     .ceil()
-    .clamp(0.0, f64::from(u16::MAX)) as u16;
+    .clamp(0.0, f64::from(u32::MAX)) as u32;
     let duration = if raw.sync == "stream" {
         duration.min(source_frames)
     } else {
