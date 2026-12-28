@@ -814,7 +814,8 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
         if crate::panels::library::library_drag_item_is_audio_only(app, *payload) {
             // Audio is timeline media, never a display object.
         } else {
-            let stage_position = view.screen_to_stage(pointer);
+            let preview = crate::panels::library::preview_position(ui.ctx(), pointer);
+            let stage_position = view.screen_to_stage(preview);
             if Some(payload.source_tab_id) == app.active_project_tab_id() {
                 if let Some(target) = library_item_target(&app.state.project, payload.item) {
                     let transform =

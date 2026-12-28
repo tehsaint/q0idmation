@@ -186,7 +186,7 @@ struct Spring {
 /// overshoot, and a target that moves mid-glide bends the path instead of
 /// restarting it. `period` is about how long it takes to settle. Gives the
 /// value and how fast it is moving, in points a second.
-fn glide(ctx: &Context, id: Id, target: f32, period: f32) -> (f32, f32) {
+pub(crate) fn glide(ctx: &Context, id: Id, target: f32, period: f32) -> (f32, f32) {
     let now = ctx.input(|input| input.time);
     let fresh = Spring {
         value: target,

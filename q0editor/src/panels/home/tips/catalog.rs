@@ -410,7 +410,7 @@ pub(super) const TIPS: &[Tip] = &[
     tip(
         Workspace,
         "Reorder project tabs",
-        "Drag the dotted grip on a project tab to reorder it.",
+        "Drag a project tab by its name or grip. Esc cancels.",
         Keys(""),
     ),
     tip(
