@@ -73,8 +73,7 @@ pub(super) fn squid(c: &mut Canvas, p: &Pose, close: bool) {
     );
     c.oval(centre, 5.42 + 0.59 * p.press, 5.15 - 0.64 * p.press, accent);
     c.patch(centre + dir * 3.81, 1.63, 0.58, mix(accent, fill, 0.56));
-    c.eyes(centre - v(0.58, 0.), 1.86, p, -dir * 0.6);
-    c.smile(centre + v(-0.8, 2.38), 1.11, p);
+    c.eyes(centre - dir * 0.52, 2.04, p, -dir * 0.6);
     c.nap(centre + v(5., -4.), p);
 }
 
@@ -127,18 +126,13 @@ pub(super) fn bee(c: &mut Canvas, p: &Pose) {
     }
     c.hairline(&[stripe(5.38, -2.82), stripe(5.38, 2.82)], 0.85, outline);
     let head = stripe(-4., 0.);
-    for side in [-1., 1.] {
-        let foot = head - dir * 1.35 + n * side * 3.91;
-        c.dot(foot, 1.2, fill);
-    }
     c.oval(
         head,
         4.59 + p.press * 0.5,
         4.38 - p.press * 0.67,
         mix(accent, fill, 0.22),
     );
-    c.eyes(head - v(0.3, 0.58), 1.85, p, v(-0.3, 0.28));
-    c.smile(head + v(-0.42, 1.8), 1.13, p);
+    c.eyes(head - dir * 0.24, 1.92, p, v(-0.3, 0.28));
     c.nap(hive + v(6., -4.), p);
 }
 
@@ -152,7 +146,7 @@ pub(super) fn shark(c: &mut Canvas, p: &Pose, cutting: bool) {
         ..
     } = c.pal;
     let bite = if cutting { 1. } else { p.tap };
-    let swim = (p.m.travel * 0.28 + p.m.now * 7.).sin() * bite;
+    let swim = (p.m.pace.drag * TAU * 1.25 + p.m.now * 7.).sin() * bite;
     let dir = Vec2::angled(-0.94 + 0.21 * p.lag.x + 0.065 * swim);
     let n = -dir.rot90();
     let pt = |x: f32, y: f32| dir * x + n * y;
@@ -213,7 +207,7 @@ pub(super) fn shark(c: &mut Canvas, p: &Pose, cutting: bool) {
     c.eye(pt(10.95, -1.7), 1.97, p, -dir * 0.54);
     c.hairline(&[pt(8.6, -3.), pt(12.4, -4.1)], 0.95, outline);
     if cutting {
-        let t = (p.m.travel * 0.057 + p.m.now * 2.2).fract();
+        let t = (p.m.pace.drag + p.m.now * 2.2).fract();
         c.hairline(&[v(-6., 2.), v(-0.5, 0.)], 1.05, accent);
         c.star(v(-2. - t * 4., -5. * t), 2.46 * (1. - t), fill);
         c.star(v(-1.4, 2.8 + t * 2.), 1.75 * t, accent);

@@ -34,12 +34,7 @@ pub(super) fn jelly(c: &mut Canvas, p: &Pose) {
 
 /// A little flying diamond. The tail is an actual Bezier handle.
 pub(super) fn kite(c: &mut Canvas, p: &Pose) {
-    let Palette {
-        fill,
-        accent,
-        outline,
-        ..
-    } = c.pal;
+    let Palette { fill, accent, .. } = c.pal;
     let centre = v(6., 7.) + p.lag * 1.3 + v(0., 0.4 * p.wag(5.) - p.press);
     let tail = centre + v(2.6 + 1.3 * p.wag(5.), 6.6 + p.bounce);
     let arm = Vec2::angled(-0.35 + p.wag(4.) * 0.25 + p.lag.x * 0.6 + 0.5 * p.press)
@@ -75,12 +70,7 @@ pub(super) fn kite(c: &mut Canvas, p: &Pose) {
         &[v(1.5, 1.3), centre + v(-2.8, -1.7), centre + v(-3., 0.4)],
         accent,
     );
-    c.eyes(centre, 1.64, p, v(-0.14, -0.25));
-    c.hairline(
-        &[centre + v(-0.7, 2.2), centre + v(0.8, 2.2)],
-        0.85,
-        outline,
-    );
+    c.eyes(centre + v(0., 0.24), 1.72, p, v(-0.14, -0.25));
     c.nap(centre + v(4.8, -4.8), p);
 }
 
@@ -90,16 +80,6 @@ pub(super) fn frog(c: &mut Canvas, p: &Pose) {
     let hop = p.wag(5.8).abs() * (1. - p.press);
     let at = v(6.5, 10.7 - 1.86 * hop + 1.6 * p.press - 1.6 * p.bounce) + p.lag * 1.24;
     let stretch = hop - 1.3 * p.press;
-    for s in [-1., 1.] {
-        let heel = at + v(s * (5.7 - stretch), 2.6 + 1.3 * stretch);
-        let toe = heel + v(1.7 * s, 1.3 + 0.75 * stretch);
-        c.line(
-            &[at + v(s * 3., 2.), heel - v(0., 1.45), heel, toe],
-            1.65,
-            accent,
-        );
-        c.dot(toe, 1., fill);
-    }
     c.oval(at, 6.6 - stretch * 0.45, 4.65 + stretch * 0.58, accent);
     c.patch(
         at + v(0., 1.2),
@@ -156,12 +136,7 @@ pub(super) fn frog(c: &mut Canvas, p: &Pose) {
 
 /// A bookworm perched on a straight caret. Keep the typing line still.
 pub(super) fn bookworm(c: &mut Canvas, p: &Pose) {
-    let Palette {
-        fill,
-        accent,
-        outline,
-        ..
-    } = c.pal;
+    let Palette { fill, accent, .. } = c.pal;
     let h = 7.8 + 1.7 * p.bounce - 1.2 * p.press;
     let head = v(p.wag(4.) * 0.85 + p.lag.x, -h + 0.5 * p.doze);
     let tail = h - p.breathe() * 0.4;
@@ -187,8 +162,7 @@ pub(super) fn bookworm(c: &mut Canvas, p: &Pose) {
         c.dot(tip, 1.05, accent);
     }
     c.oval(head, 4.3 + 0.67 * p.press, 3.44 - 0.68 * p.press, accent);
-    c.eyes(head - v(0., 0.34), 1.84, p, v(0., 0.46));
-    c.hairline(&[head + v(-1., 2.1), head + v(1., 2.1)], 0.8, outline);
+    c.eyes(head, 1.84, p, v(0., 0.46));
     c.nap(head + v(5.4, -1.6), p);
 }
 

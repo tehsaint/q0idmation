@@ -14,6 +14,60 @@ mod swatches;
 
 use faces::{curve, Pose};
 
+/// Seconds of movement at full pace. Each creature sets its own maximum
+/// cycles per second. Keep the angles across clicks so that starting a new
+/// drag does not snap the dragon, moon or wheels back to their first pose.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Pace {
+    run: f32,
+    drag: f32,
+    roll: f32,
+    rate: Vec2,
+}
+
+impl Pace {
+    pub(super) const REST: Self = Self {
+        run: 0.,
+        drag: 0.,
+        roll: 0.,
+        rate: Vec2::ZERO,
+    };
+
+    pub(super) fn demo(t: f32) -> Self {
+        Self {
+            run: t * 0.52,
+            drag: t * 0.65,
+            roll: (t * 1.4).sin() * 0.48,
+            ..Self::REST
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.rate = Vec2::ZERO;
+    }
+
+    pub(super) fn advance(&mut self, distance: f32, dx: f32, dt: f32, held: bool) {
+        // X drives moving parts, Y rolls the wheels in the drag direction.
+        // Both approach one second per second smoothly, even on a big flick.
+        let target = v(distance, dx) / distance.hypot(240. * dt);
+        // Integrate the exponential response over the frame. A long pause
+        // should not make the animation skip ahead on the first frame back.
+        let dt = dt.min(1. / 24.);
+        const RESPONSE: f32 = 0.07;
+        let change = (target - self.rate) * (1. - (-dt / RESPONSE).exp());
+        self.rate += change;
+        let step = target * dt - change * RESPONSE;
+
+        // All movement rates complete whole turns in this many seconds.
+        const PERIOD: f32 = 100.;
+        self.run = (self.run + step.x) % PERIOD;
+        if held {
+            self.drag = (self.drag + step.x) % PERIOD;
+            self.roll = (self.roll + step.y) % PERIOD;
+        }
+    }
+}
+
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     kind: CursorKind,

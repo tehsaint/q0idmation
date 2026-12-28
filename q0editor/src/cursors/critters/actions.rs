@@ -5,14 +5,9 @@ use super::*;
 /// A delivery drone and a parcel suspended from its rotor. The hub is the
 /// drop point. The cross on the wrapping turns into a ribbon on landing.
 pub(super) fn delivery(c: &mut Canvas, p: &Pose) {
-    let Palette {
-        fill,
-        accent,
-        outline,
-        ..
-    } = c.pal;
+    let Palette { fill, accent, .. } = c.pal;
     let hub = Vec2::ZERO;
-    let rotor = (p.m.now * 12.2 + p.m.drift * 0.079).cos() * (1. - p.doze) + p.doze;
+    let rotor = (p.m.now * 12.2 + p.m.pace.run * TAU * 0.6).cos() * (1. - p.doze) + p.doze;
     let reach = 1.7 + 4.14 * rotor.abs();
     let tip = v(reach, 0.93 * rotor);
     let bob = 1.07 * p.breathe() + 1.3 * p.bounce - 0.84 * p.press;
@@ -21,12 +16,6 @@ pub(super) fn delivery(c: &mut Canvas, p: &Pose) {
         let corner = at + v(s * 5.5, -4.5);
         c.line(&[hub, corner], 0.92, fill);
         c.tilt(tip * s, v(reach * 0.74, 1.18), 0.13 * rotor, fill);
-        let foot = at
-            + v(
-                3.22 * s,
-                5.8 + (p.gait() + s * 1.55).sin() * 0.76 * (1. - p.doze),
-            );
-        c.line(&[at, foot, foot + v(s, 0.)], 1.41, fill);
     }
     c.dot(hub, 1.55, accent);
     c.with(
@@ -47,8 +36,7 @@ pub(super) fn delivery(c: &mut Canvas, p: &Pose) {
                 fill,
             );
             c.hairline(&[v(-1.4, -3.66), v(1.4, -3.66)], 1.86, accent);
-            c.eyes(v(0., 0.35), 2.18, p, v(0., 0.47));
-            c.hairline(&[v(-0.67, 3.26), v(0.67, 3.26)], 0.98, outline);
+            c.eyes(v(0., 1.21), 2.34, p, v(0., 0.47));
         },
     );
 }
@@ -103,7 +91,7 @@ pub(super) fn bat(c: &mut Canvas, p: &Pose) {
     c.nap(v(7., -6.), p);
 }
 
-/// Two chain links with noses. They share a heart when attached, and
+/// Two little chain links. They share a heart when attached, and
 /// recoil from the little spark between them when detached.
 pub(super) fn friends(c: &mut Canvas, p: &Pose, joined: bool) {
     let Palette { fill, accent, .. } = c.pal;
@@ -136,13 +124,7 @@ pub(super) fn friends(c: &mut Canvas, p: &Pose, joined: bool) {
     }
     for (s, at, colour) in [(1., a, fill), (-1., b, accent)] {
         c.oval(at, 3.82, 3.63, colour);
-        c.eyes(at - v(0., 0.38), 1.56, p, s * axis);
-        let mouth = at + v(0., 1.51);
-        if joined {
-            c.smile(mouth, 0.93, p);
-        } else {
-            c.spot(mouth, 0.76 + 0.23 * p.bounce, c.eye_colours().1);
-        }
+        c.eyes(at, 1.63, p, s * axis);
     }
     let centre = (a + b) * 0.5;
     if joined {
@@ -196,10 +178,8 @@ pub(super) fn selection(c: &mut Canvas, p: &Pose, add: bool) {
         5.27 + 0.35 * p.breathe(),
         if add { accent } else { fill },
     );
-    c.eyes(at - v(0.41, 0.81), 1.67, p, v(0.27, 0.34));
-    if add {
-        c.smile(at + v(-0.48, 1.31), 1.08, p);
-    } else {
+    c.eyes(at - v(0.41, 0.34), 1.78, p, v(0.27, 0.34));
+    if !add {
         for s in [-1., 1.] {
             c.hairline(
                 &[at + v(-0.4, -1.66), at + v(3.17 * s, -3.22)],
@@ -239,12 +219,10 @@ pub(super) fn twins(c: &mut Canvas, p: &Pose) {
         lead + v(6.15 + 0.54 * p.wag(6.), 7.26 + p.breathe() - p.bounce) * split + 1.22 * p.lag;
     c.with(Xf::translate(other - v(5.2, 5.2)), |c| {
         pointers::drop_body(c, v(5.2, 5.2), 4.94, accent);
-        c.eyes(v(5.1, 4.93), 1.64, p, -p.look);
-        c.smile(v(5.1, 7.24), 0.96, p);
+        c.eyes(v(5.1, 5.04), 1.71, p, -p.look);
     });
     pointers::drop_body(c, lead, 5.14, fill);
-    c.eyes(lead - v(0.13, 0.55), 1.78, p, v(0.36, 0.5));
-    c.smile(lead + v(0., 1.63), 0.94, p);
+    c.eyes(lead - v(0.13, 0.29), 1.84, p, v(0.36, 0.5));
     let badge = other + v(4., -4.15);
     c.lines(&[
         (&[badge - v(2., 0.), badge + v(2., 0.)], 1.36, fill),
@@ -258,7 +236,8 @@ pub(super) fn twins(c: &mut Canvas, p: &Pose) {
 pub(super) fn orbit(c: &mut Canvas, p: &Pose) {
     let Palette { fill, accent, .. } = c.pal;
     let zero = Vec2::ZERO;
-    let turn = p.m.now * 0.93 + p.m.travel * 0.025 + 0.64 * (1. - ease_out(p.m.enter / 0.52));
+    let turn =
+        p.m.now * 0.93 + p.m.pace.drag * TAU * 0.34 + 0.64 * (1. - ease_out(p.m.enter / 0.52));
     let radius = 7.76 + 0.59 * p.breathe() - 0.77 * p.press;
     let orbit = arc(zero, radius, radius, 0., TAU, 32);
     c.line(&orbit, 1.33, fill);
@@ -270,8 +249,7 @@ pub(super) fn orbit(c: &mut Canvas, p: &Pose) {
     c.spot(zero, 0.92, fill);
     let at = Vec2::angled(turn) * radius;
     c.oval(at, 4.41, 3.99, accent);
-    c.eyes(at - v(0., 0.27), 1.63, p, -at.normalized() * 0.64);
-    c.smile(at + v(0., 1.85), 1.18, p);
+    c.eyes(at, 1.85, p, -at.normalized() * 0.64);
     c.dot(-at, 1.6, accent);
     c.nap(v(6., -7.), p);
 }
@@ -299,8 +277,7 @@ pub(super) fn magnet(c: &mut Canvas, p: &Pose) {
     }
     let head = at + axis * 3.75;
     c.oval(head, 4.71, 4.26, accent);
-    c.eyes(head - v(0., 0.53), 1.91, p, -axis * 0.5);
-    c.smile(head + v(0., 1.94), 1.14, p);
+    c.eyes(head, 2., p, -axis * 0.5);
     c.dot(Vec2::ZERO, 1.03, accent);
     c.star(
         Vec2::ZERO,

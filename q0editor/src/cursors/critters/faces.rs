@@ -73,12 +73,12 @@ impl<'a> Pose<'a> {
     }
 
     pub fn gait(&self) -> f32 {
-        self.m.drift * 0.32 + self.m.now * 4. + self.phase
+        self.m.pace.run * TAU * 2. + self.m.now * 4. + self.phase
     }
 
     /// Wings beat gently at rest and speed up with motion.
     pub fn flutter(&self) -> f32 {
-        (self.m.now * 11. + self.m.drift * 0.082 + self.phase).sin() * (1. - self.doze)
+        (self.m.now * 11. + self.m.pace.run * TAU * 0.9 + self.phase).sin() * (1. - self.doze)
     }
 }
 
@@ -198,35 +198,6 @@ impl Canvas {
                 r,
                 p,
                 bias - v(side * 0.18, 0.),
-            );
-        }
-    }
-
-    /// A tiny mouth opens wide when startled. For the smallest faces this
-    /// is a single stroke, so it reads even at 100% scale.
-    pub(super) fn smile(&mut self, at: Vec2, half: f32, p: &Pose) {
-        if self.shadow {
-            return;
-        }
-        let (light, dark) = self.eye_colours();
-        let gasp = p.speed.max(p.tap);
-        if gasp > 0.52 || p.doze > 0.9 {
-            self.patch(
-                at,
-                half * (0.35 + 0.38 * gasp),
-                half * (0.42 + 0.36 * gasp),
-                dark,
-            );
-            self.spot(
-                at + v(0., 0.31 * half),
-                half * 0.23,
-                mix(self.pal.accent, light, 0.4),
-            );
-        } else {
-            self.hairline(
-                &curve(at - v(half, 0.), at + v(0., half * 0.94), at + v(half, 0.)),
-                0.9,
-                dark,
             );
         }
     }

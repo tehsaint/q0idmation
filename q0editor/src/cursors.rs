@@ -558,6 +558,8 @@ struct Motion {
     release: f32,
     /// The pointer's velocity, followed by a spring that overshoots a little.
     lean: Vec2,
+    /// Smoothed motion clock for the animated animals.
+    pace: critters::Pace,
     /// Distance moved with the button down.
     travel: f32,
     /// Sideways distance moved with the button down, signed.
@@ -579,6 +581,7 @@ impl Motion {
         held: false,
         release: 100.0,
         lean: Vec2::ZERO,
+        pace: critters::Pace::REST,
         travel: 0.0,
         sweep: 0.0,
         drift: 0.0,
@@ -616,6 +619,7 @@ impl Motion {
             held,
             release: if held { 100.0 } else { since(UP) },
             lean: vec2(sway, sway * 0.25),
+            pace: critters::Pace::demo(seconds),
             travel: seconds * 80.0,
             sweep: (seconds * 1.4).sin() * 120.0,
             drift: seconds * 60.0,
@@ -2582,6 +2586,7 @@ pub(crate) struct CursorRuntime {
     velocity: Vec2,
     lean: Vec2,
     lean_speed: Vec2,
+    pace: critters::Pace,
     travel: f32,
     sweep: f32,
     drift: f32,
@@ -2614,6 +2619,7 @@ impl Default for CursorRuntime {
             velocity: Vec2::ZERO,
             lean: Vec2::ZERO,
             lean_speed: Vec2::ZERO,
+            pace: Default::default(),
             travel: 0.0,
             sweep: 0.0,
             drift: 0.0,
@@ -2728,6 +2734,7 @@ impl CursorRuntime {
             self.shown = None;
             self.previous = None;
             self.last = None;
+            self.pace.stop();
             return;
         };
         if self.shown != Some(kind) {
@@ -2773,6 +2780,7 @@ impl CursorRuntime {
                     ((now - self.released_at) as f32).min(100.0)
                 },
                 lean: self.lean,
+                pace: self.pace,
                 travel: self.travel,
                 sweep: self.sweep,
                 drift: self.drift,
@@ -2921,29 +2929,28 @@ impl CursorRuntime {
         if distance > 0.5 {
             self.moved_at = now;
         }
-        // Large mouse deltas can advance a foot, wing or wheel several
-        // cycles in one frame. Limit only the animation stride. The spring
-        // below, edge impacts and the actual pointer see the full delta.
-        let stride = if pack == CursorPack::Critters {
-            distance.min(165.0 * dt).min(4.0)
+        if pack == CursorPack::Critters {
+            self.pace.advance(distance, moved.x, dt, self.held);
         } else {
-            distance
-        };
-        if self.held {
-            let dx = if stride < distance {
-                moved.x * (stride / distance)
-            } else {
-                moved.x
-            };
-            self.travel = (self.travel + stride) % 10_000.0;
-            self.sweep = (self.sweep + dx) % 10_000.0;
+            self.pace.stop();
+            if self.held {
+                self.travel = (self.travel + distance) % 10_000.0;
+                self.sweep = (self.sweep + moved.x) % 10_000.0;
+            }
+            self.drift = (self.drift + distance) % 10_000.0;
         }
-        self.drift = (self.drift + stride) % 10_000.0;
         let instant = moved / dt.max(1.0 / 240.0);
         self.velocity = lerp(self.velocity, instant, (dt * 20.0).min(1.0));
         if self.velocity.length() < 0.5 {
             self.velocity = Vec2::ZERO;
         }
+        // A fast reversal must not swing a face from full left to full
+        // right in a single frame. Edge impacts still see the real velocity.
+        let target = if pack == CursorPack::Critters {
+            self.velocity / (self.velocity.length() / 1700.0).max(1.0)
+        } else {
+            self.velocity
+        };
         // A spring a little under critical damping: it catches up, swings
         // past once, and settles.
         const STIFFNESS: f32 = 150.0;
@@ -2951,7 +2958,7 @@ impl CursorRuntime {
         let steps = (dt * 240.0).ceil().max(1.0) as usize;
         let h = dt / steps as f32;
         for _ in 0..steps {
-            let force = (self.velocity - self.lean) * STIFFNESS - self.lean_speed * damping;
+            let force = (target - self.lean) * STIFFNESS - self.lean_speed * damping;
             self.lean_speed += force * h;
             self.lean += self.lean_speed * h;
         }

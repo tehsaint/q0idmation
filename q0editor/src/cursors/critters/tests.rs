@@ -65,7 +65,7 @@ fn every_critter_reacts_to_motion_and_clicks_without_the_standard_drawing() {
         };
         let moving = Motion {
             lean: v(1150., -280.),
-            drift: 41.,
+            pace: Pace::demo(0.5),
             ..idle
         };
         let still = picture(kind, at, 1., &idle);
@@ -366,7 +366,7 @@ fn stationary_critters_keep_animating_even_asleep_and_stop_in_the_background() {
 }
 
 #[test]
-fn a_flick_limits_the_animation_stride_but_keeps_the_real_pointer_velocity() {
+fn flicks_keep_the_same_pace_across_frame_rates_and_preserve_pointer_velocity() {
     let run = |pack, steps| {
         let mut runtime = CursorRuntime {
             held: true,
@@ -378,15 +378,47 @@ fn a_flick_limits_the_animation_stride_but_keeps_the_real_pointer_velocity() {
         }
         runtime
     };
-    for fps in [30, 60, 144] {
+    let reference = run(CursorPack::Critters, 60).pace;
+    for fps in [30, 60, 144, 240] {
         let critter = run(CursorPack::Critters, fps);
         let standard = run(CursorPack::Standard, fps);
         assert_eq!(critter.velocity, standard.velocity);
-        assert_eq!(critter.lean, standard.lean);
+        assert!(critter.lean.length() < 1800.);
         assert!((standard.travel - 5000.).abs() < 0.1);
-        let stride = (4. * fps as f32).min(165.);
-        assert!((critter.drift - stride).abs() < 0.01);
-        assert_eq!(critter.travel, critter.drift);
-        assert!((critter.sweep + stride * 0.6).abs() < 0.01);
+        let pace = critter.pace;
+        assert!((0.85..1.).contains(&pace.run));
+        assert!((pace.run - reference.run).abs() < 0.001);
+        assert_eq!(pace.drag, pace.run);
+        assert!((pace.roll + pace.run * 0.6).abs() < 0.001);
     }
+}
+
+#[test]
+fn a_reversal_brakes_the_wheels_and_a_pause_does_not_skip_a_cycle() {
+    let mut pace = Pace::REST;
+    let dt = 1. / 60.;
+    let mut prev = 0.;
+    for _ in 0..30 {
+        let before = pace.run;
+        pace.advance(2000., 2000., dt, true);
+        let step = pace.run - before;
+        assert!(step > prev && step <= dt);
+        prev = step;
+    }
+    let forward = pace.roll;
+    pace.advance(2000., -2000., dt, true);
+    assert!(pace.roll > forward);
+    for _ in 0..10 {
+        pace.advance(2000., -2000., dt, true);
+    }
+    assert!(pace.roll < forward);
+    let moving = pace;
+    pace.advance(10000., 10000., 0.25, false);
+    assert!(pace.run - moving.run < 0.045);
+    for _ in 0..60 {
+        pace.advance(0., 0., dt, false);
+    }
+    assert!(pace.rate.length() < 0.001);
+    assert_eq!(pace.roll, moving.roll);
+    assert_eq!(pace.drag, moving.drag);
 }

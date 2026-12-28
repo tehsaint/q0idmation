@@ -100,7 +100,7 @@ pub(super) fn bunny(c: &mut Canvas, p: &Pose) {
         outline,
         ..
     } = c.pal;
-    let rub = (p.m.travel * 0.42).sin() * p.press;
+    let rub = (p.m.pace.drag * TAU * 2.25).sin() * p.press;
     let angle = -0.83 + 0.15 * rub + 0.14 * p.lag.x + 0.09 * p.bounce;
     let dir = Vec2::angled(angle);
     let n = -dir.rot90();
@@ -151,7 +151,7 @@ pub(super) fn bunny(c: &mut Canvas, p: &Pose) {
     }
     if p.m.held || p.m.release < 0.35 {
         for i in 0..3 {
-            let t = (p.m.travel * 0.042 + i as f32 / 3. + p.m.release.min(0.35) * 2.).fract();
+            let t = (p.m.pace.drag * 1.5 + i as f32 / 3. + p.m.release.min(0.35) * 2.).fract();
             let pos = v(1.8 + t * 6.8, 1.63 + (i as f32 - 1.) * t * 2.);
             c.dot(pos, 0.91 - 0.51 * t, if i % 2 == 1 { fill } else { accent });
         }
@@ -160,12 +160,7 @@ pub(super) fn bunny(c: &mut Canvas, p: &Pose) {
 }
 
 pub(super) fn snail(c: &mut Canvas, p: &Pose) {
-    let Palette {
-        fill,
-        accent,
-        outline,
-        ..
-    } = c.pal;
+    let Palette { fill, accent, .. } = c.pal;
     let pace = (p.gait() * 0.6).sin() * (1. - p.doze);
     let squish = 1.23 * p.press + 0.44 * pace;
     let butt = v(14. + 1.3 * pace + 2.25 * p.lag.x, -2. - p.lag.y);
@@ -215,14 +210,5 @@ pub(super) fn snail(c: &mut Canvas, p: &Pose) {
         c.dot(tip, 2.31, accent);
         c.eye(tip, 1.83, p, v(-0.17, 0.43));
     }
-    c.hairline(
-        &curve(
-            head + v(-2., 0.36),
-            head + v(-0.2, 2.3),
-            head + v(1.46, 0.36),
-        ),
-        0.92,
-        outline,
-    );
     c.nap(shell + v(4.7, -5.7), p);
 }

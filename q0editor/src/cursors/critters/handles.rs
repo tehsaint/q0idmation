@@ -24,18 +24,11 @@ pub(super) fn octopus(c: &mut Canvas, p: &Pose) {
         5.2 - 0.68 * p.press + 0.4 * p.bounce,
         accent,
     );
-    c.eyes(centre - v(0., 0.4), 1.86, p, Vec2::ZERO);
-    c.dot(
-        centre + v(0., 2.2),
-        1.14 + p.speed * 0.45,
-        mix(accent, fill, 0.45),
-    );
-    c.spot(centre + v(0., 2.2), 0.48 + 0.3 * p.speed, c.pal.outline);
+    c.eyes(centre, 2.04, p, Vec2::ZERO);
     c.nap(v(4.7, -6.4), p);
 }
 
-/// A two-ended caterpillar. Pulling along its axis stretches the joints
-/// and sets the tiny pairs of legs along its belly running.
+/// A two-ended caterpillar. The joints stretch along the handle axis.
 pub(super) fn stretch(c: &mut Canvas, p: &Pose, kind: CursorKind) {
     let angle = match kind {
         CursorKind::ResizeV => FRAC_PI_2,
@@ -51,11 +44,6 @@ pub(super) fn stretch(c: &mut Canvas, p: &Pose, kind: CursorKind) {
         for sign in [-1., 1.] {
             let length = 12.15 + stretch - sign * along;
             let pos = v(sign * (length - 6.9), 0.);
-            let foot = pos
-                + v(
-                    (p.gait() + sign).cos() * 1.42 * (1. - p.doze),
-                    5.12 + 0.88 * (p.gait() + sign).sin() * (1. - p.doze),
-                );
             if corner {
                 // One diagonal pincer on each end.
                 let claw = pos + v(3.05 * sign, 0.);
@@ -77,7 +65,6 @@ pub(super) fn stretch(c: &mut Canvas, p: &Pose, kind: CursorKind) {
                     accent,
                 );
             } else {
-                c.line(&[pos, foot, foot + v(sign * 1.39, -0.19)], 1.21, fill);
                 c.silhouette(&head(v(length * sign, 0.), v(sign, 0.), 4.8, 4.15), fill);
             }
             c.oval(
@@ -102,8 +89,7 @@ pub(super) fn stretch(c: &mut Canvas, p: &Pose, kind: CursorKind) {
         3.4 - 0.4 * p.press,
         if corner { accent } else { fill },
     );
-    c.eyes(centre - v(0., 0.32), 1.44, p, Vec2::ZERO);
-    c.smile(centre + v(0., 1.65), 0.92, p);
+    c.eyes(centre, 1.55, p, Vec2::ZERO);
     c.nap(v(5.8, -3.8), p);
 }
 
@@ -111,7 +97,7 @@ pub(super) fn stretch(c: &mut Canvas, p: &Pose, kind: CursorKind) {
 /// snout reads as the head of a circular arrow.
 pub(super) fn dragon(c: &mut Canvas, p: &Pose) {
     let Palette { fill, accent, .. } = c.pal;
-    let rolling = p.m.travel * 0.027 + p.m.drift * 0.005;
+    let rolling = (p.m.pace.drag * 0.42 + p.m.pace.run * 0.06) * TAU;
     let turn = rolling + 0.22 * p.wag(4.2) - 0.95 * (1. - ease_out(p.m.enter / 0.42));
     c.with(Xf::rotate(turn), |c| {
         let r = 7.65 + 0.42 * p.breathe() - 0.64 * p.press;
@@ -161,15 +147,6 @@ pub(super) fn dragon(c: &mut Canvas, p: &Pose) {
         }
         c.eye(face + v(0.9, -0.32), 2.05, p, v(0.55, 0.38));
         c.spot(face + v(5.2, -0.32), 0.54, c.eye_colours().1);
-        c.hairline(
-            &curve(
-                face + v(2.2, 1.7),
-                face + v(3.35, 2.45),
-                face + v(5.1, 1.64),
-            ),
-            0.79,
-            c.eye_colours().1,
-        );
     });
     c.nap(v(7., -7.5), p);
 }
@@ -222,22 +199,17 @@ pub(super) fn shoal(c: &mut Canvas, p: &Pose, vertical: bool) {
     c.nap(if vertical { v(6., -6.) } else { v(9., -5.) }, p);
 }
 
-/// Little roller skates spin with actual distance, including across wraps.
+/// The wheels keep rolling in the drag direction even across screen wraps.
 pub(super) fn skater(c: &mut Canvas, p: &Pose) {
-    let Palette {
-        fill,
-        accent,
-        outline,
-        ..
-    } = c.pal;
+    let Palette { fill, accent, .. } = c.pal;
     let run = -p.lag.x;
     let at = v(run * 0.65, -0.9 + p.breathe() * 0.7 + p.press * 0.8);
     for s in [-1., 1.] {
-        let step = (p.m.sweep * 0.21 + s).sin() * p.speed;
+        let step = (p.m.pace.roll * TAU * 1.6 + s).sin() * p.speed;
         let foot = v(3.3 * s + step, 4.1 + p.breathe() * 0.24);
         c.dot(foot, 1.84, fill);
         c.hairline(
-            &[foot, foot + Vec2::angled(p.m.sweep * 0.25) * 1.4],
+            &[foot, foot + Vec2::angled(p.m.pace.roll * TAU * 2.) * 1.4],
             1.,
             accent,
         );
@@ -257,6 +229,5 @@ pub(super) fn skater(c: &mut Canvas, p: &Pose) {
         fill,
     );
     c.eyes(at + v(run * 1.4, 0.), 1.94, p, v(run, 0.));
-    c.hairline(&[at + v(-1., 2.52), at + v(1., 2.52)], 0.96, outline);
     c.nap(at + v(4.4, -5.7), p);
 }
