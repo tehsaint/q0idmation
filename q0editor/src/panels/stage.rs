@@ -2,11 +2,15 @@ use egui::{
     pos2, vec2, Align2, Color32, FontId, Key, PointerButton, Rect, Sense, Shape, Stroke, Ui,
 };
 
+use q0s_format::transform::Affine;
+
 use crate::app::{Action, EditorApp};
 use crate::render::{
     centered_target_transform, render_target_preview_with_revision, StageRenderPass, StageView,
 };
 use crate::state::{LibraryDragPayload, LibraryItem};
+
+mod camera;
 
 pub const ZOOM_MIN: f32 = 0.05;
 pub const ZOOM_MAX: f32 = 32.0;
@@ -86,6 +90,11 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 
 pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     let stage_started = std::time::Instant::now();
+    // A removed camera has no row on which to turn off its view. Restore
+    // the scene navigation in every pane, including after undo and redo.
+    if app.session.viewport.through_camera() && !app.state.project.camera_on(camera::scene(app).0) {
+        app.session.viewport.toggle_camera_view();
+    }
     let readout = (!crate::touch::ENABLED).then(|| {
         let row = ui.horizontal(|ui| {
             breadcrumbs(app, ui);
@@ -163,9 +172,14 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
 
     // Auto-fit base scale; user zoom is a multiplier on top of that, so zoom=1
     // always means "fits the canvas no matter the canvas size".
-    let fit_scale = (canvas_rect.width() * 0.9 / stage_w)
-        .min(canvas_rect.height() * 0.9 / stage_h)
-        .max(ZOOM_MIN);
+    let fit_scale = (canvas_rect.width() * 0.9 / stage_w).min(canvas_rect.height() * 0.9 / stage_h);
+    let fit_scale = if app.session.viewport.through_camera() && app.session.tools3d.orbit.is_none()
+    {
+        // Even a high resolution shot must fit a small pane at 100%.
+        fit_scale
+    } else {
+        fit_scale.max(ZOOM_MIN)
+    };
 
     // The free 3D view has its own way of coming closer and sliding.
     if interactive && app.session.tools3d.orbit.is_none() {
@@ -186,15 +200,46 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
         let pan = app.session.viewport.pan;
         (app.session.viewport.zoom, vec2(pan.x, pan.y))
     };
-    let scale = (fit_scale * zoom).clamp(ZOOM_MIN, fit_scale * ZOOM_MAX);
-    let scaled = vec2(stage_w * scale, stage_h * scale);
-    let center = canvas_rect.center() + pan;
-    let stage_rect = Rect::from_min_size(
-        pos2(center.x - scaled.x * 0.5, center.y - scaled.y * 0.5),
-        scaled,
-    );
-
+    let scale = view_scale(app, fit_scale, zoom);
+    let stage_size = vec2(stage_w, stage_h);
     let free_view = crate::tools3d::free_view(app);
+    let editing_text = app.session.text_editor.is_some() || app.session.text_canvas_click_consumed;
+    let library_payload = response.dnd_hover_payload::<LibraryDragPayload>();
+    let library_drag_active = library_payload.is_some();
+    let ctx = ui.ctx().clone();
+    let camera_editing = free_view.is_none() && app.camera_track_is_selected();
+    let camera_id = ui.make_persistent_id((
+        "camera_view",
+        app.active_project_tab_id(),
+        app.session.current_q0rg_id,
+    ));
+    // Editor navigation moves the entire sheet, including the camera frame.
+    // Only artwork passes through the animated camera before reaching it.
+    let stage_rect = Rect::from_center_size(canvas_rect.center() + pan, stage_size * scale);
+    let make_view = |app: &EditorApp| {
+        let projection = camera::projection(app);
+        let mut view = StageView {
+            origin: stage_rect.min,
+            scale,
+            stage_rect,
+            edit_transform: projection.unwrap_or(Affine::IDENTITY),
+        };
+        if let Some(context) = app.session.edit_in_place.last() {
+            view.edit_transform = Affine::compose(view.edit_transform, context.child_to_stage);
+        }
+        (view, projection)
+    };
+    let (mut view, mut projection) = make_view(app);
+    if interactive && camera_editing && !library_drag_active && !editing_text {
+        let was_dragging = app.session.camera_stage_drag.is_some();
+        handle_camera_stage_input(app, &response, &view, &ctx);
+        // Include the last delta on release in this very paint.
+        if projection.is_some() && (was_dragging || app.session.camera_stage_drag.is_some()) {
+            (view, projection) = make_view(app);
+        }
+    } else if interactive {
+        app.session.camera_stage_drag = None;
+    }
     let _free_view = q0glblend::FreeViewGuard::set(free_view);
     if free_view.is_none() {
         let stage_style = app.settings.theme.stage_style;
@@ -210,7 +255,10 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
         );
 
         if let Some(space) = readout {
-            let pointer = response.hover_pos().map(|p| (p - stage_rect.min) / scale);
+            let pointer = response.hover_pos().map(|p| {
+                let point = view.screen_to_stage(p);
+                vec2(point.x, point.y)
+            });
             paint_stage_readout(ui, space, app, pointer);
         }
 
@@ -413,17 +461,6 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
         }
     }
 
-    let view = StageView {
-        origin: stage_rect.min,
-        scale,
-        stage_rect,
-        edit_transform: app
-            .session
-            .edit_in_place
-            .last()
-            .map(|context| context.child_to_stage)
-            .unwrap_or(q0s_format::transform::Affine::IDENTITY),
-    };
     app.textures.editing_mask_q0rg_id = Some(app.session.current_q0rg_id);
     let hidden_mask_art_layers = app
         .state
@@ -457,20 +494,15 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     // Resolve interaction before painting the project. egui is immediate-mode:
     // if tools mutate the model after `render_stage`, artwork is one UI frame
     // behind its selection handles. Input-first keeps both on the same state.
-    let editing_text = app.session.text_editor.is_some() || app.session.text_canvas_click_consumed;
-    let library_payload = response.dnd_hover_payload::<LibraryDragPayload>();
-    let library_drag_active = library_payload.is_some();
-    let ctx = ui.ctx().clone();
     if library_payload.as_deref().is_some_and(|payload| {
         !crate::panels::library::library_drag_item_is_audio_only(app, *payload)
     }) {
         crate::cursors::request(&ctx, crate::cursors::CursorKind::LibraryDrop);
     }
-    let camera_editing = app.camera_track_is_selected();
-    if interactive && camera_editing && !library_drag_active && !editing_text {
-        handle_camera_stage_input(app, &response, &view, &ctx);
-    }
-    if free_view.is_none() && app.state.project.camera_on(app.session.current_q0rg_id) {
+    if projection.is_none()
+        && free_view.is_none()
+        && app.state.project.camera_on(app.session.current_q0rg_id)
+    {
         draw_camera_background_outside_stage(
             app,
             &painter,
@@ -479,6 +511,8 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
             app.session.current_frame,
         );
     }
+    let input_scene = (app.session.current_q0rg_id, app.session.current_frame);
+    let input_revision = app.state.revision();
     if interactive && !library_drag_active && !editing_text && !camera_editing {
         let tools_started = std::time::Instant::now();
         if app.session.tools3d.active() {
@@ -497,6 +531,12 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     // identity only after interaction has finished for this frame.
     let q0rg_id = app.session.current_q0rg_id;
     let frame = app.session.current_frame;
+    // The object just moved may also be carrying the camera.
+    if input_scene != (q0rg_id, frame)
+        || (projection.is_some() && input_revision != app.state.revision())
+    {
+        (view, projection) = make_view(app);
+    }
     let timeline = app
         .state
         .project
@@ -589,10 +629,14 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
             .unwrap_or(&app.state.project),
         &mut app.textures,
         Some(render_revision),
-    );
+    )
+    .through_timeline_camera(projection.is_some());
     if let Some(context) = app.session.edit_in_place.last().copied() {
         let parent_view = StageView {
-            edit_transform: context.parent_to_stage,
+            edit_transform: Affine::compose(
+                projection.unwrap_or(Affine::IDENTITY),
+                context.parent_to_stage,
+            ),
             ..view
         };
         render_pass.render_tinted_excluding_placement(
@@ -722,8 +766,8 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     app.perf.set_scene_context(crate::perf::ScenePerfContext {
         zoom: app.session.viewport.zoom,
         view_scale: view.effective_scale(),
-        pan_x: app.session.viewport.pan.x,
-        pan_y: app.session.viewport.pan.y,
+        pan_x: pan.x,
+        pan_y: pan.y,
         pointer_over_stage: response.hovered(),
         cursor_stage: response.hover_pos().map(|position| {
             let stage = view.screen_to_stage(position);
@@ -776,8 +820,15 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     app.perf
         .record(crate::perf::PerfSpan::SceneRender, scene_elapsed);
 
-    if app.state.project.camera_on(q0rg_id) && free_view.is_none() {
-        draw_camera_overlay(app, &painter, &view, frame);
+    if (projection.is_some() || app.state.project.camera_on(q0rg_id)) && free_view.is_none() {
+        camera::overlay(
+            app,
+            &painter,
+            &view,
+            frame,
+            camera_id,
+            (interactive && !library_drag_active && !editing_text).then_some(&response),
+        );
     }
     if free_view.is_none()
         && app.settings.theme.stage_style == crate::settings::StageStyle::BroadcastSafe
@@ -1062,11 +1113,20 @@ fn handle_camera_stage_input(
     }
     let frame = app.session.current_frame;
     let corners = camera_viewport_corners(app, view, frame);
+    if app
+        .session
+        .camera_stage_drag
+        .is_some_and(|drag| drag.scene != app.session.current_q0rg_id || drag.frame != frame)
+    {
+        app.session.camera_stage_drag = None;
+    }
     if app.session.camera_stage_drag.is_none() {
         if let Some(hover) = response.hover_pos() {
             ctx.set_cursor_icon(match camera_drag_mode(&corners, hover) {
                 crate::state::CameraDragMode::Move => egui::CursorIcon::Grab,
-                crate::state::CameraDragMode::Zoom => egui::CursorIcon::ResizeNwSe,
+                crate::state::CameraDragMode::Zoom => {
+                    camera::zoom_cursor(&corners, camera::nearest(&corners, hover))
+                }
                 crate::state::CameraDragMode::Rotate => egui::CursorIcon::Alias,
             });
         }
@@ -1078,17 +1138,23 @@ fn handle_camera_stage_input(
         if let Some(press) = press {
             let scene = app.session.current_q0rg_id;
             let state = app.state.project.camera_state_in(scene, frame);
-            // Zoom and turn round where the camera is shown, parent and all.
-            let shown = app.state.project.camera_world_state_in(scene, frame);
-            let center =
-                view.stage_to_screen(q0s_format::v2::Vec2::new(shown.center_x, shown.center_y));
+            let center = corners[0].lerp(corners[2], 0.5);
+            let Some(mut delta_to_world) = view.screen_transform().inverse() else {
+                return;
+            };
+            delta_to_world.tx = 0.0;
+            delta_to_world.ty = 0.0;
             app.history
                 .snapshot_with_session(&app.state.project, &app.session);
             app.camera_mut().insert_key(frame, state);
             app.state.mark_dirty();
             app.session.camera_stage_drag = Some(crate::state::CameraStageDrag {
+                scene,
+                frame,
                 mode: camera_drag_mode(&corners, press),
+                corner: camera::nearest(&corners, press),
                 start: state,
+                delta_to_world,
                 press: (press.x, press.y),
                 center: (center.x, center.y),
             });
@@ -1097,10 +1163,14 @@ fn handle_camera_stage_input(
     let Some(drag) = app.session.camera_stage_drag else {
         return;
     };
-    if !response.dragged_by(PointerButton::Primary) {
-        if !ctx.input(|input| input.pointer.primary_down()) {
-            app.session.camera_stage_drag = None;
-        }
+    // The release event can carry a final pointer position that hasn't
+    // appeared in a drag event, especially at low refresh rates.
+    if !ctx.input(|input| input.pointer.primary_down()) {
+        app.session.camera_stage_drag = None;
+    }
+    if !response.dragged_by(PointerButton::Primary)
+        && !response.drag_stopped_by(PointerButton::Primary)
+    {
         return;
     }
     let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else {
@@ -1109,29 +1179,48 @@ fn handle_camera_stage_input(
     let press = pos2(drag.press.0, drag.press.1);
     let center = pos2(drag.center.0, drag.center.1);
     let mut state = drag.start;
+    // In the viewfinder the user grabs the world. In scene view they grab
+    // the camera frame. Keep the grabbed object under the pointer in both.
+    let through = app.session.viewport.through_camera();
     match drag.mode {
         crate::state::CameraDragMode::Move => {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            let from = view.screen_to_stage(press);
-            let to = view.screen_to_stage(pointer);
-            state.center_x += to.x - from.x;
-            state.center_y += to.y - from.y;
+            let d = if through {
+                press - pointer
+            } else {
+                pointer - press
+            };
+            let delta = drag
+                .delta_to_world
+                .apply(q0s_format::v2::Vec2::new(d.x, d.y));
+            state.center_x += delta.x;
+            state.center_y += delta.y;
         }
         crate::state::CameraDragMode::Zoom => {
-            ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+            ctx.set_cursor_icon(camera::zoom_cursor(&corners, drag.corner));
             let before = press.distance(center).max(1.0);
             let now = pointer.distance(center).max(1.0);
-            state.zoom = (drag.start.zoom * before / now).clamp(0.02, 64.0);
+            let factor = if through { now / before } else { before / now };
+            state.zoom = (drag.start.zoom * factor).clamp(0.02, 64.0);
         }
         crate::state::CameraDragMode::Rotate => {
             ctx.set_cursor_icon(egui::CursorIcon::Alias);
             let angle = |point: egui::Pos2| (point.y - center.y).atan2(point.x - center.x);
-            let mut turn = angle(pointer) - angle(press);
+            // Unwrap atan2 against the current key, so the angle readout
+            // doesn't jump by 360° on the left of the frame.
+            let prev = app
+                .state
+                .project
+                .camera_state_in(drag.scene, frame)
+                .rotation;
+            let delta = angle(pointer) - angle(press);
+            let raw = drag.start.rotation + if through { -delta } else { delta };
+            let tau = std::f32::consts::TAU;
+            state.rotation = raw + ((prev - raw) / tau).round() * tau;
             if ctx.input(|input| input.modifiers.shift) {
                 let step = std::f32::consts::PI / 12.0;
-                turn = ((drag.start.rotation + turn) / step).round() * step - drag.start.rotation;
+                state.rotation = (state.rotation / step).round() * step;
             }
-            state.rotation = drag.start.rotation + turn;
         }
     }
     if !(state.center_x.is_finite()
@@ -1142,14 +1231,14 @@ fn handle_camera_stage_input(
         return;
     }
     if let Some(key) = app
-        .state
-        .project
-        .runtime
-        .camera
+        .camera_mut()
         .keys
         .iter_mut()
         .find(|key| key.frame == frame)
     {
+        if key.state == state {
+            return;
+        }
         key.state = state;
         app.state.mark_dirty();
         app.session.status = match drag.mode {
@@ -1165,46 +1254,6 @@ fn handle_camera_stage_input(
                 frame + 1
             ),
         };
-    }
-}
-
-fn draw_camera_overlay(app: &EditorApp, painter: &egui::Painter, view: &StageView, frame: u32) {
-    let state = app
-        .state
-        .project
-        .camera_world_state_in(app.session.current_q0rg_id, frame);
-    let corners = camera_viewport_corners(app, view, frame);
-    let selected = app.session.camera_track_selected;
-    let color = if selected {
-        app.settings.theme.accent.to_color32()
-    } else {
-        app.settings.theme.accent.to_color32().gamma_multiply(0.65)
-    };
-    let stroke = Stroke::new(if selected { 2.0_f32 } else { 1.25_f32 }, color);
-    for index in 0..4 {
-        painter.line_segment([corners[index], corners[(index + 1) % 4]], stroke);
-    }
-    if selected {
-        for corner in corners {
-            painter.rect_filled(Rect::from_center_size(corner, vec2(7.0, 7.0)), 1.0, color);
-        }
-        let center =
-            view.stage_to_screen(q0s_format::v2::Vec2::new(state.center_x, state.center_y));
-        painter.circle_stroke(center, 5.0, Stroke::new(1.5_f32, color));
-        painter.line_segment(
-            [
-                pos2(center.x - 8.0, center.y),
-                pos2(center.x + 8.0, center.y),
-            ],
-            Stroke::new(1.0_f32, color),
-        );
-        painter.line_segment(
-            [
-                pos2(center.x, center.y - 8.0),
-                pos2(center.x, center.y + 8.0),
-            ],
-            Stroke::new(1.0_f32, color),
-        );
     }
 }
 
@@ -1258,6 +1307,15 @@ fn draw_camera_background_outside_stage(
 }
 
 fn camera_viewport_corners(app: &EditorApp, view: &StageView, frame: u32) -> [egui::Pos2; 4] {
+    if app.session.viewport.through_camera() {
+        let r = view.stage_rect;
+        return [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+        ];
+    }
     let state = app
         .state
         .project
@@ -1530,6 +1588,14 @@ fn hand_mode_requested(
     current_tool == crate::state::Tool::Hand || (!typing && !drawing && space_down)
 }
 
+fn view_scale(app: &EditorApp, fit: f32, zoom: f32) -> f32 {
+    if app.session.viewport.through_camera() {
+        fit * zoom.clamp(ZOOM_MIN, ZOOM_MAX)
+    } else {
+        (fit * zoom).clamp(ZOOM_MIN, fit * ZOOM_MAX)
+    }
+}
+
 /// Apply a zoom delta keeping `cursor` (in screen px) anchored to the same
 /// stage point — i.e. Photoshop/Flash-style zoom-to-cursor.
 pub fn zoom_around(
@@ -1539,37 +1605,20 @@ pub fn zoom_around(
     fit_scale: f32,
     log_factor: f32,
 ) {
-    let stage_w = app.state.project.meta.stage_width as f32;
-    let stage_h = app.state.project.meta.stage_height as f32;
     app.session.viewport.glide = None;
-
     let old_zoom = app.session.viewport.zoom;
-    let scale_old = (fit_scale * old_zoom).clamp(ZOOM_MIN, fit_scale * ZOOM_MAX);
-    let center_old =
-        canvas_rect.center() + vec2(app.session.viewport.pan.x, app.session.viewport.pan.y);
-    let origin_old = pos2(
-        center_old.x - stage_w * scale_old * 0.5,
-        center_old.y - stage_h * scale_old * 0.5,
-    );
-    // Stage point under cursor at the old zoom
-    let stage_x = (cursor.x - origin_old.x) / scale_old;
-    let stage_y = (cursor.y - origin_old.y) / scale_old;
-
-    let new_zoom = (old_zoom * (log_factor.exp())).clamp(0.05, ZOOM_MAX);
+    let new_zoom = (old_zoom * log_factor.exp()).clamp(ZOOM_MIN, ZOOM_MAX);
     if (new_zoom - old_zoom).abs() < f32::EPSILON {
         return;
     }
+    // Scale the vector from the pointer to the current view centre. This
+    // keeps the same world point under the pointer at any camera angle.
+    let ratio = view_scale(app, fit_scale, new_zoom) / view_scale(app, fit_scale, old_zoom);
+    let anchor = cursor - canvas_rect.center();
+    let pan = &mut app.session.viewport.pan;
+    pan.x = anchor.x + (pan.x - anchor.x) * ratio;
+    pan.y = anchor.y + (pan.y - anchor.y) * ratio;
     app.session.viewport.zoom = new_zoom;
-
-    // Solve for pan such that the same stage point lands under the same cursor.
-    // origin_new = canvas.center + pan_new - half_stage_screen_new
-    // cursor.x = origin_new.x + stage_x * scale_new
-    // → pan_new.x = cursor.x - stage_x*scale_new - canvas.center.x + half_w*scale_new
-    let scale_new = (fit_scale * new_zoom).clamp(ZOOM_MIN, fit_scale * ZOOM_MAX);
-    app.session.viewport.pan.x =
-        cursor.x - stage_x * scale_new - canvas_rect.center().x + stage_w * scale_new * 0.5;
-    app.session.viewport.pan.y =
-        cursor.y - stage_y * scale_new - canvas_rect.center().y + stage_h * scale_new * 0.5;
     app.session.status = format!("zoom {:.0}%", new_zoom * 100.0);
 }
 
@@ -1641,13 +1690,20 @@ pub(crate) fn breadcrumbs(app: &mut EditorApp, ui: &mut Ui) {
 
 /// Fit-to-window and the current zoom, laid out right to left.
 pub(crate) fn zoom_controls(app: &mut EditorApp, ui: &mut Ui) {
+    let view = &app.session.viewport;
+    let camera = view.through_camera() && app.session.tools3d.orbit.is_none();
+    let inspecting = camera && (view.zoom != 1.0 || view.pan != Default::default());
+    let hint = if camera {
+        "Fit the camera frame to the window"
+    } else {
+        "Fit stage to window"
+    };
     if crate::ui::icon_button(
         ui,
         crate::ui::Icon::Fit,
-        &app.settings.hotkeys.hint(
-            crate::hotkeys::ShortcutCommand::ZoomReset,
-            "Fit stage to window",
-        ),
+        &app.settings
+            .hotkeys
+            .hint(crate::hotkeys::ShortcutCommand::ZoomReset, hint),
     )
     .clicked()
     {
@@ -1655,7 +1711,11 @@ pub(crate) fn zoom_controls(app: &mut EditorApp, ui: &mut Ui) {
     }
     ui.label(
         egui::RichText::new(format!("{:.0}%", app.session.viewport.zoom * 100.0,))
-            .color(app.settings.theme.text_dim.to_color32())
+            .color(if inspecting {
+                app.settings.theme.accent.to_color32()
+            } else {
+                app.settings.theme.text_dim.to_color32()
+            })
             .small(),
     )
     .on_hover_text(format!(

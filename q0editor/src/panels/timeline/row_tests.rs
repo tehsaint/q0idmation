@@ -272,3 +272,36 @@ fn context_menu_rename_can_be_cleared_without_an_empty_name_or_undo() {
     assert_eq!(app.state.project.q0rgs[0].layers[0].name, "лунный свет 🌙");
     assert_eq!(app.history.snapshot_revision(), snapshots);
 }
+
+#[test]
+fn camera_center_button_only_changes_the_view() {
+    for parenting in [false, true] {
+        let (mut app, ctx, _) = setup(LayerKind::Normal);
+        app.camera_mut().enabled = true;
+        app.settings.timeline_parenting_view = parenting;
+        app.settings.timeline_layer_width = 112;
+        app.settings.timeline_row_height = 16.0;
+        let before = app.state.project.clone();
+        let history = app.history.snapshot_revision();
+        let selection = app.session.timeline_layer_selection.clone();
+        pass(&mut app, &ctx, vec![]);
+        let body = ctx
+            .data(|d| d.get_temp::<Rect>(body_frames_id(app.session.current_q0rg_id)))
+            .unwrap();
+        let point = pos2(body.left() - 16.0, body.top() + 8.0);
+        for on in [true, false] {
+            for down in [true, false] {
+                pass(
+                    &mut app,
+                    &ctx,
+                    vec![Event::PointerMoved(point), pointer(point, down)],
+                );
+            }
+            assert_eq!(app.session.viewport.through_camera(), on);
+            assert_eq!(app.session.timeline_layer_selection, selection);
+            assert!(!app.camera_track_is_selected());
+            assert_eq!(app.state.project, before);
+            assert_eq!(app.history.snapshot_revision(), history);
+        }
+    }
+}

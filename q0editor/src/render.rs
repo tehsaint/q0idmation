@@ -45,7 +45,7 @@ const SHAPE_TWEEN_CACHE_FRAMES_PER_SPAN: usize = 512;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StageView {
-    /// Top-left corner of the stage rectangle in screen pixels.
+    /// Screen position of the document origin after editor pan and zoom.
     pub origin: Pos2,
     /// pixels-per-stage-unit; same on x and y (square pixels).
     pub scale: f32,
@@ -53,9 +53,8 @@ pub struct StageView {
     /// the painter's canvas, so moving a camera or drawing past the paper does
     /// not crop vectors, gradients, masks or lighting.
     pub stage_rect: Rect,
-    /// Maps the active symbol's local stage coordinates into the document stage.
-    /// Identity for ordinary editing; set to the selected instance chain for
-    /// Edit In Place.
+    /// Maps local coordinates to the document, including the instance chain
+    /// for Edit In Place and the timeline camera when looking through it.
     pub edit_transform: Affine,
 }
 
@@ -1175,6 +1174,7 @@ struct MaskFrameKey {
     mask_visibility_revision: u64,
     layer_filter_hash: u64,
     lighting: bool,
+    timeline_camera_applied: bool,
 }
 
 #[derive(Clone)]
@@ -1188,7 +1188,7 @@ struct CachedMaskFrame {
     edit_transform: Affine,
     revision: Option<(u64, u64)>,
     /// What else must match for the picture to stand in for another frame.
-    compat: (u16, Option<u16>, u64, u64, bool),
+    compat: (u16, Option<u16>, u64, u64, bool, bool),
 }
 
 /// Everything a masked frame is drawn with, owned, so the drawing can run on
@@ -7049,6 +7049,7 @@ impl<'a> StageRenderPass<'a> {
                     mask_visibility_revision: textures.mask_visibility_revision,
                     layer_filter_hash,
                     lighting,
+                    timeline_camera_applied: self.timeline_camera_applied,
                 };
                 let usable = |textures: &TextureCache| {
                     textures
@@ -7077,7 +7078,8 @@ impl<'a> StageRenderPass<'a> {
                             paper.max,
                             pos2(paper.min.x, paper.max.y),
                         ]);
-                        if self.project.camera_on(q0rg_id) {
+                        // In camera view the paper already covers the shot.
+                        if !self.timeline_camera_applied && self.project.camera_on(q0rg_id) {
                             if let Some(camera_to_world) =
                                 self.project.camera_affine_in(q0rg_id, frame).inverse()
                             {
@@ -7128,6 +7130,14 @@ impl<'a> StageRenderPass<'a> {
                             .collect(),
                     };
                     let scale = view.scale.max(1.0e-6);
+                    let compat = (
+                        q0rg_id,
+                        textures.editing_mask_q0rg_id,
+                        textures.mask_visibility_revision,
+                        layer_filter_hash,
+                        lighting,
+                        self.timeline_camera_applied,
+                    );
                     let picture = |texture: TextureHandle| CachedMaskFrame {
                         texture,
                         stage_origin: view.origin,
@@ -7144,13 +7154,7 @@ impl<'a> StageRenderPass<'a> {
                         ),
                         edit_transform: view.edit_transform,
                         revision: self.revision,
-                        compat: (
-                            q0rg_id,
-                            textures.editing_mask_q0rg_id,
-                            textures.mask_visibility_revision,
-                            layer_filter_hash,
-                            lighting,
-                        ),
+                        compat,
                     };
                     let upload = |ctx: &Context, rgba: &[u8], w: u32, h: u32| {
                         ctx.load_texture(
@@ -7207,14 +7211,7 @@ impl<'a> StageRenderPass<'a> {
                                 }
                             }
                             let stale = textures.mask_stale.get(&q0rg_id).filter(|stale| {
-                                stale.compat
-                                    == (
-                                        q0rg_id,
-                                        textures.editing_mask_q0rg_id,
-                                        textures.mask_visibility_revision,
-                                        layer_filter_hash,
-                                        lighting,
-                                    )
+                                stale.compat == compat
                                     && stale.edit_transform == view.edit_transform
                                     && stale.revision == self.revision
                                     && (!layered_fx

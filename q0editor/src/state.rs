@@ -92,8 +92,13 @@ pub enum CameraDragMode {
 /// A drag on the camera frame, from the state it started at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraStageDrag {
+    pub scene: u16,
+    pub frame: u32,
     pub mode: CameraDragMode,
+    pub corner: usize,
     pub start: q0s_format::v2::CameraState,
+    /// Screen displacement to world displacement at the start of the drag.
+    pub delta_to_world: Affine,
     /// Where it was pressed and the frame's middle then, on screen.
     pub press: (f32, f32),
     pub center: (f32, f32),
@@ -979,6 +984,9 @@ impl Default for OnionSettings {
 /// centre.  `panning` flips on while the user holds middle mouse to drag.
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
+    /// While viewing through the camera, preserve the scene view for this pane.
+    /// The active zoom and pan are then for inspecting the shot.
+    scene_view: Option<(f32, Vec2)>,
     pub zoom: f32,
     pub pan: Vec2,
     pub panning: bool,
@@ -1006,12 +1014,28 @@ pub struct TouchGesture {
 impl Viewport {
     pub fn identity() -> Self {
         Self {
+            scene_view: None,
             zoom: 1.0,
             pan: Vec2::new(0.0, 0.0),
             panning: false,
             hand_active: false,
             touch: TouchGesture::default(),
             glide: None,
+        }
+    }
+
+    pub fn through_camera(&self) -> bool {
+        self.scene_view.is_some()
+    }
+
+    pub fn toggle_camera_view(&mut self) {
+        self.glide = None;
+        if let Some(scene) = self.scene_view.take() {
+            (self.zoom, self.pan) = scene;
+        } else {
+            self.scene_view = Some((self.zoom, self.pan));
+            self.zoom = 1.0;
+            self.pan = Vec2::new(0.0, 0.0);
         }
     }
 

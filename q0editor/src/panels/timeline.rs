@@ -1423,9 +1423,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     &painter,
                     playhead,
                 );
-                // The camera's parenting square, where a layer's would be.
                 let label_rect =
                     Rect::from_min_size(pos2(rect.min.x, row_y), vec2(label_width, row_h()));
+                camera_center_button(app, ui, &label_painter, label_rect);
+                // The camera's parenting square, where a layer's would be.
                 let controls_left = label_rect.right() - 58.0;
                 let column = Rect::from_min_max(
                     pos2(
@@ -4105,6 +4106,80 @@ fn rig_timeline_context_menu(app: &mut EditorApp, ui: &mut Ui) {
         egui::RichText::new("drag a diamond to move the rig key")
             .small()
             .italics(),
+    );
+}
+
+/// A view option, independent of the track's selection, keys and parenting.
+fn camera_center_button(app: &mut EditorApp, ui: &mut Ui, painter: &egui::Painter, row: Rect) {
+    let center = row.right_center() - vec2(16.0, 0.0);
+    let rect = Rect::from_center_size(center, vec2(28.0, row.height()));
+    let id = ui.make_persistent_id((
+        "center_camera",
+        app.active_project_tab_id(),
+        app.session.current_q0rg_id,
+    ));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        app.session.viewport.toggle_camera_view();
+        ui.ctx().request_repaint();
+    }
+    let on = app.session.viewport.through_camera();
+    let active = look::fade(ui.ctx(), id.with("on"), on, 0.16);
+    let hover = look::fade(ui.ctx(), id.with("hover"), response.hovered(), 0.10);
+    let press = look::fade(
+        ui.ctx(),
+        id.with("press"),
+        response.is_pointer_button_down_on(),
+        0.07,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, on, "View through camera")
+    });
+    response.on_hover_text(if on {
+        "Return to the previous scene view"
+    } else {
+        "View through camera. Pan and zoom the canvas to move the frame with the artwork."
+    });
+    let accent = app.settings.theme.accent.to_color32();
+    let text = app.settings.theme.text.to_color32();
+    let contrast = if egui::Rgba::from(accent).intensity() > 0.22 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let ink = look::mix(text, contrast, active).gamma_multiply(0.74 + 0.26 * hover.max(active));
+    let chip = Rect::from_center_size(center, vec2(24.0, (row.height() - 3.0).min(21.0)));
+    painter.rect_filled(
+        chip,
+        5.0,
+        accent.gamma_multiply(0.90 * active + 0.10 * hover),
+    );
+    painter.rect_stroke(
+        chip,
+        5.0,
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.52 * active)),
+    );
+    let radius = (chip.height() * 0.39).min(6.5) + hover * 0.5 - press - active;
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            let elbow = center + vec2(x, y) * radius;
+            painter.add(egui::Shape::line(
+                vec![
+                    elbow - vec2(x * radius * 0.55, 0.0),
+                    elbow,
+                    elbow - vec2(0.0, y * radius * 0.55),
+                ],
+                Stroke::new(1.35_f32, ink),
+            ));
+        }
+    }
+    painter.circle(
+        center,
+        1.6 + 0.55 * active,
+        ink.gamma_multiply(active),
+        Stroke::new(1.25_f32, ink),
     );
 }
 

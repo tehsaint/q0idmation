@@ -203,11 +203,21 @@ pub(crate) fn stage_view3d(app: &EditorApp, view: &StageView) -> View3d {
         app.session.current_frame,
         |_| None,
     );
+    let mut to_output = view.screen_transform();
     if let Some(free) = free_view(app) {
         look.camera = free.camera;
         look.orthographic = free.orthographic;
+    } else if app.session.viewport.through_camera() {
+        // Match Stage3d's perspective projection for picking and gizmos at
+        // every depth. The flat camera transform is already in the view.
+        let remove_flat = look.apply_timeline_camera(
+            project,
+            app.session.current_q0rg_id,
+            app.session.current_frame,
+        );
+        to_output = Affine::compose(to_output, remove_flat);
     }
-    look.view(project, view.screen_transform(), [1, 1])
+    look.view(project, to_output, [1, 1])
 }
 
 fn to_screen(view3d: &View3d, at: V3) -> Option<Pos2> {
