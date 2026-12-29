@@ -1,4 +1,5 @@
 mod drag;
+mod rename;
 use drag::draw_library_drag_preview;
 pub(crate) use drag::preview_position;
 
@@ -14,8 +15,10 @@ use q0s_format::v2::{Asset, Placement, ProjectV2, Rgba, Target, Transform2D, Twe
 
 use crate::app::{Action, EditorApp, LibrarySelection, LibrarySource, ProjectLibrarySummary};
 use crate::render::{active_placements_at, placement_bbox, StageView};
-use crate::state::{LibraryDragPayload, LibraryItem, LibraryRename, Selection};
-use crate::ui::FitToScreen;
+use crate::state::{LibraryDragPayload, LibraryItem, LibraryNameTarget, LibraryRename, Selection};
+use crate::ui::name_edit::Finish;
+pub(crate) use rename::asset_default_name;
+use rename::can_rename_item;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LibraryKey {
@@ -817,11 +820,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 } else {
                     Some(selected_folder.clone())
                 };
-                app.library_folder_draft = Some(crate::app::LibraryFolderDraft {
-                    parent,
-                    rename_path: None,
-                    name: String::new(),
-                });
+                rename::begin(app, ui.ctx(), LibraryNameTarget::NewFolder(parent));
             }
             let rename_selected = can_manage_folders
                 && !selected_folder.is_empty()
@@ -830,17 +829,11 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             if icon_button_enabled(ui, rename_selected, Icon::Rename, "Rename selected folder")
                 .clicked()
             {
-                let current_name = selected_folder
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&selected_folder);
-                app.library_folder_draft = Some(crate::app::LibraryFolderDraft {
-                    parent: selected_folder
-                        .rsplit_once('/')
-                        .map(|(parent, _)| parent.to_string()),
-                    rename_path: Some(selected_folder.clone()),
-                    name: current_name.to_string(),
-                });
+                rename::begin(
+                    app,
+                    ui.ctx(),
+                    LibraryNameTarget::Folder(selected_folder.clone()),
+                );
             }
             if icon_button_enabled(
                 ui,
@@ -854,54 +847,6 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 app.library_folder_filter.clear();
             }
         });
-    }
-    if let Some(draft) = app.library_folder_draft.as_mut() {
-        let mut submit = false;
-        let mut cancel = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(if draft.rename_path.is_some() {
-                "Rename folder"
-            } else {
-                "New folder"
-            });
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut draft.name)
-                    .hint_text("folder name")
-                    .desired_width(125.0),
-            );
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                submit = true;
-            }
-            if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                cancel = true;
-            }
-            let valid = !draft.name.trim().is_empty() && !draft.name.contains(['/', '\\']);
-            if icon_button_enabled(ui, valid, Icon::Check, "Save folder name").clicked() {
-                submit = true;
-            }
-            if icon_button(ui, Icon::Close, "Cancel folder name").clicked() {
-                cancel = true;
-            }
-        });
-        if submit {
-            let name = draft.name.trim().to_string();
-            if !name.is_empty() && !name.contains('/') && !name.contains('\\') {
-                let new_path = draft
-                    .parent
-                    .as_ref()
-                    .map(|parent| format!("{parent}/{name}"))
-                    .unwrap_or_else(|| name.clone());
-                if let Some(old_path) = draft.rename_path.clone() {
-                    app.queue(Action::RenameLibraryFolder(old_path, new_path.clone()));
-                } else {
-                    app.queue(Action::CreateLibraryFolder(new_path.clone()));
-                }
-                app.library_folder_filter = new_path;
-                app.library_folder_draft = None;
-            }
-        } else if cancel {
-            app.library_folder_draft = None;
-        }
     }
 
     let cache_key = library_rows_cache_key(app, source, &libraries);
@@ -1079,7 +1024,31 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     });
 
     crate::ui::search_field(ui, &mut app.library_search, "Search library...");
-    let scroll_to = step_with_arrows(app, ui, &rows, &tree_rows, active_tab);
+    if !ui.ctx().wants_keyboard_input()
+        && !super::timeline::layer_rename_target(app)
+        && app.library_multi_selection.len() <= 1
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+    {
+        rename_selected = selected_library_item(app).filter(|item| can_rename_item(app, *item));
+    }
+    if let Some(item) = rename_selected {
+        rename::begin(app, ui.ctx(), LibraryNameTarget::Item(item));
+    }
+    let mut edit = app.session.library_rename.take();
+    let edit_row = edit
+        .as_ref()
+        .and_then(|edit| rename::tree_index(edit, active_tab, &rows, &tree_rows));
+    let scroll_to = edit_row
+        .filter(|_| edit.as_ref().is_some_and(|edit| edit.focus_requested))
+        .or_else(|| step_with_arrows(app, ui, &rows, &tree_rows, active_tab));
+    let mut finish = None;
+    let mut edit_seen = false;
+    if let Some(edit) = edit.as_mut().filter(|_| edit_row.is_none()) {
+        // A new folder has no row yet. A selected item may be inside a
+        // closed folder. Keep the editor in the panel in both cases.
+        finish = rename::panel_field(ui, active_tab, edit);
+        edit_seen = true;
+    }
 
     let mut selected: Option<(LibrarySelection, usize, bool, bool, bool)> = None;
     let mut enter: Option<(u64, u16)> = None;
@@ -1200,6 +1169,13 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         .spacing([8.0, 2.0])
                         .show(ui, |ui| {
                             for tree_index in visible_rows.clone() {
+                                if let Some(edit) = edit.as_mut().filter(|_| edit_row == Some(tree_index)) {
+                                    finish = rename::row(ui, active_tab, edit, &tree_rows[tree_index],
+                                        &rows, showing_all, &libraries);
+                                    edit_seen = true;
+                                    ui.end_row();
+                                    continue;
+                                }
                                 let (row_index, depth) = match &tree_rows[tree_index] {
                                     TreeRow::Item { index, depth } => (*index, *depth),
                                     TreeRow::Graphics(folder) => {
@@ -1302,24 +1278,12 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                         if Some(tab_id) == active_tab {
                                             response.context_menu(|ui| {
                                                 if ui.button("New folder").clicked() {
-                                                    app.library_folder_draft =
-                                                        Some(crate::app::LibraryFolderDraft {
-                                                            parent: path.clone(),
-                                                            rename_path: None,
-                                                            name: String::new(),
-                                                        });
+                                                    rename = Some(LibraryNameTarget::NewFolder(path.clone()));
                                                     ui.close_menu();
                                                 }
                                                 if let Some(path) = &path {
                                                     if ui.button("Rename folder").clicked() {
-                                                        app.library_folder_draft =
-                                                            Some(crate::app::LibraryFolderDraft {
-                                                                parent: path
-                                                                    .rsplit_once('/')
-                                                                    .map(|(p, _)| p.to_string()),
-                                                                rename_path: Some(path.clone()),
-                                                                name: name.to_string(),
-                                                            });
+                                                        rename = Some(LibraryNameTarget::Folder(path.clone()));
                                                         ui.close_menu();
                                                     }
                                                     if ui.button("Delete folder").clicked() {
@@ -1331,19 +1295,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                                 }
                                             });
                                         }
-                                        cell(ui, "folder");
-                                        ui.label("");
-                                        ui.label("");
-                                        if showing_all {
-                                            cell(
-                                                ui,
-                                                libraries
-                                                    .iter()
-                                                    .find(|lib| lib.tab_id == tab_id)
-                                                    .map(|lib| lib.label.as_str())
-                                                    .unwrap_or_default(),
-                                            );
-                                        }
+                                        folder_columns(ui, tab_id, showing_all, &libraries);
                                         ui.end_row();
                                         continue;
                                     }
@@ -1429,7 +1381,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                         if can_rename_item(app, payload)
                                             && ui.button("Rename").clicked()
                                         {
-                                            rename = Some(payload);
+                                            rename = Some(LibraryNameTarget::Item(payload));
                                             ui.close_menu();
                                         }
                                         if is_selected
@@ -1505,19 +1457,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                         LibraryKey::Asset(_) => {}
                                     }
                                 }
-                                cell(ui, row.kind);
-                                cell(ui, &row.uses.to_string());
-                                cell(
-                                    ui,
-                                    &match row.key {
-                                        LibraryKey::Q0rg(id) | LibraryKey::Asset(id) => {
-                                            id.to_string()
-                                        }
-                                    },
-                                );
-                                if showing_all {
-                                    cell(ui, &row.library_label);
-                                }
+                                item_columns(ui, row, showing_all);
                                 ui.end_row();
                             }
                         });
@@ -1665,12 +1605,22 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     } else if let Some(id) = enter_selected {
         app.queue(Action::EnterQ0rg(id));
     }
-    if ui.input(|input| input.key_pressed(egui::Key::F2)) && app.library_multi_selection.len() <= 1
-    {
-        rename_selected = selected_library_item(app).filter(|item| can_rename_item(app, *item));
+    if let Some(edit) = edit {
+        if !edit_seen && !edit.focus_requested {
+            finish = Some(if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                Finish::Cancel
+            } else {
+                Finish::Save
+            });
+        }
+        if let Some(finish) = finish {
+            rename::finish(app, ui.ctx(), edit, finish);
+        } else {
+            app.session.library_rename = Some(edit);
+        }
     }
-    if let Some(item) = rename.or(rename_selected) {
-        begin_rename(app, item);
+    if let Some(target) = rename {
+        rename::begin(app, ui.ctx(), target);
     }
     if let Some(item) = delete.or(delete_selected) {
         app.queue(Action::DeleteLibraryItem(item));
@@ -1684,7 +1634,6 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             .collect();
         app.queue(Action::DeleteLibraryItems(items));
     }
-    render_rename_dialog(app, ui.ctx());
 }
 
 /// Each open project tab keeps the library it last showed, here in the
@@ -1821,130 +1770,6 @@ pub(crate) fn library_drag_item_is_audio_only(
         .contains(&(payload.source_tab_id, key_for_item(payload.item)))
 }
 
-fn can_rename_item(app: &EditorApp, item: LibraryItem) -> bool {
-    match item {
-        LibraryItem::Q0rg(id) => app
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .any(|q0rg| q0rg.q0rg_id == id),
-        LibraryItem::Asset(id) => {
-            app.state
-                .project
-                .assets
-                .iter()
-                .any(|asset| asset.id() == id && matches!(asset, Asset::Vector(_) | Asset::Q0v(_)))
-                && !app
-                    .state
-                    .project
-                    .asset_names
-                    .get(&id)
-                    .is_some_and(|name| crate::text_tool::decode_source(name).is_some())
-        }
-    }
-}
-
-fn library_item_name(app: &EditorApp, item: LibraryItem) -> Option<String> {
-    match item {
-        LibraryItem::Q0rg(id) => app
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == id)
-            .map(|q0rg| q0rg.name.clone()),
-        LibraryItem::Asset(id) => app
-            .state
-            .project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == id && matches!(asset, Asset::Vector(_) | Asset::Q0v(_)))
-            .map(|asset| {
-                app.state
-                    .project
-                    .asset_names
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| match asset {
-                        Asset::Q0v(media)
-                            if crate::audio::q0v_is_audio_only_bytes(&media.bytes) =>
-                        {
-                            format!("Audio {id}")
-                        }
-                        Asset::Q0v(_) => format!("Video {id}"),
-                        _ => format!("Vector {id}"),
-                    })
-            }),
-    }
-}
-
-fn begin_rename(app: &mut EditorApp, item: LibraryItem) {
-    let Some(draft) = library_item_name(app, item) else {
-        return;
-    };
-    app.session.library_rename = Some(LibraryRename {
-        item,
-        draft,
-        focus_requested: true,
-    });
-}
-
-fn render_rename_dialog(app: &mut EditorApp, ctx: &egui::Context) {
-    let Some(mut rename) = app.session.library_rename.take() else {
-        return;
-    };
-    let title = match rename.item {
-        LibraryItem::Q0rg(_) => "Rename symbol",
-        LibraryItem::Asset(_) => "Rename asset",
-    };
-    let mut open = true;
-    let mut submit = false;
-    let mut cancel = false;
-    crate::dialog::Dialog::new(title)
-        .id(egui::Id::new("library_rename_dialog"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .fit_to_screen(ctx)
-        .show(ctx, |ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut rename.draft)
-                    .desired_width(280.0)
-                    .hint_text("Name"),
-            );
-            if rename.focus_requested {
-                response.request_focus();
-                rename.focus_requested = false;
-            }
-            if (response.has_focus() || response.lost_focus())
-                && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                && !rename.draft.trim().is_empty()
-            {
-                submit = true;
-            }
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                cancel = true;
-            }
-            ui.horizontal(|ui| {
-                let valid = !rename.draft.trim().is_empty();
-                if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-
-    if submit && open && !cancel && !rename.draft.trim().is_empty() {
-        app.queue(Action::RenameLibraryItem(rename.item, rename.draft));
-    } else if open && !cancel {
-        app.session.library_rename = Some(rename);
-    }
-}
-
 const LIBRARY_ITEMS_SCROLL_ID: &str = "library_items_scroll";
 
 #[cfg(test)]
@@ -1991,6 +1816,37 @@ fn cell(ui: &mut Ui, text: &str) {
     );
 }
 
+fn item_columns(ui: &mut Ui, row: &LibraryRow, showing_all: bool) {
+    cell(ui, row.kind);
+    cell(ui, &row.uses.to_string());
+    let (LibraryKey::Q0rg(id) | LibraryKey::Asset(id)) = row.key;
+    cell(ui, &id.to_string());
+    if showing_all {
+        cell(ui, &row.library_label);
+    }
+}
+
+fn folder_columns(
+    ui: &mut Ui,
+    tab_id: u64,
+    showing_all: bool,
+    libraries: &[ProjectLibrarySummary],
+) {
+    cell(ui, "folder");
+    ui.label("");
+    ui.label("");
+    if showing_all {
+        cell(
+            ui,
+            libraries
+                .iter()
+                .find(|lib| lib.tab_id == tab_id)
+                .map(|lib| lib.label.as_str())
+                .unwrap_or_default(),
+        );
+    }
+}
+
 fn library_name_cell(
     ui: &mut Ui,
     selected: bool,
@@ -2008,7 +1864,8 @@ fn library_name_cell(
     );
     let content_height = galley.size().y.max(LIBRARY_ICON_SIZE);
     let desired_size = vec2(
-        button_padding.x * 2.0 + LIBRARY_ICON_SIZE + LIBRARY_ICON_GAP + galley.size().x,
+        (button_padding.x * 2.0 + LIBRARY_ICON_SIZE + LIBRARY_ICON_GAP + galley.size().x)
+            .max(68.0 + button_padding.x),
         (button_padding.y * 2.0 + content_height).max(ui.spacing().interact_size.y),
     );
     let (rect, response) = ui.allocate_at_least(desired_size, sense);
@@ -2322,7 +2179,11 @@ fn collect_rows_for_project(
                 format!("{} tiles", raster.tiles.len()),
             ),
             Asset::Bitmap(bitmap) => (
-                format!("Bitmap {id}"),
+                project
+                    .asset_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Bitmap {id}")),
                 "bitmap",
                 format!("{} x {} px", bitmap.width, bitmap.height),
             ),
@@ -2863,7 +2724,11 @@ fn preview_label_for_key(project: &ProjectV2, key: LibraryKey) -> String {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| "Vector asset".to_string()),
-                Asset::Bitmap(_) => "Bitmap asset".to_string(),
+                Asset::Bitmap(_) => project
+                    .asset_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "Bitmap asset".to_string()),
                 Asset::Raster(_) => project
                     .asset_names
                     .get(&id)
@@ -3328,7 +3193,7 @@ mod tests {
     }
 
     #[test]
-    fn vector_custom_name_is_used_by_library_and_bitmap_stays_non_renamable() {
+    fn vector_and_bitmap_custom_names_are_used_by_library() {
         let mut app = EditorApp::default();
         app.state
             .project
@@ -3361,7 +3226,21 @@ mod tests {
             Some("hero vector")
         );
         assert!(can_rename_item(&app, LibraryItem::Asset(7)));
-        assert!(!can_rename_item(&app, LibraryItem::Asset(8)));
+        assert!(can_rename_item(&app, LibraryItem::Asset(8)));
+        app.handle(
+            &egui::Context::default(),
+            Action::RenameLibraryItem(LibraryItem::Asset(8), "Photo".into()),
+        );
+        let rows = collect_rows_for_project(&app.state.project, 1, "test.q1s");
+        assert!(rows
+            .iter()
+            .any(|row| row.key == LibraryKey::Asset(8) && row.name == "Photo"));
+        assert_eq!(
+            preview_label_for_key(&app.state.project, LibraryKey::Asset(8)),
+            "Photo"
+        );
+        app.handle(&egui::Context::default(), Action::Undo);
+        assert!(!app.state.project.asset_names.contains_key(&8));
     }
 
     #[test]
@@ -3637,5 +3516,15 @@ mod tests {
         assert_eq!(app.state.project.audio_clips.len(), 1);
         assert_eq!(app.state.project.audio_clips[0].asset_id, 77);
         assert_eq!(app.state.project.audio_clips[0].start_frame, 5);
+
+        app.handle(
+            &ctx,
+            Action::RenameLibraryItem(selection.item, "шелест".into()),
+        );
+        let bytes = q0s_format::v2::write(&app.state.project).unwrap();
+        let restored = q0s_format::v2::parse(&bytes).unwrap();
+        assert_eq!(restored.asset_names[&77], "шелест");
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project.asset_names[&77], "Sfx");
     }
 }

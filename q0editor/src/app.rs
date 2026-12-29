@@ -556,7 +556,6 @@ pub struct EditorApp {
     /// Graphics folder itself, `Some(id)` the folder of q0rg `id`. They
     /// start closed.
     pub(crate) library_open_graphics: std::collections::HashSet<(u64, Option<u16>)>,
-    pub(crate) library_folder_draft: Option<LibraryFolderDraft>,
     pub(crate) library_cache: crate::panels::library::LibraryCache,
     document_tabs: Vec<DocumentTab>,
     active_document_tab: Option<u64>,
@@ -856,13 +855,6 @@ struct ReplaceQ0rgDialog {
     candidates: Arc<[ReplaceQ0rgCandidate]>,
     filtered_search: String,
     groups: Arc<[ReplaceQ0rgGroup]>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LibraryFolderDraft {
-    pub parent: Option<String>,
-    pub rename_path: Option<String>,
-    pub name: String,
 }
 
 struct ProjectWorkspace {
@@ -1844,7 +1836,6 @@ impl Default for EditorApp {
             library_folder_filter: String::new(),
             library_collapsed_folders: Default::default(),
             library_open_graphics: Default::default(),
-            library_folder_draft: None,
             library_cache: crate::panels::library::LibraryCache::default(),
             document_tabs: Vec::new(),
             active_document_tab: None,
@@ -5607,21 +5598,12 @@ impl EditorApp {
                         self.session.status = format!("renamed symbol to {name}");
                     }
                     LibraryItem::Asset(asset_id) => {
-                        let Some(asset) = self
-                            .state
-                            .project
-                            .assets
-                            .iter()
-                            .find(|asset| asset.id() == asset_id)
+                        let Some(default_name) =
+                            panels::library::asset_default_name(&self.state.project, asset_id)
                         else {
-                            self.session.status = "vector no longer exists".to_string();
+                            self.session.status = "this asset cannot be renamed".to_string();
                             return;
                         };
-                        if !matches!(asset, Asset::Vector(_)) {
-                            self.session.status = "only vectors can be renamed here".to_string();
-                            return;
-                        }
-                        let default_name = format!("Vector {asset_id}");
                         let current_name = self
                             .state
                             .project
@@ -5630,7 +5612,7 @@ impl EditorApp {
                             .map(String::as_str)
                             .unwrap_or(default_name.as_str());
                         if current_name == name {
-                            self.session.status = "vector name unchanged".to_string();
+                            self.session.status = "asset name unchanged".to_string();
                             return;
                         }
                         self.history
@@ -5644,7 +5626,7 @@ impl EditorApp {
                                 .insert(asset_id, name.clone());
                         }
                         self.state.mark_dirty();
-                        self.session.status = format!("renamed vector to {name}");
+                        self.session.status = format!("renamed asset to {name}");
                     }
                 }
             }
@@ -5762,6 +5744,7 @@ impl EditorApp {
                     }
                 }
                 self.state.project.runtime.library_folders.sort();
+                self.library_folder_filter = path.clone();
                 self.state.mark_dirty();
                 self.session.status = format!("created library folder {path}");
             }
@@ -5816,6 +5799,22 @@ impl EditorApp {
                     }
                 }
                 self.state.project.runtime.library_folders.sort();
+                if let Some(tab) = self.active_project_tab_id() {
+                    for path in affected {
+                        if self.library_collapsed_folders.remove(&(tab, path.clone())) {
+                            self.library_collapsed_folders
+                                .insert((tab, format!("{new_path}{}", &path[old_path.len()..])));
+                        }
+                    }
+                }
+                if self.library_folder_filter == old_path
+                    || self
+                        .library_folder_filter
+                        .starts_with(&format!("{old_path}/"))
+                {
+                    self.library_folder_filter
+                        .replace_range(..old_path.len(), &new_path);
+                }
                 self.state.mark_dirty();
                 self.session.status = format!("renamed folder to {new_path}");
             }

@@ -15,7 +15,7 @@ use q0s_format::v2::{
 use crate::advanced_brush::{AdvancedBrushSettings, AdvancedBrushStroke, BrushMode};
 use crate::brush::{BrushSettings, BrushStroke};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LibraryItem {
     Q0rg(u16),
     Asset(u16),
@@ -29,9 +29,16 @@ pub struct LibraryDragPayload {
     pub item: LibraryItem,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LibraryNameTarget {
+    Item(LibraryItem),
+    Folder(String),
+    NewFolder(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryRename {
-    pub item: LibraryItem,
+    pub target: LibraryNameTarget,
     pub draft: String,
     pub focus_requested: bool,
 }
