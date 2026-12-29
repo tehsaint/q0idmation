@@ -27,11 +27,17 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &egui::Context) {
             ui.heading("Links to q0idmation community");
             ui.hyperlink_to("q0idmation Discord", "https://discord.gg/qgTxw2ftgP");
             ui.hyperlink_to("q0idmation GitHub", "https://github.com/tehhsaint/q0editor");
+
 //button.
             ui.vertical_centered(|ui| {
                 if ui.button("I Understand.").clicked() {
                     app.indev_warning_popup = false;
+                    ui.separator();
+
                 }
+            ui.vertical_centered(|ui| {
+                ui.weak("As of Commit 0c7519d | 12/29/2026");
+            });
             });
         });
 }
