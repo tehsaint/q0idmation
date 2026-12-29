@@ -94,6 +94,15 @@ pub fn run(launch: Launch) -> eframe::Result<()> {
             disable_windows_pen_gestures(cc);
             crate::theme::install(&cc.egui_ctx);
             let mut app = EditorApp::default();
+
+            // -------------------------------------------------------------------------- //
+            // HEY DEV!! THIS IS THE POPUP TO TURN OFF THE INDEV WARNING!!                //
+            
+            app.indev_warning_popup = true;
+
+            // turn this off before you release, or i will find you and end you.          //
+            // -------------------------------------------------------------------------- //
+
             #[cfg(windows)]
             {
                 app.custom_title_bar = crate::title_bar::install(cc);

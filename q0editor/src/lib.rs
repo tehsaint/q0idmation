@@ -29,6 +29,7 @@ pub(crate) mod frame_edit;
 pub(crate) mod graphics;
 pub mod hitbox;
 pub mod hotkeys;
+mod indev_notice;
 mod knife;
 pub mod l10n;
 pub mod launch;

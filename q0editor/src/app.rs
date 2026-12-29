@@ -571,6 +571,7 @@ pub struct EditorApp {
     pub(crate) stage_only: bool,
     /// When it was switched, for the hint that says how to come back.
     pub(crate) stage_only_since: Option<Instant>,
+    pub(crate) indev_warning_popup: bool,
 }
 
 struct MediaImportJob {
@@ -1856,6 +1857,7 @@ impl Default for EditorApp {
             close_requested: false,
             stage_only: false,
             stage_only_since: None,
+            indev_warning_popup: false,
         }
     }
 }
@@ -16547,6 +16549,7 @@ impl EditorApp {
     }
 
     fn update_frame_with(&mut self, ctx: &Context, backend_cpu_seconds: Option<f32>) {
+        crate::indev_notice::render(self, ctx);
         self.perf.begin_frame_with_backend(ctx, backend_cpu_seconds);
         let startup_started = Instant::now();
         // First-frame init: install hardcoded base style, then layer the
