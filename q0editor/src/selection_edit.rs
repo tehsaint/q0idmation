@@ -424,7 +424,8 @@ pub(crate) fn selected_raw_vectors(
                                 .cloned()
                                 .collect()
                         } else {
-                            crate::tools::geo_multi_polygon_to_linear_paths(&selected_fill)
+                            crate::brush_geometry::BoundarySources::new(&vector.paths)
+                                .paths(&selected_fill)
                         },
                         fill: vector.fill,
                         stroke: None,
@@ -480,7 +481,7 @@ pub(crate) fn selected_raw_vectors(
                     // Whole-body capture keeps the original curves verbatim.
                     vector.paths.clone()
                 } else {
-                    crate::tools::geo_multi_polygon_to_linear_paths(&selected_body)
+                    crate::brush_geometry::BoundarySources::new(&vector.paths).paths(&selected_body)
                 }
             } else {
                 // Halo-only marquee: preserve hidden carrier geometry internally;
@@ -543,7 +544,7 @@ pub(crate) fn selected_raw_vectors(
                 .cloned()
                 .collect()
         } else {
-            crate::tools::geo_multi_polygon_to_linear_paths(&selected)
+            crate::brush_geometry::BoundarySources::new(&vector.paths).paths(&selected)
         };
         if !paths.is_empty() {
             vectors.push(RawVectorClipboard {
@@ -1095,7 +1096,7 @@ pub fn remove_raw_area_and_objects(
                     .cloned()
                     .collect()
             } else {
-                crate::tools::geo_multi_polygon_to_linear_paths(&remainder_fill)
+                crate::brush_geometry::BoundarySources::new(&snapshot.paths).paths(&remainder_fill)
             };
             if fill_paths.is_empty() && remainder_stroke.is_empty() {
                 remove_refs.push(*reference);
@@ -1205,7 +1206,9 @@ pub fn remove_raw_area_and_objects(
             .cloned()
             .collect();
         if remainder.unsigned_area() > 0.05 {
-            paths.extend(crate::tools::geo_multi_polygon_to_linear_paths(&remainder));
+            paths.extend(
+                crate::brush_geometry::BoundarySources::new(&snapshot.paths).paths(&remainder),
+            );
         } else if visible_remainder_area.is_some_and(|area| area > 0.05) {
             // The body was fully selected but some resolved material remains.
             // Keep closed source paths only as an internal carrier for that halo.
@@ -1731,6 +1734,81 @@ mod tests {
                     }],
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn partial_q0rg_cut_retains_curves_on_both_sides_of_the_selection() {
+        let mut app = crate::EditorApp::default();
+        let mut project = appearance_raw_project();
+        project.asset_appearances.clear();
+        let Asset::Vector(vector) = &mut project.assets[0] else {
+            unreachable!()
+        };
+        let anchors = &mut vector.paths[0].anchors;
+        anchors[1].out_handle = Some(Vec2::new(24., 4.));
+        anchors[2].in_handle = Some(Vec2::new(22., 16.));
+        anchors[3].out_handle = Some(Vec2::new(-3., 16.));
+        anchors[0].in_handle = Some(Vec2::new(-4., 4.));
+        app.state.project = project;
+        app.session.selection = Selection::RawArea {
+            placements: vec![PlacementRef {
+                q0rg_id: 1,
+                layer_id: 1,
+                placement_idx: 0,
+            }],
+            objects: Vec::new(),
+            bounds_min: Vec2::new(-5., -5.),
+            bounds_max: Vec2::new(10., 25.),
+            clip_region: None,
+        };
+        app.handle(
+            &egui::Context::default(),
+            crate::app::Action::ConvertSelectionToQ0rg,
+        );
+        let project = &app.state.project;
+        q0s_format::v2::validate(project).unwrap();
+        let root = &project.q0rgs[0].layers[0].placements;
+        let instance = root
+            .iter()
+            .find(|p| matches!(p.target, Target::Q0rg(_)))
+            .unwrap();
+        let leftover = root
+            .iter()
+            .find(|p| matches!(p.target, Target::Asset(_)))
+            .unwrap();
+        let child = &project.q0rgs[1].layers[0].placements[0];
+        let paths = |placement: &Placement| {
+            project
+                .assets
+                .iter()
+                .find_map(|a| match a {
+                    Asset::Vector(v) if placement.target == Target::Asset(v.asset_id) => {
+                        Some(&v.paths)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let moved = Affine::from_transform(instance.transform);
+        let handles = |p: &Placement, transform: Affine| {
+            paths(p)
+                .iter()
+                .flat_map(|p| &p.anchors)
+                .flat_map(|a| a.in_handle.into_iter().chain(a.out_handle))
+                .map(|point| transform.apply(point))
+                .collect::<Vec<_>>()
+        };
+        let left = handles(child, moved);
+        let right = handles(leftover, Affine::IDENTITY);
+        assert!(left.contains(&Vec2::new(-3., 16.)) && left.contains(&Vec2::new(-4., 4.)));
+        assert!(right.contains(&Vec2::new(24., 4.)) && right.contains(&Vec2::new(22., 16.)));
+        for point in [Vec2::new(10., 0.), Vec2::new(10., 20.)] {
+            assert!(paths(child)[0]
+                .anchors
+                .iter()
+                .any(|a| moved.apply(a.point) == point));
+            assert!(paths(leftover)[0].anchors.iter().any(|a| a.point == point));
         }
     }
 

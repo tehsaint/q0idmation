@@ -5848,8 +5848,14 @@ pub(crate) fn cut_raw_areas_for_drag_prepared(
             stroke: Option<q0s_format::v2::Stroke>,
             selected: bool,
         }
-        let selected_fill_paths = geo_multi_polygon_to_linear_paths(&selected_fill);
-        let remainder_fill_paths = geo_multi_polygon_to_linear_paths(&remainder_fill);
+        let Some(Asset::Vector(vector)) =
+            app.state.project.assets.iter().find(|a| a.id() == asset_id)
+        else {
+            continue;
+        };
+        let boundary = crate::brush_geometry::BoundarySources::new(&vector.paths);
+        let selected_fill_paths = boundary.paths(&selected_fill);
+        let remainder_fill_paths = boundary.paths(&remainder_fill);
         let mut outputs = Vec::<RawAreaOutput>::new();
         if !remainder_fill_paths.is_empty() {
             outputs.push(RawAreaOutput {
@@ -6160,8 +6166,9 @@ pub(crate) fn cut_raw_areas_for_drag_prepared(
             .filter(|path| !path.closed)
             .cloned()
             .collect();
-        paths.extend(geo_multi_polygon_to_linear_paths(&remainder));
-        let selected_paths = geo_multi_polygon_to_linear_paths(&selected);
+        let boundary = crate::brush_geometry::BoundarySources::new(&vector.paths);
+        paths.extend(boundary.paths(&remainder));
+        let selected_paths = boundary.paths(&selected);
         let selected_start = paths.len();
         paths.extend(selected_paths);
         vector.paths = paths;
@@ -24370,10 +24377,10 @@ fn fill_empty_bucket_region(
     if bucket_surface.unsigned_area() <= 0.05 {
         return false;
     }
-    let mut paths = if from_ink_buffer {
-        // Ink-buffered faces come from geo::Buffer arcs with thousands of tiny
-        // linear vertices. Fit smooth cubic Beziers like Classic Brush so the
-        // resulting fill stays compact and fast to edit.
+    // The fallback grows a face under the surrounding ink. Its arcs are
+    // safe to fit only when there is no other paint to meet. Refitting a
+    // shared edge here leaves a sliver of paper along neighbouring fills.
+    let mut paths = if from_ink_buffer && occupied.0.is_empty() {
         crate::brush::coverage_to_paths(&bucket_surface)
     } else {
         let source_paths = collect_bucket_source_paths(
@@ -33183,6 +33190,103 @@ mod tests {
                 "curved contour left an angular bucket bite at {probe:?}"
             );
         }
+    }
+
+    #[test]
+    fn bucket_sealed_by_stroke_width_keeps_the_adjacent_cubic() {
+        let mut app = EditorApp::default();
+        app.settings.aids.bucket_gap = crate::settings::GapSize::None;
+        let points = |xy: &[(f32, f32)]| {
+            xy.iter()
+                .map(|&(x, y)| anchor(Vec2::new(x, y)))
+                .collect::<Vec<_>>()
+        };
+        let mut rim = points(&[
+            (10., 10.),
+            (90., 10.),
+            (90., 20.),
+            (70., 20.),
+            (30., 20.),
+            (10., 20.),
+        ]);
+        rim[3].out_handle = Some(Vec2::new(59., 28.));
+        rim[4].in_handle = Some(Vec2::new(41., 24.));
+        let dark = Rgba {
+            r: 19,
+            g: 19,
+            b: 19,
+            a: 255,
+        };
+        let green = Rgba {
+            r: 0,
+            g: 109,
+            b: 15,
+            a: 255,
+        };
+        let mut stroke = blue_stroke();
+        stroke.width = 10.;
+        app.state.project.assets = vec![
+            Asset::Vector(VectorAsset {
+                asset_id: 1,
+                fill: Some(dark),
+                stroke: None,
+                paths: vec![VPath {
+                    anchors: rim.clone(),
+                    closed: true,
+                }],
+            }),
+            Asset::Vector(VectorAsset {
+                asset_id: 2,
+                fill: None,
+                stroke: Some(stroke),
+                paths: vec![VPath {
+                    anchors: points(&[(20., 22.), (20., 78.), (80., 78.), (80., 22.)]),
+                    closed: false,
+                }],
+            }),
+        ];
+        app.state.project.q0rgs[0].layers[0].placements = [1, 2]
+            .map(|id| Placement {
+                pivot: None,
+                instance_id: 0,
+                frame: 0,
+                target: Target::Asset(id),
+                transform: Transform2D::IDENTITY,
+                tween: Tween::None,
+                fx: Default::default(),
+            })
+            .to_vec();
+        app.session.fill_color = Some(green);
+        let point = Vec2::new(50., 50.);
+        assert!(matches!(
+            find_bucket_enclosed_face(&app.state.project, 1, 1, 0, point, 0.),
+            Some((_, true))
+        ));
+        assert!(bucket_fill_at(&mut app, point));
+        let result = app
+            .state
+            .project
+            .assets
+            .iter()
+            .find_map(|a| match a {
+                Asset::Vector(v) if v.fill == Some(green) => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result.paths.iter().any(|p| {
+                p.anchors
+                    .iter()
+                    .zip(p.anchors.iter().cycle().skip(1))
+                    .any(|(a, b)| {
+                        a.point == rim[4].point
+                            && b.point == rim[3].point
+                            && a.out_handle == rim[4].in_handle
+                            && b.in_handle == rim[3].out_handle
+                    })
+            }),
+            "the shared boundary must use the original handles in reverse"
+        );
     }
 
     #[test]

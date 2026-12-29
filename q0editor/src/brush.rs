@@ -1469,7 +1469,10 @@ pub fn coverage_to_paths(coverage: &MultiPolygon<f64>) -> Vec<VPath> {
 /// a thin eraser stroke, and fuse the pieces on either side back into one;
 /// then the exact straight edges are kept instead.
 pub(crate) fn coverage_to_separate_paths(coverage: &MultiPolygon<f64>) -> Vec<VPath> {
-    let paths = coverage_to_paths(coverage);
+    keep_pieces_separate(coverage, coverage_to_paths(coverage))
+}
+
+fn keep_pieces_separate(coverage: &MultiPolygon<f64>, paths: Vec<VPath>) -> Vec<VPath> {
     let pieces = coverage
         .0
         .iter()
@@ -4197,15 +4200,18 @@ fn write_raw_fill_updates(
     let mut changed = BTreeSet::new();
     for (original, geometry) in updates {
         let asset_id = *writable.get(&original).unwrap_or(&original);
-        let paths = coverage_to_separate_paths(&geometry);
-        if paths.is_empty() {
-            continue;
-        }
         if let Some(Asset::Vector(vector)) = project
             .assets
             .iter_mut()
             .find(|asset| asset.id() == asset_id)
         {
+            // Parting/healing one stroke must keep the other edges of
+            // the same fill lined up with their neighbours.
+            let edges = crate::brush_geometry::BoundarySources::new(&vector.paths);
+            let paths = keep_pieces_separate(&geometry, edges.paths(&geometry));
+            if paths.is_empty() {
+                continue;
+            }
             vector.paths = paths;
             changed.insert(asset_id);
         }
