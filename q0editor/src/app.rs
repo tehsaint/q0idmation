@@ -1904,7 +1904,18 @@ impl EditorApp {
             return None;
         }
         self.state.mark_dirty();
+        self.prepare_opening_view();
         self.active_project_tab_id()
+    }
+
+    fn prepare_opening_view(&mut self) {
+        if let Some(tab) = self.active_project_tab_id() {
+            self.textures.prepare_opening(
+                &self.state.project,
+                self.session.current_frame,
+                (tab, self.state.render_revision()),
+            );
+        }
     }
 
     /// Open an explicitly requested unshared copy as an ordinary dirty tab.
@@ -14942,6 +14953,7 @@ impl EditorApp {
                 if !self.activate_new_workspace(workspace) {
                     return false;
                 }
+                self.prepare_opening_view();
                 self.new_project_dialog = None;
                 self.settings.push_recent(path);
                 self.session.status = match self.settings.try_save() {

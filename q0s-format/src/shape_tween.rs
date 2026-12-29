@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::geom::CapShape;
 use crate::transform::Affine;
-use crate::v2::{Anchor, Layer, Path, Rgba, Stroke, Target, Tween, Vec2, VectorAsset};
+use crate::v2::{Anchor, Layer, Path, Rgba, Stroke, Target, Transform2D, Tween, Vec2, VectorAsset};
 
 const SAMPLES_PER_CURVE: usize = 16;
 /// Resolution used only to choose matching start points and directions.
@@ -131,57 +131,83 @@ pub fn prepare_layer_morph<'a>(
     span: ShapeSpan,
     vector: impl Fn(u16) -> Option<&'a VectorAsset>,
 ) -> Option<LayerMorphPlan> {
-    let mut sources = Vec::new();
-    let mut destinations = Vec::new();
-    for (index, placement) in layer.placements.iter().enumerate() {
-        let Target::Asset(asset_id) = placement.target else {
-            continue;
-        };
-        let affine = Affine::from_transform(placement.transform);
-        if placement.frame == span.from {
-            if matches!(placement.tween, Tween::Shape { to_frame, .. } if to_frame == span.to) {
-                if let Some(asset) = vector(asset_id) {
-                    sources.push((index, affine, Shape::new(asset, affine)));
-                }
+    LayerMorphPlan::from_endpoints(span, layer_endpoints(layer, span, vector))
+}
+
+/// Only these placements affect correspondence. Cache validation and
+/// off-thread preparation must use exactly the same source and target sets.
+pub fn layer_endpoints<'a, 'v: 'a>(
+    layer: &'a Layer,
+    span: ShapeSpan,
+    vector: impl Fn(u16) -> Option<&'v VectorAsset> + 'a,
+) -> impl Iterator<Item = (usize, u32, Transform2D, &'v VectorAsset)> + 'a {
+    layer
+        .placements
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, p)| {
+            let is_source = p.frame == span.from
+                && matches!(p.tween, Tween::Shape { to_frame, .. } if to_frame == span.to);
+            if !is_source && p.frame != span.to {
+                return None;
             }
-        } else if placement.frame == span.to {
-            if let Some(asset) = vector(asset_id) {
+            let Target::Asset(id) = p.target else {
+                return None;
+            };
+            Some((index, p.frame, p.transform, vector(id)?))
+        })
+}
+
+impl LayerMorphPlan {
+    /// Prepare from a snapshot of [`layer_endpoints`] without retaining
+    /// the rest of the timeline or borrowing the editable project.
+    pub fn from_endpoints<'a>(
+        span: ShapeSpan,
+        endpoints: impl Iterator<Item = (usize, u32, Transform2D, &'a VectorAsset)>,
+    ) -> Option<Self> {
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        for (index, frame, transform, asset) in endpoints {
+            let affine = Affine::from_transform(transform);
+            if frame == span.from {
+                sources.push((index, affine, Shape::new(asset, affine)));
+            } else if frame == span.to {
                 destinations.push(Shape::new(asset, affine));
             }
         }
-    }
-    if sources.is_empty() {
-        return None;
-    }
+        if sources.is_empty() {
+            return None;
+        }
 
-    let source_shapes = sources
-        .iter()
-        .map(|(_, _, shape)| shape)
-        .collect::<Vec<_>>();
-    let targets = pair_shapes(&source_shapes, &destinations);
-    let mut shapes = HashMap::with_capacity(sources.len());
-    for ((index, affine, source), targets) in sources.iter().zip(targets) {
-        let to_local = affine.inverse().unwrap_or(Affine::IDENTITY);
-        let local_scale = affine.uniform_scale().max(1e-6);
-        let morphed = if targets.is_empty() {
-            // Nothing to become: collapse into the shape's own centre and fade.
-            vec![prepare_shape_morph(
-                source,
-                &Shape::vanished(source.centroid),
-                to_local,
-                local_scale,
-            )]
-        } else {
-            targets
-                .into_iter()
-                .map(|target| {
-                    prepare_shape_morph(source, &destinations[target], to_local, local_scale)
-                })
-                .collect()
-        };
-        shapes.insert(*index, morphed);
+        let source_shapes = sources
+            .iter()
+            .map(|(_, _, shape)| shape)
+            .collect::<Vec<_>>();
+        let targets = pair_shapes(&source_shapes, &destinations);
+        let mut shapes = HashMap::with_capacity(sources.len());
+        for ((index, affine, source), targets) in sources.iter().zip(targets) {
+            let to_local = affine.inverse().unwrap_or(Affine::IDENTITY);
+            let local_scale = affine.uniform_scale().max(1e-6);
+            let morphed = if targets.is_empty() {
+                // Nothing to become: collapse into the shape's own centre and fade.
+                vec![prepare_shape_morph(
+                    source,
+                    &Shape::vanished(source.centroid),
+                    to_local,
+                    local_scale,
+                )]
+            } else {
+                targets
+                    .into_iter()
+                    .map(|target| {
+                        prepare_shape_morph(source, &destinations[target], to_local, local_scale)
+                    })
+                    .collect()
+            };
+            shapes.insert(*index, morphed);
+        }
+        Some(Self { shapes })
     }
-    Some(LayerMorphPlan { shapes })
 }
 
 /// [`layer_morph`] for callers without their own asset index.

@@ -36,7 +36,7 @@ impl From<PreparedVectors> for TextureCache {
     }
 }
 
-fn anchor_count(vector: &VectorAsset) -> usize {
+pub(super) fn anchor_count(vector: &VectorAsset) -> usize {
     vector.paths.iter().map(|p| p.anchors.len()).sum()
 }
 
@@ -63,7 +63,7 @@ pub(super) fn fits_view(transform: Affine, view: &StageView) -> bool {
     (a + b).max(c + d) * (a + c).max(b + d) <= MAX_SCALE * MAX_SCALE
 }
 
-fn build_fill(vector: &VectorAsset) -> Option<CachedVectorGroupFill> {
+pub(super) fn build_fill(vector: &VectorAsset) -> Option<CachedVectorGroupFill> {
     let color = vector.fill?;
     let contours: Vec<Vec<Pos2>> = vector
         .paths
@@ -110,6 +110,33 @@ fn build_fill(vector: &VectorAsset) -> Option<CachedVectorGroupFill> {
     Some(CachedVectorGroupFill::from_mesh(mesh, bounds, color))
 }
 
+pub(super) fn reserve_bytes(remaining: &AtomicUsize, bytes: usize) -> bool {
+    remaining
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(bytes))
+        })
+        .is_ok_and(|previous| previous >= bytes)
+}
+
+pub(super) fn prepare_vector(
+    v: &VectorAsset,
+    remaining: &AtomicUsize,
+) -> Option<CachedVectorGroupFill> {
+    if remaining.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    // For stroke-only art reuse exactly the normal local triangle builder.
+    // Non-uniform transforms still use their own path.
+    let fill = if let Some(stroke) = v.stroke {
+        CachedVectorGroupFill::from_stroke(&build_cached_vector_render_geometry(v), stroke.color)?
+    } else {
+        build_fill(v)?
+    };
+    let bytes = fill.mesh.vertices.capacity() * size_of::<Vertex>()
+        + fill.mesh.indices.capacity() * size_of::<u32>();
+    reserve_bytes(remaining, bytes).then_some(fill)
+}
+
 impl TextureCache {
     pub(super) fn stage_fill(
         &mut self,
@@ -122,6 +149,15 @@ impl TextureCache {
                 return Some(fill.clone());
             }
             if eligible(vector) {
+                if let Some(ready) = self.take_opening_mesh(vector) {
+                    if adaptive(vector) {
+                        self.dense_fills.insert(vector.asset_id, ready.clone());
+                    } else {
+                        self.vector_group_fill_by_asset
+                            .insert(vector.asset_id, ready.clone());
+                    }
+                    return Some(ready);
+                }
                 if adaptive(vector) {
                     if let Some(fill) = build_fill(vector) {
                         #[cfg(test)]
@@ -187,8 +223,8 @@ impl PreparedVectors {
                 _ => None,
             })
             .collect();
-        // For a large sheet also prepare the many small flat shapes, using
-        // their original curves. Ordinary projects stay entirely lazy.
+        // For a large sheet also prepare the many small flat shapes.
+        // Ordinary imports stay lazy.
         if vectors.iter().map(|v| anchor_count(v)).sum::<usize>() < 32_768 {
             return Self::default();
         }
@@ -206,28 +242,8 @@ impl PreparedVectors {
                 let Some(v) = vectors.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                // For stroke-only art reuse exactly the normal local triangle
-                // builder. Non-uniform transforms still use their own path.
-                let fill = if let Some(stroke) = v.stroke {
-                    CachedVectorGroupFill::from_stroke(
-                        &build_cached_vector_render_geometry(v),
-                        stroke.color,
-                    )
-                } else {
-                    build_fill(v)
-                };
-                let Some(fill) = fill else { continue };
-                let bytes = fill.mesh.vertices.capacity() * size_of::<Vertex>()
-                    + fill.mesh.indices.capacity() * size_of::<u32>();
-                if remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        n.checked_sub(bytes)
-                    })
-                    .is_ok()
-                {
+                if let Some(fill) = prepare_vector(v, &remaining) {
                     ready.push((*v, fill, vector_conservative_local_bounds(v)));
-                } else {
-                    break;
                 }
             }
             ready
@@ -407,6 +423,73 @@ mod tests {
             assert!(hole.len() > 4);
             assert_eq!(hole, contour(&inner.mesh), "at scale {scale}");
         }
+    }
+
+    #[test]
+    fn oversized_mesh_stops_further_speculative_work() {
+        let remaining = AtomicUsize::new(65);
+        assert!(reserve_bytes(&remaining, 32));
+        assert!(!reserve_bytes(&remaining, 34));
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
+        assert!(!reserve_bytes(&remaining, 1));
+        assert!(prepare_vector(&detailed_fill(), &remaining).is_none());
+    }
+
+    #[test]
+    fn opening_meshes_follow_nested_keys_and_discard_edits_and_distant_frames() {
+        let mut project = crate::state::default_project();
+        let mut symbol = project.q0rgs[0].clone();
+        symbol.q0rg_id = 2;
+        symbol.frame_count = 100;
+        let placement = |target, frame| Placement {
+            target,
+            frame,
+            instance_id: 0,
+            pivot: None,
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: Default::default(),
+        };
+        let root = &mut project.q0rgs[0];
+        root.frame_count = u32::MAX;
+        // Repeating a placement on another key continues its child clock.
+        root.layers[0].placements =
+            vec![placement(Target::Q0rg(2), 0), placement(Target::Q0rg(2), 8)];
+        for (id, frame) in [(1, 0), (2, 1), (3, 23), (4, 24), (5, 90)] {
+            let mut v = detailed_fill();
+            v.asset_id = id;
+            project.assets.push(Asset::Vector(v));
+            symbol.layers[0]
+                .placements
+                .push(placement(Target::Asset(id), frame));
+        }
+        project.q0rgs.push(symbol);
+        let mut cache = TextureCache::default();
+        cache.prepare_opening(&project, 0, (1, 1));
+        let mut scheduled = cache.opening_meshes.keys().copied().collect::<Vec<_>>();
+        scheduled.sort_unstable();
+        assert_eq!(scheduled, [1, 2, 3]);
+        let Asset::Vector(v) = &project.assets[0] else {
+            unreachable!()
+        };
+        let view = StageView {
+            origin: Pos2::ZERO,
+            scale: 1.0,
+            stage_rect: Rect::EVERYTHING,
+            edit_transform: Affine::IDENTITY,
+        };
+        let ready = cache.stage_fill(v, Affine::IDENTITY, &view).unwrap();
+        assert_eq!(ready.mesh, build_fill(v).unwrap().mesh);
+        assert!(!cache.opening_meshes.contains_key(&1));
+        let mut changed = v.clone();
+        changed.asset_id = 2;
+        changed.paths[0].anchors[0].point.x += 3.0;
+        assert!(cache.take_opening_mesh(&changed).is_none());
+        cache.invalidate_asset(3);
+        assert!(cache.opening_meshes.is_empty());
+        cache.prepare_opening(&project, 0, (1, 1));
+        cache.invalidate();
+        assert!(cache.opening_meshes.is_empty());
     }
 
     #[test]

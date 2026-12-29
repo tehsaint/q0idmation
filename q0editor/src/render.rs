@@ -4,12 +4,12 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 #[cfg(feature = "appearance-mask-eraser")]
 use std::sync::{
     mpsc::{self, Receiver, Sender, TryRecvError},
-    Mutex, OnceLock,
+    Mutex,
 };
+use std::sync::{Arc, OnceLock};
 
 use egui::epaint::Vertex;
 use egui::{
@@ -25,6 +25,7 @@ use lyon_tessellation::{
     FillOptions, FillRule as LyonFillRule, FillTessellator, LineCap, LineJoin, StrokeOptions,
     StrokeTessellator,
 };
+use q0s_format::shape_tween::{layer_endpoints, LayerMorphPlan, ShapeSpan};
 use q0s_format::transform::Affine;
 #[cfg(test)]
 use q0s_format::v2::Anchor;
@@ -37,6 +38,7 @@ use q0s_format::v2::{
 mod dense_fills;
 mod history;
 mod marquee;
+mod opening;
 pub use dense_fills::PreparedVectors;
 pub(crate) use marquee::{frame_region_hits, marquee_candidates, masked_layer_hits_point};
 
@@ -44,6 +46,7 @@ const Q0RG_RECURSION_LIMIT: u8 = 8;
 const BEZIER_SAMPLES_PER_SEGMENT: usize = 16;
 const SHAPE_TWEEN_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SHAPE_TWEEN_CACHE_FRAMES_PER_SPAN: usize = 512;
+const SHAPE_TWEEN_CACHE_SPANS: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StageView {
@@ -1402,16 +1405,83 @@ struct CachedShapeTweenFrame {
     bytes: usize,
 }
 
+/// The UI and opening workers share one immutable morph correspondence.
+/// Its inputs double as the cache validation snapshot for live edits.
+struct TweenSource {
+    endpoints: Vec<(usize, u32, Transform2D, VectorAsset)>,
+    span: ShapeSpan,
+    plan: OnceLock<Option<LayerMorphPlan>>,
+}
+
+impl TweenSource {
+    fn geometry(&self, t: f32) -> Option<ShapeTweenGeometry> {
+        let plan = self
+            .plan
+            .get_or_init(|| {
+                LayerMorphPlan::from_endpoints(
+                    self.span,
+                    self.endpoints
+                        .iter()
+                        .map(|(index, frame, transform, asset)| {
+                            (*index, *frame, *transform, asset)
+                        }),
+                )
+            })
+            .as_ref()?;
+        let morph = plan.sample(t);
+        Some(
+            morph
+                .placements()
+                .map(|(index, shapes)| (index, shapes.iter().map(ShapeTweenVector::new).collect()))
+                .collect(),
+        )
+    }
+}
+
+fn tween_geometry_bytes(geometry: &ShapeTweenGeometry) -> usize {
+    std::mem::size_of::<CachedShapeTweenFrame>()
+        + geometry.capacity() * std::mem::size_of::<(usize, Vec<ShapeTweenVector>)>()
+        + geometry
+            .values()
+            .flatten()
+            .map(ShapeTweenVector::cache_bytes)
+            .sum::<usize>()
+}
+
 struct CachedShapeTween {
     key: (u16, u16, u32, u32),
-    endpoints: Vec<(usize, u32, Transform2D, VectorAsset)>,
-    plan: q0s_format::shape_tween::LayerMorphPlan,
+    source: Arc<TweenSource>,
+    pending: HashMap<u32, Arc<opening::TweenSample>>,
     validated_for: std::rc::Weak<()>,
     frames: VecDeque<CachedShapeTweenFrame>,
     frame_bytes: usize,
 }
 
 impl CachedShapeTween {
+    fn new<'a>(
+        q0rg: u16,
+        layer: u16,
+        span: ShapeSpan,
+        endpoints: impl Iterator<Item = (usize, u32, Transform2D, &'a VectorAsset)>,
+    ) -> Self {
+        Self {
+            key: (q0rg, layer, span.from, span.to),
+            source: Arc::new(TweenSource {
+                endpoints: endpoints
+                    .map(|(index, frame, transform, asset)| {
+                        (index, frame, transform, asset.clone())
+                    })
+                    .collect(),
+                span,
+                plan: OnceLock::new(),
+            }),
+            pending: HashMap::new(),
+            validated_for: std::rc::Weak::new(),
+            frames: VecDeque::new(),
+            frame_bytes: 0,
+        }
+    }
+
     fn evict_oldest_frame(&mut self) -> Option<usize> {
         let bytes = self.frames.pop_front()?.bytes;
         self.frame_bytes -= bytes;
@@ -1445,6 +1515,7 @@ pub struct TextureCache {
     shape_tweens: VecDeque<CachedShapeTween>,
     vector_group_fill_by_asset: HashMap<u16, CachedVectorGroupFill>,
     dense_fills: HashMap<u16, CachedVectorGroupFill>,
+    opening_meshes: HashMap<u16, Arc<opening::OpeningMesh>>,
     /// Stroke triangles in the vector's own coordinates, kept on the GPU by
     /// the batched stage renderer.
     vector_group_stroke_by_asset: HashMap<u16, CachedVectorGroupFill>,
@@ -1592,27 +1663,14 @@ impl TextureCache {
         layer: &q0s_format::v2::Layer,
         frame: u32,
     ) -> Option<Rc<ShapeTweenGeometry>> {
-        use q0s_format::shape_tween::{prepare_layer_morph, span_at};
+        use q0s_format::shape_tween::span_at;
 
         let span = span_at(layer, frame)?;
         let vector = |asset_id| match lookup.asset(asset_id) {
             Some(Asset::Vector(vector)) => Some(vector),
             _ => None,
         };
-        let endpoints =
-            || {
-                layer.placements.iter().enumerate().filter_map(|(index, p)| {
-                let is_source = p.frame == span.from
-                    && matches!(p.tween, Tween::Shape { to_frame, .. } if to_frame == span.to);
-                if !is_source && p.frame != span.to {
-                    return None;
-                }
-                let Target::Asset(id) = p.target else {
-                    return None;
-                };
-                Some((index, p.frame, p.transform, vector(id)?))
-            })
-            };
+        let endpoints = || layer_endpoints(layer, span, vector);
         let key = (q0rg_id, layer.layer_id, span.from, span.to);
         let validation = Rc::downgrade(lookup.shape_tween_validation.get_or_init(|| Rc::new(())));
         let cached = self
@@ -1628,6 +1686,7 @@ impl TextureCache {
                 // live drags that leave the document render revision stable.
                 let mut endpoints = endpoints();
                 cached
+                    .source
                     .endpoints
                     .iter()
                     .all(|(index, frame, transform, asset)| {
@@ -1642,21 +1701,8 @@ impl TextureCache {
                     })
                     && endpoints.next().is_none()
             });
-        let mut cached = match cached {
-            Some(cached) => cached,
-            None => CachedShapeTween {
-                key,
-                endpoints: endpoints()
-                    .map(|(index, frame, transform, asset)| {
-                        (index, frame, transform, asset.clone())
-                    })
-                    .collect(),
-                plan: prepare_layer_morph(layer, span, vector)?,
-                validated_for: std::rc::Weak::new(),
-                frames: VecDeque::new(),
-                frame_bytes: 0,
-            },
-        };
+        let mut cached = cached
+            .unwrap_or_else(|| CachedShapeTween::new(q0rg_id, layer.layer_id, span, endpoints()));
         cached.validated_for = validation;
         let progress = span.t.to_bits();
         let sample = if let Some(index) = cached
@@ -1668,18 +1714,12 @@ impl TextureCache {
             cached.frame_bytes -= sample.bytes;
             sample
         } else {
-            let morph = cached.plan.sample(span.t);
-            let geometry: ShapeTweenGeometry = morph
-                .placements()
-                .map(|(index, shapes)| (index, shapes.iter().map(ShapeTweenVector::new).collect()))
-                .collect();
-            let bytes = std::mem::size_of::<CachedShapeTweenFrame>()
-                + geometry.capacity() * std::mem::size_of::<(usize, Vec<ShapeTweenVector>)>()
-                + geometry
-                    .values()
-                    .flatten()
-                    .map(ShapeTweenVector::cache_bytes)
-                    .sum::<usize>();
+            let geometry = cached
+                .pending
+                .remove(&progress)
+                .and_then(|sample| sample.take())
+                .or_else(|| cached.source.geometry(span.t))?;
+            let bytes = tween_geometry_bytes(&geometry);
             CachedShapeTweenFrame {
                 progress,
                 geometry: Rc::new(geometry),
@@ -1694,7 +1734,7 @@ impl TextureCache {
             cached.frame_bytes += sample.bytes;
             cached.frames.push_back(sample);
         }
-        if self.shape_tweens.len() == 8 {
+        if self.shape_tweens.len() == SHAPE_TWEEN_CACHE_SPANS {
             self.shape_tweens.pop_front();
         }
         self.shape_tweens.push_back(cached);
@@ -2955,6 +2995,12 @@ impl TextureCache {
         let vector_render = std::mem::take(&mut self.vector_render_by_asset);
         let vector_group_fill = std::mem::take(&mut self.vector_group_fill_by_asset);
         let dense_fills = std::mem::take(&mut self.dense_fills);
+        let opening = std::mem::take(&mut self.opening_meshes);
+        let pending = self
+            .shape_tweens
+            .iter_mut()
+            .map(|tween| std::mem::take(&mut tween.pending))
+            .collect::<Vec<_>>();
         let vector_group_stroke = std::mem::take(&mut self.vector_group_stroke_by_asset);
         let vector_group_affine_stroke =
             std::mem::take(&mut self.vector_group_affine_stroke_by_key);
@@ -2967,6 +3013,8 @@ impl TextureCache {
             vector_render,
             vector_group_fill,
             dense_fills,
+            opening,
+            pending,
             vector_group_stroke,
             vector_group_affine_stroke,
             gradient_render,
@@ -2986,6 +3034,7 @@ impl TextureCache {
         self.shape_tweens.clear();
         self.vector_group_fill_by_asset.clear();
         self.dense_fills.clear();
+        self.opening_meshes.clear();
         self.vector_group_stroke_by_asset.clear();
         self.vector_group_affine_stroke_by_key.clear();
         self.gradient_render_by_asset.clear();
@@ -3111,6 +3160,7 @@ impl TextureCache {
         self.vector_render_by_asset.remove(&asset_id);
         self.vector_group_fill_by_asset.remove(&asset_id);
         self.dense_fills.remove(&asset_id);
+        self.invalidate_opening_asset(asset_id);
         self.vector_group_stroke_by_asset.remove(&asset_id);
         self.vector_group_affine_stroke_by_key
             .retain(|(id, _), _| *id != asset_id);
@@ -3173,6 +3223,11 @@ impl TextureCache {
         field_transform: Option<Affine>,
     ) {
         let mut render = self.vector_render_by_asset.remove(&asset_id);
+        let meshes = [
+            self.dense_fills.remove(&asset_id),
+            self.vector_group_fill_by_asset.remove(&asset_id),
+            self.vector_group_stroke_by_asset.remove(&asset_id),
+        ];
         #[cfg(feature = "appearance-mask-eraser")]
         let mut stages = self
             .selection_stage_mesh_by_key
@@ -3253,6 +3308,22 @@ impl TextureCache {
             }
         }
         let offset = egui::vec2(delta.x, delta.y);
+        // Releasing a drag moves both zoom levels. Keep the triangles;
+        // Arc::make_mut also preserves any already queued paint callback.
+        let caches = [
+            &mut self.dense_fills,
+            &mut self.vector_group_fill_by_asset,
+            &mut self.vector_group_stroke_by_asset,
+        ];
+        for (cache, entry) in caches.into_iter().zip(meshes) {
+            if let Some(mut fill) = entry {
+                for vertex in &mut Arc::make_mut(&mut fill.mesh).vertices {
+                    vertex.pos += offset;
+                }
+                fill.bounds = fill.bounds.translate(offset);
+                cache.insert(asset_id, fill);
+            }
+        }
         if let Some(geometry) = render.as_mut() {
             for point in geometry
                 .fill_vertices
@@ -3394,8 +3465,9 @@ impl TextureCache {
             return Some(cached.clone());
         }
         let stroke = vector.stroke?;
-        let geometry = self.vector_render_geometry(vector);
-        let cached = CachedVectorGroupFill::from_stroke(geometry, stroke.color)?;
+        let cached = self.take_opening_mesh(vector).or_else(|| {
+            CachedVectorGroupFill::from_stroke(self.vector_render_geometry(vector), stroke.color)
+        })?;
         self.vector_group_stroke_by_asset
             .insert(vector.asset_id, cached.clone());
         Some(cached)
@@ -4047,6 +4119,7 @@ impl TextureCache {
         self.vector_render_by_asset.insert(asset_id, seed.render);
         self.vector_group_fill_by_asset.remove(&asset_id);
         self.dense_fills.remove(&asset_id);
+        self.invalidate_opening_asset(asset_id);
         self.vector_group_stroke_by_asset.remove(&asset_id);
         self.vector_group_affine_stroke_by_key
             .retain(|(id, _), _| *id != asset_id);
@@ -9937,11 +10010,9 @@ impl LayerFrameIndex {
         self.resolved_frame = None;
     }
 
-    fn resolve_uncached(
-        &self,
-        layer: &q0s_format::v2::Layer,
-        frame: u32,
-    ) -> Vec<q0s_format::raster::ActivePlacementState> {
+    /// The held key on this layer, with the original placement indices.
+    /// An explicit blank key is an empty slice.
+    fn sources_at(&self, frame: u32) -> &[(u32, usize)] {
         let keyframe_count = self
             .keyframes
             .partition_point(|candidate| *candidate <= frame);
@@ -9949,7 +10020,7 @@ impl LayerFrameIndex {
             .checked_sub(1)
             .and_then(|index| self.keyframes.get(index))
         else {
-            return Vec::new();
+            return &[];
         };
         let start = self
             .placements_by_frame
@@ -9957,10 +10028,18 @@ impl LayerFrameIndex {
         let end = self
             .placements_by_frame
             .partition_point(|&(candidate, _)| candidate <= keyframe);
-        if start == end {
+        &self.placements_by_frame[start..end]
+    }
+
+    fn resolve_uncached(
+        &self,
+        layer: &q0s_format::v2::Layer,
+        frame: u32,
+    ) -> Vec<q0s_format::raster::ActivePlacementState> {
+        let source_slice = self.sources_at(frame);
+        let Some(&(keyframe, _)) = source_slice.first() else {
             return Vec::new();
-        }
-        let source_slice = &self.placements_by_frame[start..end];
+        };
         let has_forward_tween = source_slice.iter().any(|&(_, index)| {
             layer.placements[index]
                 .tween
@@ -14759,6 +14838,22 @@ mod tests {
                 <= SHAPE_TWEEN_CACHE_BYTES
         );
 
+        // Opening jobs use the ordinary shape tween cache. The same
+        // sample has identical geometry if requested before the worker
+        // finishes, and pending samples must not survive a live edit.
+        let mut opening = TextureCache::default();
+        opening.prepare_opening(&project, 0, (1, 1));
+        let original_source = opening.shape_tweens[0].source.clone();
+        assert_eq!(opening.shape_tweens[0].pending.len(), 15);
+        let warmed = opening.shape_tween_frame(&lookup, 1, layer, 4).unwrap();
+        assert_eq!(opening.shape_tweens[0].pending.len(), 14);
+        assert!(Arc::ptr_eq(
+            &opening.shape_tweens[0].source,
+            &original_source
+        ));
+        let mesh = |g: &ShapeTweenGeometry| g[&0][0].fill_mesh.as_ref().unwrap().mesh.clone();
+        assert_eq!(mesh(&warmed), mesh(&quarter));
+
         let mut edited = project.clone();
         *edited
             .assets
@@ -14772,6 +14867,16 @@ mod tests {
         assert!(
             !Rc::ptr_eq(&quarter, &after_edit),
             "an endpoint edit invalidates the samples"
+        );
+        let current = opening.shape_tween_frame(&lookup, 1, layer, 5).unwrap();
+        assert!(!Arc::ptr_eq(
+            &opening.shape_tweens[0].source,
+            &original_source
+        ));
+        assert!(opening.shape_tweens[0].pending.is_empty());
+        assert_eq!(
+            mesh(&current),
+            mesh(&cache.shape_tween_frame(&lookup, 1, layer, 5).unwrap())
         );
     }
 
