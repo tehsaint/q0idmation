@@ -351,10 +351,23 @@ pub fn flatten_path_within(
     tolerance: f32,
     max_samples: usize,
 ) -> Vec<Vec2> {
+    flatten_path_with_limits(path, tolerance, 1, max_samples)
+}
+
+/// Adaptive subdivision with a lower bound for detailed editing views.
+pub fn flatten_path_with_limits(
+    path: &crate::v2::Path,
+    tolerance: f32,
+    min_samples: usize,
+    max_samples: usize,
+) -> Vec<Vec2> {
     if path.anchors.len() < 2 {
         return path.anchors.iter().map(|anchor| anchor.point).collect();
     }
-    let mut out: Vec<Vec2> = vec![path.anchors[0].point];
+    let min_samples = min_samples.max(1);
+    let max_samples = max_samples.max(min_samples);
+    let mut out = Vec::with_capacity(path.anchors.len() + 1);
+    out.push(path.anchors[0].point);
     let segment_count = if path.closed {
         path.anchors.len()
     } else {
@@ -363,7 +376,11 @@ pub fn flatten_path_within(
     for i in 0..segment_count {
         let a = &path.anchors[i];
         let b = &path.anchors[(i + 1) % path.anchors.len()];
-        let samples = curve_steps(a, b, tolerance).min(max_samples.max(1));
+        if a.out_handle.is_none() && b.in_handle.is_none() {
+            out.push(b.point);
+            continue;
+        }
+        let samples = curve_steps(a, b, tolerance).clamp(min_samples, max_samples);
         sample_segment(a, b, samples, &mut out);
     }
     out
@@ -376,8 +393,10 @@ fn curve_steps(a: &crate::v2::Anchor, b: &crate::v2::Anchor, tolerance: f32) -> 
     let p2 = b.in_handle.unwrap_or(b.point);
     let p3 = b.point;
     let bend = |a: Vec2, b: Vec2, c: Vec2| {
-        let x = a.x - 2.0 * b.x + c.x;
-        let y = a.y - 2.0 * b.y + c.y;
+        // Keep the bound identical when the neighbouring fill traverses
+        // this edge backwards, even on a subdivision threshold.
+        let x = (a.x - b.x) + (c.x - b.x);
+        let y = (a.y - b.y) + (c.y - b.y);
         (x * x + y * y).sqrt()
     };
     let most = bend(p0, p1, p2).max(bend(p1, p2, p3));
@@ -404,27 +423,75 @@ fn sample_segment(
         out.push(p3);
         return;
     }
-    for i in 1..=samples {
-        let t = i as f32 / samples as f32;
-        out.push(cubic_bezier(p0, p1, p2, p3, t));
+    // Two paints meeting at a curve must submit bit-identical vertices.
+    // Evaluating B(t) and reverse(B)(1 - t) independently can leave one
+    // uncovered MSAA sample after zooming in. Count in integer steps.
+    let reverse = (p0.x, p0.y, p1.x, p1.y) > (p3.x, p3.y, p2.x, p2.y);
+    let (a, b, c, d) = if reverse {
+        (p3, p2, p1, p0)
+    } else {
+        (p0, p1, p2, p3)
+    };
+    for i in 1..samples {
+        let step = if reverse { samples - i } else { i };
+        out.push(cubic_bezier(a, b, c, d, step as f64 / samples as f64));
+    }
+    if samples > 0 {
+        out.push(p3);
     }
 }
 
-fn cubic_bezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+fn cubic_bezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f64) -> Vec2 {
     let mt = 1.0 - t;
     let a = mt * mt * mt;
     let b = 3.0 * mt * mt * t;
     let c = 3.0 * mt * t * t;
     let d = t * t * t;
-    Vec2::new(
-        a * p0.x + b * p1.x + c * p2.x + d * p3.x,
-        a * p0.y + b * p1.y + c * p2.y + d * p3.y,
-    )
+    let coord = |x, y, z, w| {
+        (a * f64::from(x) + b * f64::from(y) + c * f64::from(z) + d * f64::from(w)) as f32
+    };
+    Vec2::new(coord(p0.x, p1.x, p2.x, p3.x), coord(p0.y, p1.y, p2.y, p3.y))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_cubic_has_identical_samples_in_both_directions() {
+        use crate::v2::{Anchor, Path};
+        let mut path = Path {
+            closed: false,
+            anchors: vec![
+                Anchor {
+                    point: Vec2::new(567.1234, 29.1234),
+                    in_handle: None,
+                    out_handle: Some(Vec2::new(808.456, 49.9821)),
+                },
+                Anchor {
+                    point: Vec2::new(827.543, 33.1244),
+                    in_handle: Some(Vec2::new(670.504, 9.2149)),
+                    out_handle: None,
+                },
+            ],
+        };
+        let samples = |path: &Path| {
+            [
+                flatten_path(path, 31),
+                flatten_path_within(path, 0.008, 1024),
+                flatten_path_with_limits(path, 0.05, 16, 1024),
+            ]
+        };
+        let expected = samples(&path);
+        path.anchors.reverse();
+        for a in &mut path.anchors {
+            std::mem::swap(&mut a.in_handle, &mut a.out_handle);
+        }
+        for (mut reversed, forward) in samples(&path).into_iter().zip(expected) {
+            reversed.reverse();
+            assert_eq!(reversed, forward);
+        }
+    }
 
     /// Whether `point` is inside the non-zero union of `polygons`.
     fn covered(polygons: &[Vec<Vec2>], point: Vec2) -> bool {

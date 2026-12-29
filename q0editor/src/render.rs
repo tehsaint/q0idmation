@@ -26,9 +26,11 @@ use lyon_tessellation::{
     StrokeTessellator,
 };
 use q0s_format::transform::Affine;
+#[cfg(test)]
+use q0s_format::v2::Anchor;
 use q0s_format::v2::{
-    Anchor, Asset, BlendMode, GradientKind, LayerKey, LayerMetadata, Path as VPath, Placement,
-    PlacementFx, ProjectMeta, ProjectV2, Q0rg, Q0vAsset, Rgba, Target, Transform2D, Tween, Vec2,
+    Asset, BlendMode, GradientKind, LayerKey, LayerMetadata, Path as VPath, Placement, PlacementFx,
+    ProjectMeta, ProjectV2, Q0rg, Q0vAsset, Rgba, Target, Transform2D, Tween, Vec2,
     VectorAppearance, VectorAsset,
 };
 
@@ -13367,72 +13369,8 @@ pub fn flatten_path_for_stroke(path: &VPath) -> Vec<Vec2> {
 }
 
 pub fn flatten_path(path: &VPath) -> Vec<Vec2> {
-    if path.anchors.is_empty() {
-        return Vec::new();
-    }
-    if path.anchors.len() == 1 {
-        return vec![path.anchors[0].point];
-    }
-    let mut out: Vec<Vec2> = Vec::new();
-    out.push(path.anchors[0].point);
-    let segment_count = if path.closed {
-        path.anchors.len()
-    } else {
-        path.anchors.len() - 1
-    };
-    for i in 0..segment_count {
-        let a = &path.anchors[i];
-        let b = &path.anchors[(i + 1) % path.anchors.len()];
-        sample_segment(a, b, &mut out);
-    }
-    out
-}
-
-fn sample_segment(a: &Anchor, b: &Anchor, out: &mut Vec<Vec2>) {
-    let p0 = a.point;
-    let p1 = a.out_handle.unwrap_or(a.point);
-    let p2 = b.in_handle.unwrap_or(b.point);
-    let p3 = b.point;
-    let straight = a.out_handle.is_none() && b.in_handle.is_none();
-    if straight {
-        out.push(p3);
-        return;
-    }
-    let steps = bezier_steps(p0, p1, p2, p3);
-    for i in 1..=steps {
-        let t = i as f32 / steps as f32;
-        out.push(cubic_bezier(p0, p1, p2, p3, t));
-    }
-}
-
-/// How far, in stage pixels, a flattened curve may stray from the real one:
-/// curves of everyday sizes keep their sixteen steps.
-const BEZIER_TOLERANCE: f32 = 0.05;
-
-/// How many straight steps follow a curve closely enough. Small curves keep
-/// the sixteen they always had; big ones get as many as they need (Wang's
-/// bound), so a large circle stays round instead of showing its corners.
-fn bezier_steps(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> usize {
-    let bend = |a: Vec2, b: Vec2, c: Vec2| (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y);
-    let most = bend(p0, p1, p2).max(bend(p1, p2, p3));
-    let needed = (0.75 * most / BEZIER_TOLERANCE).sqrt().ceil();
-    if needed.is_finite() {
-        (needed as usize).clamp(BEZIER_SAMPLES_PER_SEGMENT, 1024)
-    } else {
-        BEZIER_SAMPLES_PER_SEGMENT
-    }
-}
-
-fn cubic_bezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
-    let mt = 1.0 - t;
-    let a = mt * mt * mt;
-    let b = 3.0 * mt * mt * t;
-    let c = 3.0 * mt * t * t;
-    let d = t * t * t;
-    Vec2::new(
-        a * p0.x + b * p1.x + c * p2.x + d * p3.x,
-        a * p0.y + b * p1.y + c * p2.y + d * p3.y,
-    )
+    // Keep short curves at sixteen samples while large shapes stay round.
+    q0s_format::geom::flatten_path_with_limits(path, 0.05, BEZIER_SAMPLES_PER_SEGMENT, 1024)
 }
 
 /// World-space coordinate of a local-space point under `t`. Kept as a

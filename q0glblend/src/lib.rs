@@ -403,6 +403,61 @@ fn gradient_index_type(vertices: usize) -> u32 {
     }
 }
 
+// Kept in the resident VBO only. The edit paths, hit tests, UVs, and
+// gradient coordinates all keep their exact authored positions.
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(C)]
+struct GradientVertex {
+    pos: [f32; 2],
+    outward: [i16; 2],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gradient_vertices(mesh: &Mesh, positions: &mut Vec<GradientVertex>, edges: &mut Vec<[f64; 2]>) {
+    // Adjacent triangles traverse their common edge in opposite directions.
+    // Sum unit edge normals so internal edges cancel and each boundary vertex
+    // follows its angle bisector, even where a long edge meets a short one.
+    // Use f64 so cancellation noise stays well below the normalization cutoff.
+    // This runs once on upload, never on pan/zoom.
+    edges.clear();
+    edges.resize(mesh.vertices.len(), [0.; 2]);
+    let mut winding = 0.0_f64;
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i, j, k) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let point = |i: usize| {
+            let p = mesh.vertices[i].pos;
+            (f64::from(p.x), f64::from(p.y))
+        };
+        let (a, b, c) = (point(i), point(j), point(k));
+        winding += (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        for (start, end, p, q) in [(i, j, a, b), (j, k, b, c), (k, i, c, a)] {
+            let (x, y) = (q.1 - p.1, p.0 - q.0);
+            let len = (x * x + y * y).sqrt();
+            if len > 0.0 {
+                for index in [start, end] {
+                    edges[index][0] += x / len;
+                    edges[index][1] += y / len;
+                }
+            }
+        }
+    }
+    positions.clear();
+    let sign = winding.signum() * f64::from(i16::MAX);
+    positions.extend(
+        mesh.vertices
+            .iter()
+            .zip(edges.iter())
+            .map(|(vertex, &[x, y])| {
+                let length = (x * x + y * y).sqrt();
+                let scale = if length > 1.0e-9 { sign / length } else { 0. };
+                GradientVertex {
+                    pos: [vertex.pos.x, vertex.pos.y],
+                    outward: [(x * scale).round() as i16, (y * scale).round() as i16],
+                }
+            }),
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn gradient_buffer_cost(vertices: usize, indices: usize) -> usize {
     let index_bytes = if gradient_index_type(vertices) == glow::UNSIGNED_SHORT {
@@ -411,7 +466,7 @@ fn gradient_buffer_cost(vertices: usize, indices: usize) -> usize {
         size_of::<u32>()
     };
     // Charge a minimum per VBO/EBO pair to bound the number of tiny objects.
-    (vertices * 2 * size_of::<f32>() + indices * index_bytes).max(12 * 1024)
+    (vertices * size_of::<GradientVertex>() + indices * index_bytes).max(12 * 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,7 +689,8 @@ struct GlResources {
     gradient_offscreen_uniform: Option<glow::UniformLocation>,
     gradient_buffers: HashMap<usize, CachedSolidMeshBuffers>,
     gradient_buffer_bytes: usize,
-    gradient_positions: Vec<[f32; 2]>,
+    gradient_positions: Vec<GradientVertex>,
+    gradient_edges: Vec<[f64; 2]>,
     gradient_indices: Vec<u16>,
     gradient_stop_data: Vec<f32>,
     /// The stops the stop texture holds now. Shapes imported together often
@@ -657,6 +713,7 @@ struct GlResources {
     filter_radius_uniform: Option<glow::UniformLocation>,
     combine_program: glow::Program,
     combine_body_uniform: Option<glow::UniformLocation>,
+    combine_glow_only_uniform: Option<glow::UniformLocation>,
     combine_glow_uniform: Option<glow::UniformLocation>,
     combine_body_uv_max_uniform: Option<glow::UniformLocation>,
     combine_glow_uv_max_uniform: Option<glow::UniformLocation>,
@@ -1279,6 +1336,26 @@ impl Default for VectorGroupFx {
 }
 
 impl VectorGroupFx {
+    /// Resolving a sharp shape into the glow texture loses which MSAA samples
+    /// it covered. Blending that pixel over a matching hole then exposes the
+    /// paper along the whole edge. Normal, full-opacity groups can instead
+    /// composite the glow first and cover the original samples with the body.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn direct_glow_body(
+        self,
+        mode: i32,
+        opacity: f32,
+        primitives: &[VectorGroupPrimitive],
+    ) -> bool {
+        self.has_glow()
+            && !self.has_blur()
+            && mode == blend_mode_tag(BlendMode::Normal)
+            && opacity == 1.0
+            && primitives.iter().all(
+                |p| matches!(p, VectorGroupPrimitive::Gradient { paint, .. } if !paint.additive),
+            )
+    }
+
     fn has_blur(self) -> bool {
         self.blur_radius_points[0] > 0.5 || self.blur_radius_points[1] > 0.5
     }
@@ -1438,6 +1515,7 @@ fn filtered_group_signature(
                     push_signature_f32(&mut signature, value);
                 }
                 signature.push(u64::from(transform.fixed_screen_offset));
+                signature.push(u64::from(paint.additive));
                 for value in [
                     paint.source_bounds.left(),
                     paint.source_bounds.top(),
@@ -2252,6 +2330,7 @@ impl GlResources {
         let filter_radius_uniform = gl.get_uniform_location(filter_program, "u_radius");
         let combine_program = create_filter_combine_program(gl)?;
         let combine_body_uniform = gl.get_uniform_location(combine_program, "u_body");
+        let combine_glow_only_uniform = gl.get_uniform_location(combine_program, "u_glow_only");
         let combine_glow_uniform = gl.get_uniform_location(combine_program, "u_glow");
         let combine_body_uv_max_uniform = gl.get_uniform_location(combine_program, "u_body_uv_max");
         let combine_glow_uv_max_uniform = gl.get_uniform_location(combine_program, "u_glow_uv_max");
@@ -2348,6 +2427,7 @@ impl GlResources {
             gradient_buffers: HashMap::new(),
             gradient_buffer_bytes: 0,
             gradient_positions: Vec::new(),
+            gradient_edges: Vec::new(),
             gradient_indices: Vec::new(),
             gradient_stop_data: vec![0.0; 256 * 2 * 4],
             gradient_stops_uploaded: Vec::new(),
@@ -2363,6 +2443,7 @@ impl GlResources {
             filter_radius_uniform,
             combine_program,
             combine_body_uniform,
+            combine_glow_only_uniform,
             combine_glow_uniform,
             combine_body_uv_max_uniform,
             combine_glow_uv_max_uniform,
@@ -2737,8 +2818,7 @@ impl GlResources {
         let vbo = gl.create_buffer().expect("create gradient mesh VBO");
         let ebo = gl.create_buffer().expect("create gradient mesh EBO");
         let positions = &mut self.gradient_positions;
-        positions.clear();
-        positions.extend(mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]));
+        gradient_vertices(mesh, positions, &mut self.gradient_edges);
         let vertex_bytes = std::slice::from_raw_parts(
             positions.as_ptr().cast::<u8>(),
             std::mem::size_of_val(positions.as_slice()),
@@ -2935,7 +3015,10 @@ impl GlResources {
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
         gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+        gl.enable_vertex_attrib_array(1);
+        let stride = size_of::<GradientVertex>() as i32;
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::SHORT, true, stride, 8);
         gl.uniform_2_f32(
             self.gradient_source_origin_uniform.as_ref(),
             paint.transform.source_origin.x,
@@ -3268,6 +3351,7 @@ impl GlResources {
     unsafe fn combine_body_and_glow(
         &mut self,
         gl: &glow::Context,
+        glow_only: bool,
         body: glow::Texture,
         body_size: (i32, i32),
         body_region: CallbackRegion,
@@ -3288,6 +3372,10 @@ impl GlResources {
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(body));
         gl.uniform_1_i32(self.combine_body_uniform.as_ref(), 0);
+        gl.uniform_1_i32(
+            self.combine_glow_only_uniform.as_ref(),
+            i32::from(glow_only),
+        );
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(glow_mask));
         gl.uniform_1_i32(self.combine_glow_uniform.as_ref(), 1);
@@ -3455,6 +3543,25 @@ impl GlResources {
         );
     }
 
+    /// Both solid vector fills and gradients live in the same mesh buffers.
+    /// The filtered cache stores just the glow on this path, so hits and
+    /// misses paint the same sharp geometry onto the destination.
+    unsafe fn draw_glow_body(
+        &mut self,
+        gl: &glow::Context,
+        primitives: &[VectorGroupPrimitive],
+        region: CallbackRegion,
+        pixels_per_point: f32,
+        screen_size_px: [u32; 2],
+    ) {
+        self.begin_screen_gradients(gl, region, pixels_per_point, screen_size_px);
+        for primitive in primitives {
+            if let VectorGroupPrimitive::Gradient { mesh, paint } = primitive {
+                self.draw_gradient_raw(gl, mesh, paint);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn paint_vector_group(
         &mut self,
@@ -3471,6 +3578,7 @@ impl GlResources {
         cache_active: bool,
     ) {
         self.gpu_filter_timer.poll_one(gl);
+        let direct_body = fx.direct_glow_body(mode, opacity, primitives);
         let filtered = fx.has_blur() || fx.has_glow();
         let callback_cpu_started = filtered.then(std::time::Instant::now);
         let cache_signature = cache_active
@@ -3512,6 +3620,9 @@ impl GlResources {
                     self.paint_opaque_fixed(gl, texture, mode, cached_region, false, opacity, None);
                 } else {
                     self.paint(gl, texture, mode, cached_region, false, opacity, None);
+                }
+                if direct_body {
+                    self.draw_glow_body(gl, primitives, region, pixels_per_point, screen_size_px);
                 }
                 if let Some(started) = callback_cpu_started {
                     let nanoseconds = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -3910,6 +4021,7 @@ impl GlResources {
             if has_blur {
                 self.combine_body_and_glow(
                     gl,
+                    false,
                     source_texture,
                     source_size,
                     source_region,
@@ -3926,6 +4038,7 @@ impl GlResources {
             } else {
                 self.combine_body_and_glow(
                     gl,
+                    direct_body,
                     self.group_texture,
                     self.group_size,
                     region,
@@ -3974,6 +4087,9 @@ impl GlResources {
             self.paint_opaque_fixed(gl, source_texture, mode, group_region, false, opacity, None);
         } else {
             self.paint(gl, source_texture, mode, group_region, false, opacity, None);
+        }
+        if direct_body {
+            self.draw_glow_body(gl, primitives, region, pixels_per_point, screen_size_px);
         }
         if let Some(index) = gpu_timer_query {
             self.gpu_filter_timer.end_sample(gl, index);
@@ -4886,6 +5002,11 @@ void main() {
 unsafe fn create_gradient_program(gl: &glow::Context) -> Result<glow::Program, String> {
     const VERTEX: &str = r#"#version 140
 in vec2 a_pos;
+in vec2 a_outward;
+uniform int u_uniform;
+uniform vec4 u_uniform_color;
+uniform vec4 u_tint;
+uniform int u_additive;
 uniform vec2 u_screen_size;
 uniform vec2 u_screen_offset;
 uniform int u_offscreen;
@@ -4901,6 +5022,15 @@ vec2 apply_linear(vec2 value) {
 }
 void main() {
     vec2 screen = u_target_origin + apply_linear(a_pos - u_source_origin) - u_screen_offset;
+    // Reparenting a cutout changes the rounding of its local coordinates.
+    // Bridge only subpixel rounding error, at most 1/64 of a screen point,
+    // and never double-paint translucent or additive edges.
+    if (u_uniform != 0 && u_uniform_color.a == 1.0 && u_tint.a == 1.0 && u_additive == 0) {
+        vec2 guard = apply_linear(a_outward);
+        float scale = length(guard);
+        float overlap = clamp(0.00025 * scale, 1.0 / 128.0, 1.0 / 64.0);
+        screen += guard * min(0.005, overlap / max(scale, 0.000001));
+    }
     float ndc_y = u_offscreen != 0
         ? 2.0 * screen.y / u_screen_size.y - 1.0
         : 1.0 - 2.0 * screen.y / u_screen_size.y;
@@ -4998,6 +5128,7 @@ void main() {
     gl.attach_shader(program, vertex);
     gl.attach_shader(program, fragment);
     gl.bind_attrib_location(program, 0, "a_pos");
+    gl.bind_attrib_location(program, 1, "a_outward");
     gl.link_program(program);
     gl.delete_shader(vertex);
     gl.delete_shader(fragment);
@@ -5115,6 +5246,7 @@ void main() {
 "#;
     const FRAGMENT: &str = r#"#version 140
 uniform sampler2D u_body;
+uniform bool u_glow_only;
 uniform sampler2D u_glow;
 uniform vec2 u_body_uv_max;
 uniform vec2 u_glow_uv_max;
@@ -5123,7 +5255,7 @@ uniform float u_glow_strength;
 in vec2 v_uv;
 out vec4 out_color;
 void main() {
-    vec4 body = texture(u_body, v_uv * u_body_uv_max);
+    vec4 body = u_glow_only ? vec4(0.0) : texture(u_body, v_uv * u_body_uv_max);
     float glow_alpha = clamp(texture(u_glow, v_uv * u_glow_uv_max).a * u_glow_color.a * u_glow_strength, 0.0, 1.0);
     vec4 glow = vec4(u_glow_color.rgb * glow_alpha, glow_alpha);
     out_color = body + glow * (1.0 - body.a);
@@ -5311,16 +5443,103 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn opaque_edge_guard_keeps_interior_points_and_follows_either_winding() {
+        let mut mesh = Mesh::default();
+        for p in [
+            pos2(0., 0.),
+            pos2(2., 0.),
+            pos2(2., 2.),
+            pos2(0., 2.),
+            pos2(1., 1.),
+        ] {
+            mesh.colored_vertex(p, Color32::WHITE);
+        }
+        mesh.indices = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let mut vertices = Vec::new();
+        let mut edges = Vec::new();
+        for _ in 0..2 {
+            gradient_vertices(&mesh, &mut vertices, &mut edges);
+            assert_eq!(vertices[4].outward, [0; 2]);
+            assert!(vertices[0].outward.iter().all(|&d| d < 0));
+            assert!(vertices[2].outward.iter().all(|&d| d > 0));
+            mesh.indices.reverse();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_unfiltered_normal_bodies_can_cover_the_original_glow_samples() {
+        let mut group = [VectorGroupPrimitive::Gradient {
+            mesh: Arc::new(Mesh::default()),
+            paint: GradientMeshPaint {
+                transform: CachedMeshTransform {
+                    source_origin: Pos2::ZERO,
+                    target_origin: Pos2::ZERO,
+                    linear: [1., 0., 0., 1.],
+                    fixed_screen_offset: false,
+                },
+                source_bounds: Rect::from_min_max(Pos2::ZERO, pos2(10., 10.)),
+                gradient_inverse: [1., 0., 0., 1., 0., 0.],
+                kind: GradientKind::Linear,
+                stops: Arc::default(),
+                tint: Color32::WHITE,
+                color_transform: ColorTransform::default(),
+                additive: false,
+            },
+        }];
+        let fx = VectorGroupFx {
+            glow_radius_points: [50., 40.],
+            glow_color: Color32::GREEN,
+            glow_strength: 0.38,
+            ..Default::default()
+        };
+        let normal = blend_mode_tag(BlendMode::Normal);
+        assert!(fx.direct_glow_body(normal, 1., &group));
+        assert!(!fx.direct_glow_body(normal, 0.75, &group));
+        assert!(!fx.direct_glow_body(blend_mode_tag(BlendMode::Add), 1., &group));
+        let blurred = VectorGroupFx {
+            blur_radius_points: [2., 2.],
+            ..fx
+        };
+        assert!(!blurred.direct_glow_body(normal, 1., &group));
+        let region = CallbackRegion {
+            left: 0,
+            bottom: 0,
+            width: 10,
+            height: 10,
+            source_uv_min: [0.; 2],
+            source_uv_max: [1.; 2],
+        };
+        let key = |primitives: &[VectorGroupPrimitive]| {
+            filtered_group_signature(primitives, normal, true, 1., fx, region, 1., [100, 100])
+                .unwrap()
+        };
+        let glow_only = key(&group);
+        if let VectorGroupPrimitive::Gradient { paint, .. } = &mut group[0] {
+            paint.additive = true;
+        }
+        assert!(!fx.direct_glow_body(normal, 1., &group));
+        assert_ne!(glow_only, key(&group));
+        group[0] = VectorGroupPrimitive::Solid(Mesh::default());
+        assert!(!fx.direct_glow_body(normal, 1., &group));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn vector_buffers_keep_a_large_sheet_and_evict_dead_then_cold_meshes() {
         assert_eq!(gradient_index_type(65_535), glow::UNSIGNED_SHORT);
         assert_eq!(gradient_index_type(65_536), glow::UNSIGNED_INT);
-        assert_eq!(gradient_buffer_cost(50_000, 150_000), 700_000);
+        assert_eq!(gradient_buffer_cost(50_000, 150_000), 900_000);
         let small = gradient_buffer_cost(12, 30);
         let hot = 9_000 * small;
         assert!(gradient_evictions(hot, small, std::iter::empty()).is_empty());
         let large = gradient_buffer_cost(1_000_000, 3_000_000);
-        assert_eq!(large, 20_000_000);
-        let entries = [(1, true, 10, large), (2, true, 1, large), (3, false, 20, large)];
+        assert_eq!(large, 24_000_000);
+        let entries = [
+            (1, true, 10, large),
+            (2, true, 1, large),
+            (3, false, 20, large),
+        ];
         let evicted = gradient_evictions(GRADIENT_BUFFER_BUDGET, large, entries.into_iter());
         assert_eq!(evicted, [3, 2]);
     }

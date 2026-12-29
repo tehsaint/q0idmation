@@ -44,7 +44,19 @@ fn eligible(vector: &VectorAsset) -> bool {
     vector.fill.is_some() && vector.stroke.is_none()
 }
 
-fn fits_view(transform: Affine, view: &StageView) -> bool {
+fn adaptive(vector: &VectorAsset) -> bool {
+    anchor_count(vector) >= MIN_ANCHORS
+        || vector.paths.iter().any(|path| {
+            path.closed
+                && path.anchors.len() >= 3
+                && path
+                    .anchors
+                    .iter()
+                    .any(|a| a.in_handle.is_some() || a.out_handle.is_some())
+        })
+}
+
+pub(super) fn fits_view(transform: Affine, view: &StageView) -> bool {
     let t = Affine::compose(view.screen_transform(), transform);
     // Bound the largest singular value, including skew and nonuniform scales.
     let (a, b, c, d) = (t.a11.abs(), t.a12.abs(), t.a21.abs(), t.a22.abs());
@@ -53,15 +65,15 @@ fn fits_view(transform: Affine, view: &StageView) -> bool {
 
 fn build_fill(vector: &VectorAsset) -> Option<CachedVectorGroupFill> {
     let color = vector.fill?;
-    let dense = anchor_count(vector) >= MIN_ANCHORS;
     let contours: Vec<Vec<Pos2>> = vector
         .paths
         .iter()
         .filter(|p| p.closed)
         .map(|path| {
-            // Two curved edges can enclose a lens or a hole. Keep the original
-            // sampling there even if both would round down to straight lines.
-            let points = if !dense || path.anchors.len() < 3 {
+            // A cut-out and its hole must use the same sampling, regardless
+            // of the number of anchors elsewhere in either drawing. Keep
+            // full detail on two-arc lenses so they cannot collapse to lines.
+            let points = if path.anchors.len() < 3 {
                 flatten_path(path)
             } else {
                 q0s_format::geom::flatten_path_within(path, LOCAL_TOLERANCE, 1024)
@@ -109,10 +121,16 @@ impl TextureCache {
             if let Some(fill) = self.dense_fills.get(&vector.asset_id) {
                 return Some(fill.clone());
             }
-            if eligible(vector) && anchor_count(vector) >= MIN_ANCHORS {
-                if let Some(fill) = build_fill(vector) {
-                    self.dense_fills.insert(vector.asset_id, fill.clone());
-                    return Some(fill);
+            if eligible(vector) {
+                if adaptive(vector) {
+                    if let Some(fill) = build_fill(vector) {
+                        #[cfg(test)]
+                        {
+                            self.vector_render_geometry_build_count += 1;
+                        }
+                        self.dense_fills.insert(vector.asset_id, fill.clone());
+                        return Some(fill);
+                    }
                 }
             }
         }
@@ -229,7 +247,7 @@ impl PreparedVectors {
             for (v, fill, bounds) in batches.flatten() {
                 let cache = if v.stroke.is_some() {
                     &mut prepared.strokes
-                } else if anchor_count(v) >= MIN_ANCHORS {
+                } else if adaptive(v) {
                     &mut prepared.dense
                 } else {
                     &mut prepared.fills
@@ -342,6 +360,53 @@ mod tests {
         cache.invalidate_asset(1);
         assert!(cache.dense_fills.is_empty());
         assert!(cache.vector_group_fill_by_asset.is_empty());
+    }
+
+    #[test]
+    fn a_small_cutout_and_a_dense_drawing_share_the_same_edge_at_both_zoom_levels() {
+        let mut body = detailed_fill();
+        let mut inset = Path {
+            closed: true,
+            anchors: [(4., 0.), (0., 4.), (-4., 0.), (0., -4.)]
+                .map(|(x, y)| Anchor {
+                    point: Vec2::new(x, y),
+                    in_handle: Some(Vec2::new(x + 0.55 * y, y - 0.55 * x)),
+                    out_handle: Some(Vec2::new(x - 0.55 * y, y + 0.55 * x)),
+                })
+                .to_vec(),
+        };
+        body.paths[1] = inset.clone();
+        inset.anchors.reverse();
+        for a in &mut inset.anchors {
+            std::mem::swap(&mut a.in_handle, &mut a.out_handle);
+        }
+        let piece = VectorAsset {
+            asset_id: 2,
+            paths: vec![inset],
+            fill: body.fill,
+            stroke: None,
+        };
+        let mut cache = TextureCache::default();
+        for scale in [0.7, 11.99, 12.01, 43.39] {
+            let view = StageView {
+                origin: pos2(-61.4, 18.7),
+                scale,
+                stage_rect: Rect::EVERYTHING,
+                edit_transform: Affine::IDENTITY,
+            };
+            let contour = |mesh: &Mesh| {
+                mesh.vertices
+                    .iter()
+                    .filter(|v| v.pos.distance(Pos2::ZERO) < 6.0)
+                    .map(|v| (v.pos.x.to_bits(), v.pos.y.to_bits()))
+                    .collect::<HashSet<_>>()
+            };
+            let outer = cache.stage_fill(&body, Affine::IDENTITY, &view).unwrap();
+            let inner = cache.stage_fill(&piece, Affine::IDENTITY, &view).unwrap();
+            let hole = contour(&outer.mesh);
+            assert!(hole.len() > 4);
+            assert_eq!(hole, contour(&inner.mesh), "at scale {scale}");
+        }
     }
 
     #[test]
