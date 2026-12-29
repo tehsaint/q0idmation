@@ -475,7 +475,7 @@ fn render_format_settings(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label("filename prefix");
-                ui.text_edit_singleline(&mut state.sequence_prefix);
+                crate::ui::name_edit::text(ui, &mut state.sequence_prefix);
                 ui.label("_0001.png");
             });
             crate::ui::switch(ui, &mut state.transparent, "transparent background");
@@ -489,7 +489,7 @@ fn render_format_settings(
             if state.sequence_create_subfolder || crate::platform::EXPORTS_IN_APP {
                 ui.horizontal(|ui| {
                     ui.label("subfolder");
-                    ui.text_edit_singleline(&mut state.sequence_subfolder);
+                    crate::ui::name_edit::text(ui, &mut state.sequence_subfolder);
                 });
             }
             ui.label(
@@ -724,7 +724,7 @@ fn in_app_output(ui: &mut egui::Ui, state: &mut Q0EncState, dim: egui::Color32) 
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let field = egui::TextEdit::singleline(&mut name).desired_width(ui.available_width());
-        if ui.add(field).changed() {
+        if crate::ui::name_edit::field(ui, field).changed() {
             // Only the last component counts, so a name can never leave the folder.
             if let Some(name) = Path::new(name.trim()).file_name() {
                 state.output_text = output.with_file_name(name).display().to_string();

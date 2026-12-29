@@ -541,7 +541,7 @@ fn card_tab(app: &mut EditorApp, ui: &mut Ui) {
         .spacing([14.0, 8.0])
         .show(ui, |ui| {
             ui.label("Name");
-            ui.text_edit_singleline(&mut meta.name);
+            crate::ui::name_edit::text(ui, &mut meta.name);
             ui.end_row();
             ui.label("Id")
                 .on_hover_text("Unique, like yourname.pluginname. Changing it makes a new plugin.");
@@ -746,7 +746,8 @@ fn settings_tab(app: &mut EditorApp, ui: &mut Ui) {
                                 );
                             }
                             ui.label("label");
-                            ui.add(
+                            crate::ui::name_edit::field(
+                                ui,
                                 egui::TextEdit::singleline(&mut decl.label).desired_width(150.0),
                             );
                             ui.with_layout(

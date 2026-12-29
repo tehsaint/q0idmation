@@ -836,7 +836,7 @@ pub fn render_editor(app: &mut EditorApp, ctx: &egui::Context) {
             ui.separator();
             ui.label(egui::RichText::new("Preset library").strong());
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut state.preset_name);
+                crate::ui::name_edit::text(ui, &mut state.preset_name);
                 if ui.button("Save current").clicked() {
                     let name = state.preset_name.trim();
                     if !name.is_empty() {
@@ -859,7 +859,7 @@ pub fn render_editor(app: &mut EditorApp, ctx: &egui::Context) {
             let mut delete = None;
             for (index, preset) in app.settings.easing_presets.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    let rename = ui.text_edit_singleline(&mut preset.name);
+                    let rename = crate::ui::name_edit::text(ui, &mut preset.name);
                     if rename.changed() {
                         preset.name = preset.name.chars().take(80).collect();
                         save_settings = true;

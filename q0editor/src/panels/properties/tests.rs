@@ -111,6 +111,45 @@ fn click(ctx: &egui::Context, app: &mut EditorApp, pos: egui::Pos2) {
 }
 
 #[test]
+fn rename_new_scene_replaces_the_default_inside_its_row() {
+    let mut app = EditorApp::default();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    app.settings.theme.apply(&ctx);
+    app.handle(&ctx, Action::AddScene);
+    let scene_id = app.session.scene_rename.as_ref().unwrap().scene_id;
+    let out = draw(&ctx, &mut app, vec![], stage::render);
+    let field = out.platform_output.ime.unwrap().rect;
+    assert!(field.right() < 380.0);
+    draw(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Text("звёзды".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            },
+        ],
+        stage::render,
+    );
+    app.flush_pending_actions();
+    let scene = app
+        .state
+        .project
+        .scenes()
+        .into_iter()
+        .find(|s| s.scene_id == scene_id)
+        .unwrap();
+    assert_eq!(scene.name, "звёзды");
+    let out = draw(&ctx, &mut app, vec![], stage::render);
+    assert!(field.contains(label(&out, "звёзды").unwrap()));
+}
+
+#[test]
 fn legacy_loop_reports_its_actual_start_and_can_restart_from_one() {
     let mut app = EditorApp::default();
     app.state.project.q0rgs[0].frame_count = 618;

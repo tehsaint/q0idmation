@@ -142,7 +142,8 @@ fn choices(ui: &mut Ui, draft: &mut NewProjectSpec, colors: &Colors) {
     let compact = ui.available_height() < 428.;
     let gap = if !compact { 13. } else { 7. };
     label(ui, "Project name");
-    ui.add(
+    crate::ui::name_edit::field(
+        ui,
         egui::TextEdit::singleline(&mut draft.name)
             .hint_text("untitled")
             .font(FontId::proportional(16.))

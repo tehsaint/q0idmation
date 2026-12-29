@@ -1598,7 +1598,8 @@ pub(crate) fn render_manager(app: &mut EditorApp, ctx: &Context) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.add(
+                    crate::ui::name_edit::field(
+                        ui,
                         egui::TextEdit::singleline(&mut workspace.preset_name)
                             .char_limit(64)
                             .desired_width(240.0)

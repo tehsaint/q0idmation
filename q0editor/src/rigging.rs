@@ -2129,7 +2129,7 @@ fn render_selected_node_numeric(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, 
     let mut changed = false;
     ui.add_space(5.0);
     ui.label(egui::RichText::new("Bone properties").strong().small());
-    changed |= ui.text_edit_singleline(&mut node.name).changed();
+    changed |= crate::ui::name_edit::text(ui, &mut node.name).changed();
     egui::Grid::new("rig_node_numeric")
         .num_columns(2)
         .show(ui, |ui| {
@@ -2289,7 +2289,7 @@ fn render_pro_controls(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
     let delete;
     {
         let control = &mut rig.controls[index];
-        changed |= ui.text_edit_singleline(&mut control.name).changed();
+        changed |= crate::ui::name_edit::text(ui, &mut control.name).changed();
         changed |= ui
             .checkbox(&mut control.public_in_simple, "Visible in Simple")
             .changed();
@@ -2788,7 +2788,7 @@ fn render_pose_library(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         let mut drive = false;
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                rename = ui.text_edit_singleline(&mut name).changed();
+                rename = crate::ui::name_edit::text(ui, &mut name).changed();
                 apply = ui.button("Apply").clicked();
                 if app.session.rig_mode == RigMode::Pro {
                     blend = ui
@@ -4541,7 +4541,7 @@ fn render_pro_variants(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16) {
         let mut delete = false;
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                rename = ui.text_edit_singleline(&mut name).changed();
+                rename = crate::ui::name_edit::text(ui, &mut name).changed();
                 ui.label(format!("instance #{}", variant.instance_id));
                 delete = icon_button(ui, Icon::Delete, "Delete variant set").clicked();
             });

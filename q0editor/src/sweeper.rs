@@ -1802,7 +1802,10 @@ fn record_prompt(app: &mut EditorApp, ui: &mut Ui) {
                 "You have the fastest time for {} level. Please type your name:",
                 level.label().to_lowercase()
             ));
-            let field = ui.add(egui::TextEdit::singleline(name).desired_width(180.0));
+            let field = crate::ui::name_edit::field(
+                ui,
+                egui::TextEdit::singleline(name).desired_width(180.0),
+            );
             let entered =
                 field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui.button("OK").clicked() || entered {

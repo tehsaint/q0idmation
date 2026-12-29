@@ -1609,7 +1609,8 @@ impl Edit {
     }
 
     pub(crate) fn text(&mut self, ui: &mut Ui, value: &mut String, width: f32) {
-        let response = ui.add(egui::TextEdit::singleline(value).desired_width(width));
+        let response =
+            crate::ui::name_edit::field(ui, egui::TextEdit::singleline(value).desired_width(width));
         self.note(&response);
     }
 

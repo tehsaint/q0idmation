@@ -1,4 +1,5 @@
 //! Small, font-independent controls shared by the editor's working panels.
+pub(crate) mod name_edit;
 pub(crate) mod pasteboard;
 mod surfaces;
 
@@ -922,7 +923,7 @@ pub(crate) fn switch_mixed(ui: &mut Ui, on: &mut bool, mixed: bool, text: &str) 
 }
 
 /// The theme's accent, or egui's selection colour before a theme is applied.
-fn accent(ui: &Ui) -> Color32 {
+pub(crate) fn accent(ui: &Ui) -> Color32 {
     match chrome(ui.ctx()).accent {
         Color32::TRANSPARENT => ui.visuals().selection.bg_fill,
         accent => accent,

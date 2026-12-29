@@ -2758,7 +2758,14 @@ impl BlockEditor {
             return apply_field(program, &editing.path, &editing.kind, text);
         }
         if editing.fresh {
-            response.request_focus();
+            if matches!(
+                editing.kind,
+                FieldKind::Name | FieldKind::FnName | FieldKind::Callee | FieldKind::Handler
+            ) {
+                crate::ui::name_edit::start(ui.ctx(), id, &editing.text);
+            } else {
+                response.request_focus();
+            }
             editing.fresh = false;
             return false;
         }

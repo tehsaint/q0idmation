@@ -169,13 +169,14 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Name");
-                    let name = ui.add(
+                    let name = crate::ui::name_edit::field(
+                        ui,
                         egui::TextEdit::singleline(&mut prompt.name)
                             .desired_width(260.0)
                             .hint_text("Symbol name"),
                     );
                     if !prompt.focused {
-                        name.request_focus();
+                        crate::ui::name_edit::start(ctx, name.id, &prompt.name);
                         prompt.focused = true;
                     }
                     if name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -205,7 +206,8 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
                     ui.end_row();
 
                     ui.label("New folder");
-                    ui.add(
+                    crate::ui::name_edit::field(
+                        ui,
                         egui::TextEdit::singleline(&mut prompt.new_folder)
                             .desired_width(260.0)
                             .hint_text("optional: made inside the folder above"),

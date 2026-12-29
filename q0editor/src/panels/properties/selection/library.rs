@@ -309,7 +309,8 @@ pub(super) fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
         let q0rg = &app.state.project.q0rgs[q0rg_idx];
         if !is_group {
             let name = c::row(ui, "Name", |ui| {
-                ui.add(
+                crate::ui::name_edit::field(
+                    ui,
                     egui::TextEdit::singleline(&mut name_draft).desired_width(ui.available_width()),
                 )
             });

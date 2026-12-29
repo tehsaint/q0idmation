@@ -646,7 +646,8 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
                         .strong()
                         .color(ui.visuals().weak_text_color()),
                 );
-                ui.add(
+                crate::ui::name_edit::field(
+                    ui,
                     egui::TextEdit::singleline(&mut studio.name)
                         .desired_width(170.0)
                         .frame(false)
@@ -1412,7 +1413,7 @@ fn outliner(studio: &mut ModelStudio, ui: &mut Ui) {
                 let node = &mut studio.model.nodes[usize::from(bone)];
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut node.name);
+                    crate::ui::name_edit::text(ui, &mut node.name);
                 });
                 ui.horizontal(|ui| {
                     ui.label("Length");
@@ -1433,7 +1434,7 @@ fn outliner(studio: &mut ModelStudio, ui: &mut Ui) {
             if let Some(mesh) = studio.model.meshes.get_mut(studio.mesh) {
                 ui.horizontal(|ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut mesh.name);
+                    crate::ui::name_edit::text(ui, &mut mesh.name);
                 });
             }
         }
@@ -1604,7 +1605,7 @@ fn material(studio: &mut ModelStudio, ui: &mut Ui) {
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
                 ui.label("Name");
-                changed |= ui.text_edit_singleline(&mut material.name).changed();
+                changed |= crate::ui::name_edit::text(ui, &mut material.name).changed();
                 ui.end_row();
                 ui.label("Colour");
                 changed |= edit_color(ui, &mut material.color);
@@ -1906,7 +1907,10 @@ fn animation_bar(studio: &mut ModelStudio, ui: &mut Ui, fps: u16) {
         }
         let mut remove = false;
         if let Some(clip) = studio.clip.and_then(|c| studio.model.clips.get_mut(c)) {
-            ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(110.0));
+            crate::ui::name_edit::field(
+                ui,
+                egui::TextEdit::singleline(&mut clip.name).desired_width(110.0),
+            );
             ui.label("Length");
             if ui
                 .add(

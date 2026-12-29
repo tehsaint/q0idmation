@@ -295,12 +295,14 @@ fn render_selection_details(
             });
             ui.add_space(5.0);
 
+            let alias_id = ui.make_persistent_id(("dependency_alias", node_id));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open").clicked() {
                     app.queue(Action::OpenProjectDependency(node_id));
                 }
                 if ui.button("Rename").clicked() {
                     app.session.project_graph_rename = Some((node_id, node.alias.clone()));
+                    crate::ui::name_edit::start(ui.ctx(), alias_id, &node.alias);
                 }
                 if matches!(node.source, ProjectDependencySource::External(_)) {
                     if ui.button("Relink...").clicked() {
@@ -338,16 +340,22 @@ fn render_selection_details(
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Alias");
-                        let response = ui.add_sized(
-                            [220.0, 24.0],
-                            egui::TextEdit::singleline(&mut alias).hint_text("q0lang alias"),
+                        let response = crate::ui::name_edit::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut alias)
+                                .id(alias_id)
+                                .desired_width(220.0)
+                                .hint_text("q0lang alias"),
                         );
                         let enter = response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         if ui.button("Apply").clicked() || enter {
                             app.queue(Action::RenameProjectDependency(node_id, alias.clone()));
                             app.session.project_graph_rename = None;
-                        } else if ui.button("Cancel").clicked() {
+                        } else if ui.button("Cancel").clicked()
+                            || (response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                        {
                             app.session.project_graph_rename = None;
                         } else {
                             app.session.project_graph_rename = Some((rename_id, alias));

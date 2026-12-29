@@ -251,7 +251,8 @@ fn advanced_brush_library_card(ui: &mut Ui, entry: &BrushLibraryEntry, selected:
 pub(super) fn preset_actions(app: &mut EditorApp, ui: &mut Ui) {
     c::header(ui, Mark::Icon(Icon::Library), "Save current brush");
     ui.horizontal_wrapped(|ui| {
-        ui.add(
+        crate::ui::name_edit::field(
+            ui,
             egui::TextEdit::singleline(&mut app.session.advanced_brush_preset_name)
                 .desired_width((ui.available_width() - 175.).clamp(84., 220.)),
         );

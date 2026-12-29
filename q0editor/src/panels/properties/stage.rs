@@ -19,7 +19,10 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
     });
     ui.add_space(2.);
     let name = c::row(ui, "Name", |ui| {
-        ui.add(egui::TextEdit::singleline(&mut meta.name).desired_width(ui.available_width()))
+        crate::ui::name_edit::field(
+            ui,
+            egui::TextEdit::singleline(&mut meta.name).desired_width(ui.available_width()),
+        )
     });
     let name_snapshot = c::first_text_edit(ui, &name);
     let h = c::height(ui);
@@ -140,8 +143,15 @@ fn canvas_preview(ui: &Ui, rect: egui::Rect, w: u16, h: u16, color: q0s_format::
 }
 
 fn scene_properties(app: &mut EditorApp, ui: &mut Ui) {
+    use crate::ui::name_edit::{self, Finish, NameCell};
     use crate::ui::{icon_button, icon_button_enabled, Icon};
     let scenes = app.state.project.scenes();
+    let tab = app.active_project_tab_id();
+    app.session.scene_rename = app
+        .session
+        .scene_rename
+        .take()
+        .filter(|edit| scenes.iter().any(|scene| scene.scene_id == edit.scene_id));
     let active_scene_q0rg = app
         .session
         .breadcrumb
@@ -178,6 +188,59 @@ fn scene_properties(app: &mut EditorApp, ui: &mut Ui) {
                             egui::vec2(row_width, crate::ui::ICON_CONTROL_SIZE),
                             row,
                             |ui| {
+                                let id = egui::Id::new(("scene_name", tab, scene.scene_id));
+                                if let Some(edit) = app
+                                    .session
+                                    .scene_rename
+                                    .as_mut()
+                                    .filter(|edit| edit.scene_id == scene.scene_id)
+                                {
+                                    let cancel =
+                                        icon_button(ui, Icon::Close, "Cancel scene rename");
+                                    let save = icon_button_enabled(
+                                        ui,
+                                        !edit.draft.trim().is_empty(),
+                                        Icon::Check,
+                                        "Save scene name",
+                                    );
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(
+                                            ui.available_width().max(1.0),
+                                            crate::ui::ICON_CONTROL_SIZE,
+                                        ),
+                                        egui::Sense::hover(),
+                                    );
+                                    if std::mem::take(&mut edit.focus_requested) {
+                                        name_edit::start(ui.ctx(), id, &edit.draft);
+                                        ui.scroll_to_rect(rect, None);
+                                    }
+                                    let field = NameCell {
+                                        id,
+                                        rect,
+                                        font: egui::TextStyle::Button.resolve(ui.style()),
+                                        ink: ui.visuals().text_color(),
+                                        accent: c::accent(ui),
+                                        progress: name_edit::opening(ui.ctx(), id),
+                                    };
+                                    let finish = field.show(ui, Some(&mut edit.draft));
+                                    // Wait for a press on a button to turn into a click.
+                                    if cancel.is_pointer_button_down_on()
+                                        || save.is_pointer_button_down_on()
+                                    {
+                                        return;
+                                    }
+                                    if finish.is_some() || cancel.clicked() || save.clicked() {
+                                        if !cancel.clicked()
+                                            && (save.clicked() || finish == Some(Finish::Save))
+                                        {
+                                            let draft = std::mem::take(&mut edit.draft);
+                                            app.queue(Action::RenameScene(scene.scene_id, draft));
+                                        }
+                                        app.session.scene_rename = None;
+                                        ui.ctx().request_repaint();
+                                    }
+                                    return;
+                                }
                                 if icon_button_enabled(
                                     ui,
                                     scenes.len() > 1,
@@ -192,23 +255,24 @@ fn scene_properties(app: &mut EditorApp, ui: &mut Ui) {
                                 {
                                     app.queue(Action::DeleteScene(scene.scene_id));
                                 }
-                                if icon_button(ui, Icon::Rename, "Rename scene").clicked() {
-                                    app.session.scene_rename = Some(crate::state::SceneRename {
-                                        scene_id: scene.scene_id,
-                                        draft: scene.name.clone(),
-                                        focus_requested: true,
-                                    });
-                                }
+                                let rename =
+                                    icon_button(ui, Icon::Rename, "Rename scene").clicked();
                                 let active = scene.q0rg_id == active_scene_q0rg;
-                                if crate::ui::name_button(
+                                let name = crate::ui::name_button(
                                     ui,
                                     &scene.name,
                                     active,
                                     ui.available_width().max(0.0),
                                 )
-                                .on_hover_text("Switch to this scene")
-                                .clicked()
-                                {
+                                .on_hover_text("Switch to this scene. Double-click to rename");
+                                if rename || name.double_clicked() {
+                                    name_edit::start(ui.ctx(), id, &scene.name);
+                                    app.session.scene_rename = Some(crate::state::SceneRename {
+                                        scene_id: scene.scene_id,
+                                        draft: scene.name.clone(),
+                                        focus_requested: false,
+                                    });
+                                } else if name.clicked() {
                                     app.queue(Action::SwitchScene(scene.scene_id));
                                 }
                             },
@@ -216,51 +280,4 @@ fn scene_properties(app: &mut EditorApp, ui: &mut Ui) {
                     }
                 });
         });
-
-    let mut commit = None;
-    let mut cancel = false;
-    if let Some(rename) = app.session.scene_rename.as_mut() {
-        if scenes.iter().any(|scene| scene.scene_id == rename.scene_id) {
-            ui.horizontal_wrapped(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut rename.draft)
-                        .desired_width((ui.available_width() - 65.0).max(50.0)),
-                );
-                if rename.focus_requested {
-                    response.request_focus();
-                    rename.focus_requested = false;
-                }
-                if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
-                if !rename.draft.trim().is_empty()
-                    && response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                {
-                    commit = Some((rename.scene_id, rename.draft.clone()));
-                }
-                if icon_button_enabled(
-                    ui,
-                    !rename.draft.trim().is_empty(),
-                    Icon::Check,
-                    "Save scene name",
-                )
-                .clicked()
-                {
-                    commit = Some((rename.scene_id, rename.draft.clone()));
-                }
-                if icon_button(ui, Icon::Close, "Cancel scene rename").clicked() {
-                    cancel = true;
-                }
-            });
-        } else {
-            cancel = true;
-        }
-    }
-    if cancel {
-        app.session.scene_rename = None;
-    }
-    if let Some((scene_id, name)) = commit {
-        app.queue(Action::RenameScene(scene_id, name));
-    }
 }

@@ -2468,7 +2468,14 @@ impl BlockEditor {
                 .font(egui::TextStyle::Body),
         );
         if editing.fresh {
-            response.request_focus();
+            if matches!(
+                editing.kind,
+                FieldKind::Name(_) | FieldKind::FnName | FieldKind::Callee | FieldKind::Member
+            ) {
+                crate::ui::name_edit::start(ui.ctx(), id, &editing.text);
+            } else {
+                response.request_focus();
+            }
             editing.fresh = false;
             return false;
         }

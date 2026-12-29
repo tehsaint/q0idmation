@@ -1419,7 +1419,8 @@ impl Online {
             self.view.room_name = project_name.clone().unwrap_or_default();
         }
         card(ui, pal, |ui| {
-            let response = ui.add(
+            let response = crate::ui::name_edit::field(
+                ui,
                 egui::TextEdit::singleline(&mut self.view.room_name)
                     .hint_text("Room name")
                     .char_limit(100)

@@ -1089,7 +1089,7 @@ pub fn handle_home_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
 }
 
 pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
-    let typing = ctx.wants_keyboard_input();
+    let typing = ctx.wants_keyboard_input() || crate::ui::name_edit::takes_escape(ctx);
     let code_document = app.active_document_is_q0lang();
     let can_clip = app.session.timeline_selection.is_some()
         || app.session.timeline_layer_selection.is_some()

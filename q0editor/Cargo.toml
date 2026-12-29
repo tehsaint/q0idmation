@@ -17,7 +17,7 @@ base64 = "0.22"
 q0credits = { path = "../q0credits" }
 q0glblend = { path = "../q0glblend" }
 eframe = "0.27"
-egui = { version = "0.27", features = ["serde"] }
+egui = { version = "0.27", features = ["accesskit", "serde"] }
 egui_dock = { version = "0.12", features = ["serde"] }
 q0s-format = { path = "../q0s-format", features = ["serde"] }
 q0ex = { path = "../q0ex" }

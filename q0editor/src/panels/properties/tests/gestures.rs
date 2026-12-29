@@ -303,7 +303,7 @@ fn stage_swap_and_library_rename_only_record_real_edits() {
             render,
         );
     }
-    assert_ne!(app.state.project.q0rgs[0].name, initial.q0rgs[0].name);
+    assert_eq!(app.state.project.q0rgs[0].name, "sun");
     app.handle(&ctx, Action::Undo);
     assert!(app.state.project == initial);
 }
