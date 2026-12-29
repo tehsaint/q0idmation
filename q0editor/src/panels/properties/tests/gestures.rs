@@ -376,6 +376,97 @@ fn polygon_preview_and_side_count_stay_in_sync() {
 }
 
 #[test]
+fn raster_presets_scroll_independently_with_a_visible_handle() {
+    use egui::{vec2, Event::PointerMoved, Event::Scroll, Shape};
+    for style in crate::settings::UiStyle::ALL {
+        let mut app = EditorApp::default();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::q0lang::fonts::install(&ctx, "Consolas");
+        app.settings = Default::default();
+        app.session.current_tool = Tool::Brush;
+        crate::raster::add_raster_layer(&mut app, &ctx);
+        let presets = crate::raster::presets::paint();
+        let last = presets.last().unwrap();
+        let width = 220.;
+        let frame = |app: &mut EditorApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 400.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| render(app, ui));
+                },
+            )
+        };
+        app.settings.theme.ui_style = style;
+        app.settings.theme.apply(&ctx);
+        for _ in 0..10 {
+            frame(&mut app, vec![]);
+        }
+        let panel = frame(&mut app, vec![]);
+        assert!(label(&panel, &format!("{} presets", presets.len())).is_some());
+        let nib = label(&panel, "Nib").unwrap();
+        let second = label(&panel, presets[1].label).unwrap();
+        let grid = panel
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.contains(second) => Some(s.clip_rect),
+                _ => None,
+            })
+            .expect("tile behind the preset name");
+        let thumb = panel
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.left() > grid.right()
+                        && r.rect.top() == grid.top()
+                        && r.rect.height() < grid.height()
+                        && r.fill.a() > 0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("the grid scrollbar is visible before hover");
+        assert!(thumb.right() < width - ctx.style().spacing.scroll.bar_width);
+        assert!(label(&panel, last.label).is_none());
+
+        // A wheel step moves the tiles without pushing the nib controls up.
+        let ink = label(&panel, presets[2].label).unwrap();
+        frame(&mut app, vec![PointerMoved(ink), Scroll(vec2(0., -35.))]);
+        let panel = frame(&mut app, vec![]);
+        assert!(label(&panel, presets[2].label).unwrap().y < ink.y);
+        assert_eq!(label(&panel, "Nib"), Some(nib));
+
+        for _ in 0..14 {
+            frame(&mut app, vec![]);
+        }
+        let from = thumb.center();
+        let to = egui::pos2(from.x, grid.bottom());
+        frame(&mut app, vec![PointerMoved(from), pointer(from, true)]);
+        frame(&mut app, vec![PointerMoved(to)]);
+        let panel = frame(&mut app, vec![pointer(to, false)]);
+        assert_eq!(label(&panel, "Nib"), Some(nib));
+        let pick = label(&panel, last.label).expect("dragging the handle reaches the last preset");
+        for pressed in [true, false] {
+            frame(&mut app, vec![PointerMoved(pick), pointer(pick, pressed)]);
+        }
+        assert_eq!(app.settings.raster.brush, last.key);
+    }
+}
+
+#[test]
 fn classic_and_advanced_switch_keep_the_right_library_and_size() {
     use crate::advanced_brush::BrushMode;
     let mut app = EditorApp::default();

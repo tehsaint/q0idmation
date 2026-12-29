@@ -128,6 +128,59 @@ pub(crate) fn note(ui: &mut Ui, text: &str) {
     });
 }
 
+/// Leave room for the Properties scrollbar even when it expands on hover.
+/// The preset list keeps its own visible thumb while there is more to see.
+pub(crate) fn preset_list(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    height: f32,
+    contents: impl FnOnce(&mut Ui),
+) {
+    ui.scope(|ui| {
+        let parent = ui.spacing().scroll;
+        let gutter = if parent.floating {
+            parent.bar_width + 4.
+        } else {
+            0.
+        };
+        let width = (ui.available_width() - gutter).max(0.);
+        let style = ui.style().clone();
+        let accent = accent(ui);
+        let thumb = blend(accent, ui.visuals().text_color(), 0.32);
+        let track = surface(ui, 0.11);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let visuals = ui.visuals_mut();
+        visuals.extreme_bg_color = track;
+        visuals.widgets.inactive.bg_fill = thumb;
+        visuals.widgets.hovered.bg_fill = accent;
+        visuals.widgets.active.bg_fill = accent;
+        let list = egui::ScrollArea::vertical()
+            .id_source(id)
+            .max_width(width)
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_style(style);
+                // Clip on the first frame too, before egui knows the list overflows.
+                let view = viewport.translate(ui.min_rect().min.to_vec2());
+                ui.set_clip_rect(ui.clip_rect().intersect(view.expand2(vec2(1., 0.))));
+                contents(ui);
+            });
+        let rect = list.inner_rect;
+        let top = list.state.offset.y;
+        let bottom = list.content_size.y - rect.height() - top;
+        let paper = ui.visuals().panel_fill;
+        if top > 0. {
+            let edge = rect.with_max_y(rect.top() + top.min(10.));
+            crate::ui::paint_gradient(ui.painter(), edge, 0., [paper, Color32::TRANSPARENT]);
+        }
+        if bottom > 0. {
+            let edge = rect.with_min_y(rect.bottom() - bottom.min(14.));
+            crate::ui::paint_gradient(ui.painter(), edge, 0., [Color32::TRANSPARENT, paper]);
+        }
+    });
+}
+
 pub(crate) fn action(ui: &mut Ui, mark: Mark, label: &str) -> Response {
     let limit = if ui.layout().main_wrap {
         ui.max_rect().width()

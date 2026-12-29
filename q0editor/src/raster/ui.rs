@@ -24,12 +24,26 @@ pub fn tool_options(app: &mut EditorApp, ui: &mut Ui) {
     let Some(tool) = app.session.raster.tool else {
         return;
     };
-    c::header(ui, Mark::Raster(tool), tool.label());
+    let brushes = tool
+        .family()
+        .map(|family| (family, presets::family(family)));
+    if let Some((_, all)) = &brushes {
+        c::bar(ui, Mark::Raster(tool), tool.label(), |ui| {
+            ui.add_space(ui.spacing().scroll.bar_width + 4.);
+            ui.label(
+                egui::RichText::new(format!("{} presets", all.len()))
+                    .small()
+                    .color(c::muted(ui)),
+            );
+        });
+    } else {
+        c::header(ui, Mark::Raster(tool), tool.label());
+    }
     layer_line(app, ui);
     match tool {
         RasterTool::Brush | RasterTool::Eraser | RasterTool::Smudge => {
-            if let Some(family) = tool.family() {
-                brush_page(app, ui, family);
+            if let Some((family, all)) = brushes {
+                brush_page(app, ui, family, &all);
             }
         }
         RasterTool::Fill => fill_page(app, ui),
@@ -76,8 +90,7 @@ fn layer_line(app: &EditorApp, ui: &mut Ui) {
     ui.add_space(4.0);
 }
 
-fn brush_page(app: &mut EditorApp, ui: &mut Ui, family: Family) {
-    let all = presets::family(family);
+fn brush_page(app: &mut EditorApp, ui: &mut Ui, family: Family, all: &[Preset]) {
     let (chosen, mut settings) = app.settings.raster.preset(family);
     let color = match family {
         Family::Paint => super::paint_color(app)
@@ -85,33 +98,31 @@ fn brush_page(app: &mut EditorApp, ui: &mut Ui, family: Family) {
             .unwrap_or(ui.visuals().text_color()),
         _ => ui.visuals().text_color(),
     };
-    // Keep two rows within reach without pushing the nib out of a short
-    // dock. Measure the cells *inside* the scroller, including its gutter.
-    egui::ScrollArea::vertical()
-        .id_source(("raster_presets", family as u8))
-        .auto_shrink([false, true])
-        .max_height(TILE.y * 2. + 4.)
-        .show(ui, |ui| {
-            let gap = 4.;
-            let width = ui.available_width();
-            let columns = ((width + gap) / (TILE.x + gap)).floor().max(1.) as usize;
-            let cell = ((width + gap) / columns as f32 - gap).max(32.);
-            ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for row in all.chunks(columns) {
-                ui.horizontal(|ui| {
-                    for preset in row {
-                        let tweaked = app.settings.raster.changed.get(preset.key).copied();
-                        let look = tweaked.unwrap_or(preset.settings).sanitized();
-                        let selected = preset.key == chosen.key;
-                        let response =
-                            brush_tile(ui, preset, &look, color, selected, tweaked.is_some(), cell);
-                        if response.clicked() {
-                            app.settings.raster.choose(family, preset.key);
-                        }
+    // Keep the column count stable as the scrollbar appears. Leave a glimpse
+    // of the next stroke under the two complete rows in a short dock.
+    let gap = 4.;
+    let columns = ((ui.available_width() + gap) / (TILE.x + gap))
+        .floor()
+        .max(1.) as usize;
+    let height = 2. * (TILE.y + gap) + 20.;
+    c::preset_list(ui, ("raster_presets", family as u8), height, |ui| {
+        let cell = ((ui.available_width() + gap) / columns as f32 - gap).max(32.);
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for row in all.chunks(columns) {
+            ui.horizontal(|ui| {
+                for preset in row {
+                    let tweaked = app.settings.raster.changed.get(preset.key).copied();
+                    let look = tweaked.unwrap_or(preset.settings).sanitized();
+                    let selected = preset.key == chosen.key;
+                    let response =
+                        brush_tile(ui, preset, &look, color, selected, tweaked.is_some(), cell);
+                    if response.clicked() {
+                        app.settings.raster.choose(family, preset.key);
                     }
-                });
-            }
-        });
+                }
+            });
+        }
+    });
     ui.add_space(2.0);
     let mut reset = false;
     ui.horizontal(|ui| {

@@ -134,11 +134,7 @@ pub(super) fn render(app: &mut EditorApp, ui: &mut Ui) {
             &filters,
             Strip::Options,
         );
-        egui::ScrollArea::vertical()
-            .id_source("brush_presets")
-            .max_height(205.)
-            .auto_shrink([false, true])
-            .show(ui, |ui| picked = entries(app, ui));
+        c::preset_list(ui, "brush_presets", 205., |ui| picked = entries(app, ui));
     };
     if motion {
         library.show_body_unindented(ui, body);
