@@ -12,11 +12,14 @@ use crate::state::{
     Selection, TimelineFrameDrag, TimelineLayerDrag, TimelineLayerSelection,
     TimelineRigKeySelection, TimelineSelection,
 };
+use crate::ui::name_edit::{self, Finish, NameCell};
 use crate::ui::{icon_button, icon_button_enabled, icon_toggle, FitToScreen, Icon};
 
 use super::timeline_look as look;
 
 mod axis;
+#[cfg(test)]
+mod row_tests;
 use axis::FrameAxis;
 
 /// The ruler's height; it keeps it however tall the rows are.
@@ -138,6 +141,9 @@ fn layer_row_tops() -> Vec<f32> {
     ROW_TOPS.with(|tops| tops.borrow().clone())
 }
 const LAYER_LABEL_W: f32 = 174.0;
+/// Icon, minimum editable text and the switches on the right.
+const MIN_LAYER_LABEL: f32 = 22.0 + 32.0 + 61.0;
+const MIN_MASK_LABEL: f32 = MIN_LAYER_LABEL + 23.0;
 /// How long a new layer row takes to open.
 const ROW_OPEN_SECS: f32 = 0.24;
 /// Gap above and below the cell fill — leaves room for thin row separators
@@ -1039,10 +1045,23 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         round: app.settings.timeline_key_round,
         shine: app.settings.timeline_dot_shine,
     });
-    let label_width = f32::from(app.settings.timeline_layer_width).clamp(
-        112.0,
-        (ui.available_width() * 0.65).clamp(LAYER_LABEL_W, 520.0),
-    );
+    // Reserve space for the name even with parenting and the extra mask
+    // control. Keep the saved width when switching to a less crowded view.
+    let parent_width = crate::layer_parenting_ui::column_width(app);
+    let requested = f32::from(app.settings.timeline_layer_width);
+    let maximum = (ui.available_width() * 0.65).clamp(LAYER_LABEL_W, 520.0);
+    let has_mask = requested.min(maximum) < MIN_MASK_LABEL + parent_width
+        && app.state.project.layer_metadata.iter().any(|(key, meta)| {
+            key.q0rg_id == app.session.current_q0rg_id
+                && meta.kind == q0s_format::v2::LayerKind::Mask
+        });
+    let min_label = parent_width
+        + if has_mask {
+            MIN_MASK_LABEL
+        } else {
+            MIN_LAYER_LABEL
+        };
+    let label_width = requested.min(maximum).max(min_label);
     let panel = ui.available_rect_before_wrap();
     crate::select_all::note_timeline(ui.ctx(), panel, panel.left() + label_width);
     set_sizes(app, app.session.current_q0rg_id, &[], &[]);
@@ -1078,6 +1097,21 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         .iter()
         .map(|index| app.state.project.q0rgs[q0rg_idx].layers[*index].layer_id)
         .collect();
+    if app
+        .session
+        .layer_rename
+        .as_ref()
+        .is_some_and(|rename| rename.q0rg_id != q0rg_id || !ids_now.contains(&rename.layer_id))
+    {
+        app.session.layer_rename = None;
+    }
+    if layer_rename_target(app)
+        && !ui.ctx().wants_keyboard_input()
+        && ids_now.contains(&app.session.current_layer_id)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+    {
+        begin_layer_rename(app, ui.ctx(), q0rg_id, app.session.current_layer_id);
+    }
     let rows_id = egui::Id::new(("timeline_rows", app.active_project_tab_id(), q0rg_id));
     // A new row opens like a new frame pops: it grows to its height, and
     // the rows under it slide down. Rows a folder or mask closes over
@@ -1294,7 +1328,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             if splitter.dragged() {
                 let delta = ui.input(|input| input.pointer.delta().x);
                 app.settings.timeline_layer_width =
-                    (label_width + delta).clamp(112.0, 520.0).round() as u16;
+                    (label_width + delta).clamp(min_label, 520.0).round() as u16;
             }
             if splitter.double_clicked() {
                 app.settings.timeline_layer_width = LAYER_LABEL_W as u16;
@@ -1395,7 +1429,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 let controls_left = label_rect.right() - 58.0;
                 let column = Rect::from_min_max(
                     pos2(
-                        controls_left - 2.0 - crate::layer_parenting_ui::column_width(app),
+                        controls_left - 2.0 - parent_width,
                         label_rect.top(),
                     ),
                     pos2(controls_left - 2.0, label_rect.bottom()),
@@ -1429,6 +1463,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             let mut open_frame_script: Option<(u16, u16, u32)> = None;
             let mut started_layer_drag: Option<(u16, TimelineLayerSelection)> = None;
             let mut flag_paints: Vec<Action> = Vec::new();
+            let mut name_result = None;
+            let mut name_shown = false;
+            let tab_id = app.active_project_tab_id();
             for (li, layer_index) in visible_layer_indices
                 .iter()
                 .copied()
@@ -1547,6 +1584,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     app.state
                         .project
                         .layer_folder_depth(q0rg_id, layer.layer_id) as f32;
+                let reserved = parent_width + if is_mask { MIN_MASK_LABEL } else { MIN_LAYER_LABEL };
                 let hierarchy_indent = (folder_depth * 14.0
                     + app
                         .state
@@ -1554,7 +1592,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         .layer_mask_sources(q0rg_id, layer.layer_id)
                         .len() as f32
                         * 14.0)
-                    .min((label_width - if is_mask { 100.0 } else { 78.0 }).max(0.0));
+                    .min((label_width - reserved).max(0.0));
                 let icon_rect = Rect::from_center_size(
                     label_rect.left_center() + vec2(11.0 + hierarchy_indent, 0.0),
                     vec2(13.0, 13.0),
@@ -1628,25 +1666,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         } else {
                             outline_rect.left()
                         } - 3.0
-                            - crate::layer_parenting_ui::column_width(app),
+                            - parent_width,
                         label_rect.bottom(),
                     ),
                 );
-                if label_width > 120.0 {
-                    crate::ui::clipped_label(
-                        &label_painter,
-                        name_rect,
-                        &layer.name,
-                        FontId::proportional(11.0),
-                        label_color,
-                    );
-                }
-                ui.interact(
-                    name_rect.intersect(label_rect),
-                    ui.id().with(("layer_name_hint", row_layer_id)),
-                    Sense::hover(),
-                )
-                .on_hover_text(&layer.name);
                 for (control, hint) in [
                     (
                         visibility_rect,
@@ -1727,7 +1750,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     };
                     let column = Rect::from_min_max(
                         pos2(
-                            controls_left - 2.0 - crate::layer_parenting_ui::column_width(app),
+                            controls_left - 2.0 - parent_width,
                             label_rect.top(),
                         ),
                         pos2(controls_left - 2.0, label_rect.bottom()),
@@ -1747,6 +1770,47 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                     [pos2(label_edge_x, row_y), pos2(label_edge_x, row_y + row_h())],
                     Stroke::new(1.0_f32, theme.stroke_dark.to_color32()),
                 );
+
+                let edit_id = layer_name_id(tab_id, q0rg_id, row_layer_id);
+                let rename = app.session.layer_rename.as_mut()
+                    .filter(|rename| rename.layer_id == row_layer_id);
+                let editing = rename.is_some();
+                let t = look::fade(ui.ctx(), edit_id.with("frame"), editing, 0.16);
+                let progress = t * t * (3.0 - 2.0 * t);
+                let font = FontId::proportional(11.0);
+                if editing || progress > 0.0 {
+                    let cell = NameCell {
+                        id: edit_id,
+                        rect: Rect::from_center_size(
+                            name_rect.center(),
+                            vec2(name_rect.width(), (row_h() - 3.0).min(23.0)),
+                        ),
+                        font: font.clone(),
+                        ink: theme.text.to_color32(),
+                        accent,
+                        progress,
+                    };
+                    if let Some(rename) = rename {
+                        name_shown = true;
+                        if std::mem::take(&mut rename.focus_requested) {
+                            ui.scroll_to_rect(cell.rect, None);
+                        }
+                        name_result = cell.show(ui, Some(&mut rename.draft));
+                    } else {
+                        cell.show(ui, None);
+                    }
+                }
+                if !editing && name_rect.is_positive() {
+                    let mut text_rect = name_rect;
+                    text_rect.min.x += 3.0 * progress;
+                    crate::ui::clipped_label(&label_painter, text_rect, &layer.name, font, label_color);
+                    ui.interact(
+                        name_rect.intersect(label_rect),
+                        ui.id().with(("layer_name_hint", row_layer_id)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(&layer.name);
+                }
 
                 // Bottom row separator — hairline in the theme's stroke colour.
                 label_painter.line_segment(
@@ -1947,6 +2011,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             click_label_layer = Some(layer.layer_id);
                         }
                         click_layer = Some(layer.layer_id);
+                        let rename_clicked = response.double_clicked() && name_rect.contains(pos);
                         if is_folder {
                             click_frame = None;
                             app.session.timeline_selection = None;
@@ -1961,15 +2026,46 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             }
                             if pos.x >= label_edge_x {
                                 click_frame = axis.hit(pos.x, visible_frames);
-                            } else if response.double_clicked() {
-                                begin_layer_rename(app, q0rg_id, row_layer_id);
                             }
+                        }
+                        if rename_clicked {
+                            begin_layer_rename(app, ui.ctx(), q0rg_id, row_layer_id);
                         }
                     }
                 }
             }
 
             ROW_NOW.with(|now| now.set(None));
+            if let Some(rename) = &app.session.layer_rename {
+                if !name_shown && rename.focus_requested {
+                    // A keyboard rename can target a row outside this viewport.
+                    if let Some(index) = layer_ids.iter().position(|id| *id == rename.layer_id) {
+                        if !layer_row_slots.contains(&index) {
+                            let top = layer_rows_y + layer_top(index);
+                            ui.scroll_to_rect(Rect::from_min_size(
+                                pos2(rect.left(), top), vec2(label_width, layer_height(index))
+                            ), None);
+                        }
+                    }
+                } else if !name_shown {
+                    // A scrolled-out editor no longer receives focus events.
+                    name_result = Some(if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        Finish::Cancel
+                    } else {
+                        Finish::Save
+                    });
+                }
+            }
+            if let Some(finish) = name_result {
+                if let Some(rename) = app.session.layer_rename.take() {
+                    let id = layer_name_id(tab_id, q0rg_id, rename.layer_id);
+                    ui.memory_mut(|memory| memory.surrender_focus(id));
+                    if finish == Finish::Save && !rename.draft.trim().is_empty() {
+                        app.queue(Action::RenameLayer(q0rg_id, rename.layer_id, rename.draft));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
             // The current layer's mark and the current cell glide from row to
             // row and frame to frame instead of jumping.
             let on_camera = camera_row_enabled && app.camera_track_is_selected();
@@ -3128,7 +3224,6 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     if app.session.pending_timeline_frame.is_none() && scrub_frame != scrub_frame_before {
         app.scrub_audio_at(scrub_frame);
     }
-    render_layer_rename_dialog(app, ui.ctx());
     render_frame_label_dialog(app, ui.ctx());
 }
 
@@ -3496,8 +3591,11 @@ fn timeline_layer_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
         .unwrap_or("Layer");
     ui.label(egui::RichText::new(layer_name).strong().small());
     ui.separator();
-    if ui.button("Rename layer").clicked() {
-        begin_layer_rename(app, q0rg_id, layer_id);
+    if ui
+        .add(egui::Button::new("Rename layer").shortcut_text("F2"))
+        .clicked()
+    {
+        begin_layer_rename(app, ui.ctx(), q0rg_id, layer_id);
         ui.close_menu();
     }
     if ui
@@ -5066,7 +5164,22 @@ fn chooser_icon(button: TimelineButton) -> Option<Icon> {
     })
 }
 
-fn begin_layer_rename(app: &mut EditorApp, q0rg_id: u16, layer_id: u16) {
+/// The library can retain a selection while working in the timeline.
+pub(super) fn layer_rename_target(app: &EditorApp) -> bool {
+    app.session.timeline_layer_selection
+        == Some(TimelineLayerSelection::single(app.session.current_layer_id))
+        && !app.camera_track_is_selected()
+        && !matches!(
+            app.session.selection,
+            Selection::Asset(_) | Selection::Q0rg(_)
+        )
+}
+
+fn layer_name_id(tab: Option<u64>, q0rg_id: u16, layer_id: u16) -> egui::Id {
+    egui::Id::new(("timeline_layer_name", tab, q0rg_id, layer_id))
+}
+
+fn begin_layer_rename(app: &mut EditorApp, ctx: &egui::Context, q0rg_id: u16, layer_id: u16) {
     let Some(draft) = app
         .state
         .project
@@ -5078,68 +5191,14 @@ fn begin_layer_rename(app: &mut EditorApp, q0rg_id: u16, layer_id: u16) {
     else {
         return;
     };
+    let id = layer_name_id(app.active_project_tab_id(), q0rg_id, layer_id);
+    name_edit::start(ctx, id, &draft);
     app.session.layer_rename = Some(LayerRename {
         q0rg_id,
         layer_id,
         draft,
         focus_requested: true,
     });
-}
-
-fn render_layer_rename_dialog(app: &mut EditorApp, ctx: &egui::Context) {
-    let Some(mut rename) = app.session.layer_rename.take() else {
-        return;
-    };
-    let mut open = true;
-    let mut submit = false;
-    let mut cancel = false;
-    crate::dialog::Dialog::new("Rename layer")
-        .id(egui::Id::new("timeline_layer_rename_dialog"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .fit_to_screen(ctx)
-        .show(ctx, |ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut rename.draft)
-                    .desired_width(280.0)
-                    .hint_text("Layer name"),
-            );
-            if rename.focus_requested {
-                response.request_focus();
-                rename.focus_requested = false;
-            }
-            if (response.has_focus() || response.lost_focus())
-                && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                && !rename.draft.trim().is_empty()
-            {
-                submit = true;
-            }
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                cancel = true;
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!rename.draft.trim().is_empty(), egui::Button::new("Rename"))
-                    .clicked()
-                {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-    if submit && open && !cancel && !rename.draft.trim().is_empty() {
-        app.queue(Action::RenameLayer(
-            rename.q0rg_id,
-            rename.layer_id,
-            rename.draft,
-        ));
-    } else if open && !cancel {
-        app.session.layer_rename = Some(rename);
-    }
 }
 
 fn frame_label_context_menu(app: &mut EditorApp, ui: &mut Ui) {
@@ -5206,14 +5265,14 @@ fn render_frame_label_dialog(app: &mut EditorApp, ctx: &egui::Context) {
         .open(&mut open)
         .fit_to_screen(ctx)
         .show(ctx, |ui| {
-            let response = ui.add(
+            let response = name_edit::field(
+                ui,
                 egui::TextEdit::singleline(&mut edit.draft)
                     .desired_width(300.0)
                     .hint_text("intro"),
             );
-            if edit.focus_requested {
-                response.request_focus();
-                edit.focus_requested = false;
+            if std::mem::take(&mut edit.focus_requested) {
+                name_edit::start(ctx, response.id, &edit.draft);
             }
             let name = edit.draft.trim();
             let error = q0s_format::v2::validate_frame_label_name(name)
