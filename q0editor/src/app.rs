@@ -4410,7 +4410,6 @@ impl EditorApp {
                 self.session.pending_timeline_frame = None;
                 let wants_play = !self.session.playing;
                 self.session.playing = wants_play;
-                self.session.last_tick = Instant::now();
                 if wants_play {
                     if let Some(&(true, start, end)) = self
                         .session
@@ -4450,6 +4449,9 @@ impl EditorApp {
                     }
                     self.session.status = "paused".to_string();
                 }
+                // Opening the audio device and starting frame scripts can
+                // take more than a frame. Do not advance past that first pose.
+                self.session.last_tick = Instant::now();
             }
             Action::ToggleStageOnly => {
                 self.stage_only = !self.stage_only;
