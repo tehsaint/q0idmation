@@ -36,7 +36,7 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &egui::Context) {
         app.release_feed.poll();
 
         let text = if let Some(c) = &app.release_feed.latest_commit {
-            format!("As of Commit {} ({}) | {}", c.sha, c.branch, c.date)
+            format!("Latest Commit: {} ({}) | {}", c.sha, c.branch, c.date)
         } else {
             "Checking latest commit...".into()
         };
