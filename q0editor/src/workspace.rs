@@ -464,6 +464,7 @@ pub(crate) struct WorkspaceLayout {
     icons: Vec<Panel>,
     /// The collapsed panel open beside the strip.
     flyout: Option<Panel>,
+    place_frame_picker: bool,
 }
 
 impl Default for WorkspaceLayout {
@@ -483,6 +484,7 @@ impl Default for WorkspaceLayout {
             active_stage: None,
             icons: Vec::new(),
             flyout: None,
+            place_frame_picker: false,
         }
     }
 }
@@ -644,6 +646,7 @@ impl WorkspaceLayout {
                 if let Some(window) = self.dock.get_window_state_mut(surface) {
                     window.set_size(egui::vec2(340.0, 300.0));
                 }
+                self.place_frame_picker = true;
                 self.changed_at = Some(Instant::now());
                 return;
             }
@@ -744,6 +747,26 @@ impl WorkspaceLayout {
         }
     }
 
+//below is a hack because of a bug
+// see https://discord.com/channels/1581504377573613698/1587024558597349406
+// TODO: unretard the frame picker layout -- Saint
+// in vsc, use %new_frame_picker in the search bar to find all references to this script
+
+// this simply allows the frame picker button in a symbol's preferences to forcefully create a new frame picker window if one isnt made already
+// relies on new_frame_picker bool, if needed to be found to replace.
+
+fn position_new_frame_picker(&mut self, bounds: Rect) {
+    if !std::mem::take(&mut self.place_frame_picker) {
+        return; // look, mom, we found a frame picker!
+    }
+    if let Some((surface, _, _)) = self.find_panel(Panel::FramePicker) {
+        if let Some(window) = self.dock.get_window_state_mut(surface) {
+            let size = egui::vec2(740.0, 400.0);
+            let position = (bounds.center() - size * 0.5).max(bounds.min);
+            window.set_position(position);
+        }
+    }
+}
     fn persist(&mut self, app: &mut EditorApp, ctx: &Context, force: bool) {
         let current = self.capture(ctx);
         if self.last_observed.as_ref() != Some(&current) {
@@ -1060,6 +1083,7 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
             });
             let floating_bounds = ctx.screen_rect();
             workspace.restore_window_bounds(floating_bounds);
+            workspace.position_new_frame_picker(floating_bounds);
             if let Some(active) = workspace.active_stage {
                 workspace.stage_views.insert(
                     (app.active_project_tab_id().unwrap_or(0), active),
