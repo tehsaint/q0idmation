@@ -13,31 +13,37 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_max_width(340.0);
-//header
-            ui.vertical_centered(|ui| {
-                ui.heading("Hello!")
-            }); //header and body, woah!
+            //header
+            ui.vertical_centered(|ui| ui.heading("Hello!")); //header and body, woah!
             ui.horizontal_wrapped(|ui| {
                 ui.label("Thank you for checking out q0editor's indev build.");
                 ui.label("If you wish to report bugs, do so at the discord or github.");
             });
-//links
+            //links
             ui.add_space(10.0);
             ui.separator();
             ui.heading("Links to q0idmation community");
             ui.hyperlink_to("q0idmation Discord", "https://discord.gg/qgTxw2ftgP");
             ui.hyperlink_to("q0idmation GitHub", "https://github.com/tehhsaint/q0editor");
 
-//button.
-            ui.vertical_centered(|ui| {
-                if ui.button("I Understand.").clicked() {
-                    app.indev_warning_popup = false;
-                    ui.separator();
+            //button.
+    ui.vertical_centered(|ui| {
+        if ui.button("I Understand.").clicked() {
+            app.indev_warning_popup = false;
+            ui.separator();
+        }
+        app.release_feed.ensure_started(ui.ctx());
+        app.release_feed.poll();
 
-                }
-            ui.vertical_centered(|ui| {
-                ui.weak("As of Commit 0c7519d | 12/29/2026");
-            });
+        let text = if let Some(c) = &app.release_feed.latest_commit {
+            format!("As of Commit {} ({}) | {}", c.sha, c.branch, c.date)
+        } else {
+            "Checking latest commit...".into()
+        };
+
+        ui.vertical_centered(|ui| {
+            ui.weak(text);
             });
         });
+    });
 }
