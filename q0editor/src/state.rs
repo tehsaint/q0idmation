@@ -2980,7 +2980,8 @@ impl LayerPatch {
             if let Some(object) = object {
                 bytes += object.name.len();
                 for layer in &object.layers {
-                    bytes += size_of::<Layer>() + layer.name.len()
+                    bytes += size_of::<Layer>()
+                        + layer.name.len()
                         + layer.placements.len() * size_of::<Placement>();
                 }
             }

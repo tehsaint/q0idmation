@@ -99,18 +99,19 @@ pub fn run(launch: Launch) -> eframe::Result<()> {
             // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! //
             //        HEY DEV!! THIS IS THE POPUP TO TURN OFF THE INDEV WARNING!!         //
             //                                                                            //
-                                 app.indev_warning_popup = true;                          //
-            //                                                                            //   
-            // turn this off before you release, or i will find you and remove all        //
-            //         coding knowledge from your brain..                                 //
-            // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! //
-            // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! //
+            app.indev_warning_popup = true; //
+                                            //                                                                            //
+                                            // turn this off before you release, or i will find you and remove all        //
+                                            //         coding knowledge from your brain..                                 //
+                                            // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! //
+                                            // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! //
 
             #[cfg(windows)]
             {
                 app.custom_title_bar = crate::title_bar::install(cc);
                 if !app.custom_title_bar {
-                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    cc.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                 }
             }
             app.perf.set_presentation_sync(vertical_sync);

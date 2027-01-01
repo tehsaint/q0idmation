@@ -19,8 +19,6 @@ pub struct ReleaseNote {
     pub prerelease: bool,
 }
 
-
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownSpanKind {
     Plain,
@@ -39,7 +37,6 @@ pub struct BranchCommit {
     pub date: String,
 }
 
-
 impl ReleaseNote {
     pub fn formatted_published_date(&self) -> Option<String> {
         let iso = self.published_at.as_deref()?;
@@ -50,9 +47,8 @@ impl ReleaseNote {
         }
     }
 } // formats the dates into MM/DD/YYYY for my indev warning... :3
-// yes. I wanted this. It's pretty.
-// - Saint <3
-
+  // yes. I wanted this. It's pretty.
+  // - Saint <3
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownSpan {
@@ -197,7 +193,6 @@ impl Default for ReleaseFeedState {
     }
 }
 
-
 impl ReleaseFeedState {
     pub fn ensure_started(&mut self, ctx: &Context) {
         if matches!(self.status, ReleaseFeedStatus::Idle) {
@@ -209,7 +204,7 @@ impl ReleaseFeedState {
         self.start(ctx);
     }
 
-       pub fn poll(&mut self) {
+    pub fn poll(&mut self) {
         let Some(receiver) = self.receiver.as_ref() else {
             return;
         };
@@ -289,17 +284,23 @@ struct BranchCommitDate {
 }
 
 fn get_branch_head(agent: &ureq::Agent, branch: &str) -> Option<BranchCommit> {
-    let url = format!("{}/commits/{branch}", RELEASES_URL.trim_end_matches("/releases?per_page=5"));
+    let url = format!(
+        "{}/commits/{branch}",
+        RELEASES_URL.trim_end_matches("/releases?per_page=5")
+    );
     let resp = request(agent, &url, true).ok()?;
     let json = resp.into_string().ok()?;
     let body: BranchHeadJson = serde_json::from_str(&json).ok()?;
 
-    
-
     let sha = body.sha.chars().take(7).collect();
     let raw_date = &body.commit.committer.date;
     let date = if raw_date.len() >= 10 {
-        format!("{}/{}/{}", &raw_date[5..7], &raw_date[8..10], &raw_date[0..4])
+        format!(
+            "{}/{}/{}",
+            &raw_date[5..7],
+            &raw_date[8..10],
+            &raw_date[0..4]
+        )
     } else {
         raw_date.clone()
     };
@@ -357,7 +358,6 @@ fn fetch_releases() -> Result<(Vec<ReleaseNote>, Option<BranchCommit>), String> 
     let commit = get_branch_head(&release_feed_agent(), DEV_BRANCH);
     Ok((releases, commit))
 }
-
 
 fn rest_then_atom<T>(
     rest: Result<T, FetchError>,

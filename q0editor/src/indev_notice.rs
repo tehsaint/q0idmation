@@ -24,26 +24,26 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &egui::Context) {
             ui.separator();
             ui.heading("Links to q0idmation community");
             ui.hyperlink_to("q0idmation Discord", "https://discord.gg/qgTxw2ftgP");
-            ui.hyperlink_to("q0idmation GitHub", "https://github.com/tehhsaint/q0editor");
+            ui.hyperlink_to("q0idmation GitHub", "https://github.com/tehsaint/q0editor");
 
             //button.
-    ui.vertical_centered(|ui| {
-        if ui.button("I Understand.").clicked() {
-            app.indev_warning_popup = false;
-            ui.separator();
-        }
-        app.release_feed.ensure_started(ui.ctx());
-        app.release_feed.poll();
+            ui.vertical_centered(|ui| {
+                if ui.button("I Understand.").clicked() {
+                    app.indev_warning_popup = false;
+                    ui.separator();
+                }
+                app.release_feed.ensure_started(ui.ctx());
+                app.release_feed.poll();
 
-        let text = if let Some(c) = &app.release_feed.latest_commit {
-            format!("Latest Commit: {} ({}) | {}", c.sha, c.branch, c.date)
-        } else {
-            "Checking latest commit...".into()
-        };
+                let text = if let Some(c) = &app.release_feed.latest_commit {
+                    format!("Latest Commit: {} ({}) | {}", c.sha, c.branch, c.date)
+                } else {
+                    "Checking latest commit...".into()
+                };
 
-        ui.vertical_centered(|ui| {
-            ui.weak(text);
+                ui.vertical_centered(|ui| {
+                    ui.weak(text);
+                });
             });
         });
-    });
 }

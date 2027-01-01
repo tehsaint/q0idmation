@@ -212,7 +212,11 @@ impl<'open> Dialog<'open> {
         if matches!(open.as_deref(), Some(false)) {
             return None;
         }
-        let appear = if live_content { 1.0 } else { appear_progress(ctx, id) };
+        let appear = if live_content {
+            1.0
+        } else {
+            appear_progress(ctx, id)
+        };
         let style = ctx.style();
         let mut frame = egui::Frame::window(&style).inner_margin(Margin::ZERO);
         if appear < 1.0 {

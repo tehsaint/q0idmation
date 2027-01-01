@@ -5807,7 +5807,11 @@ fn bitmap_texture<'a>(
             ctx.load_texture(
                 format!("q0s_asset_{}", bitmap.asset_id),
                 image,
-                if smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST },
+                if smooth {
+                    TextureOptions::LINEAR
+                } else {
+                    TextureOptions::NEAREST
+                },
             )
         })
 }
@@ -5950,7 +5954,15 @@ fn collect_vector_asset_group_primitives(
         }
     }
     vector.stroke.is_none()
-        || collect_vector_group_stroke(vector, transform, view, textures, tint, primitives, ctx.pixels_per_point().recip())
+        || collect_vector_group_stroke(
+            vector,
+            transform,
+            view,
+            textures,
+            tint,
+            primitives,
+            ctx.pixels_per_point().recip(),
+        )
 }
 
 #[cfg(feature = "appearance-mask-eraser")]
@@ -6006,8 +6018,15 @@ fn collect_vector_group_stroke(
     pixel_width: f32,
 ) -> bool {
     let started = std::time::Instant::now();
-    let result =
-        collect_vector_group_stroke_impl(vector, transform, view, textures, tint, primitives, pixel_width);
+    let result = collect_vector_group_stroke_impl(
+        vector,
+        transform,
+        view,
+        textures,
+        tint,
+        primitives,
+        pixel_width,
+    );
     textures.stage_work_timings.group_strokes += started.elapsed();
     result
 }
@@ -6140,7 +6159,9 @@ fn collect_vector_q0rg_group_primitives(
                         project,
                         lookup,
                         asset_id,
-                        project.layer_metadata(q0rg_id, layer.layer_id).smooth_bitmaps,
+                        project
+                            .layer_metadata(q0rg_id, layer.layer_id)
+                            .smooth_bitmaps,
                         local_frame.saturating_sub(resolved.playback_start_frame),
                         composed,
                         view,
@@ -10251,7 +10272,10 @@ fn render_asset_color(
                         let geometry = textures.vector_render_geometry(v);
                         let parent_scale = transform.uniform_scale();
                         let stroke = Stroke::new(
-                            stroke_style.screen_width(parent_scale * view.effective_scale(), ctx.pixels_per_point().recip()),
+                            stroke_style.screen_width(
+                                parent_scale * view.effective_scale(),
+                                ctx.pixels_per_point().recip(),
+                            ),
                             modulate(rgba_to_color32(stroke_style.color), tint),
                         );
                         for (polyline_local, closed) in &geometry.stroke_paths {
@@ -10444,7 +10468,10 @@ fn render_asset_color(
                 if let Some(s) = &v.stroke {
                     let color = modulate(rgba_to_color32(s.color), tint);
                     let stroke = Stroke::new(
-                        s.screen_width(parent_scale * view.effective_scale(), ctx.pixels_per_point().recip()),
+                        s.screen_width(
+                            parent_scale * view.effective_scale(),
+                            ctx.pixels_per_point().recip(),
+                        ),
                         color,
                     );
                     for (polyline_local, closed) in &geometry.stroke_paths {
@@ -13627,7 +13654,10 @@ fn paint_dynamic_vector_strokes(
     tint: Color32,
     color_transform: q0glblend::ColorTransform,
 ) {
-    let width = stroke.screen_width(transform.uniform_scale() * view.effective_scale(), painter.ctx().pixels_per_point().recip());
+    let width = stroke.screen_width(
+        transform.uniform_scale() * view.effective_scale(),
+        painter.ctx().pixels_per_point().recip(),
+    );
     let color = modulate(rgba_to_color32(stroke.color), tint);
     for (points, closed) in paths {
         if points.len() < 2 {

@@ -2686,7 +2686,10 @@ impl EditorApp {
     ) -> ProjectWorkspace {
         let repaired = crate::timeline_edit::sync_project_folder_timelines(&mut project);
         let mut session = Session::for_project(&project);
-        if file_path.as_ref().is_some_and(|p| p.with_extension("qflash").is_file()) {
+        if file_path
+            .as_ref()
+            .is_some_and(|p| p.with_extension("qflash").is_file())
+        {
             session.current_frame = air_project::first_art_frame(&project);
         }
         session.brush_cap = self.settings.brush_cap.into();
@@ -14989,7 +14992,11 @@ impl EditorApp {
             .is_some_and(|extension| extension.eq_ignore_ascii_case(file_io::Q1S_EXTENSION));
         if q0ex::is_plugin_path(path) {
             self.queue(Action::InstallPluginFromPath(path.clone()));
-        } else if is_project || air_project::is_profile(path) || q0fla::is_import_path(path) || file_io::is_q0lang_path(path) {
+        } else if is_project
+            || air_project::is_profile(path)
+            || q0fla::is_import_path(path)
+            || file_io::is_q0lang_path(path)
+        {
             self.queue(Action::OpenProjectFromPath(path.clone()));
         } else if self.show_home || !self.project_active {
             self.session.status = "open or create a project before importing media".to_string();
@@ -16648,7 +16655,8 @@ impl EditorApp {
             if self.fla_export.running() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.q0fla_open = true;
-                self.session.status = "Wait for FLA export to finish before closing q0editor".into();
+                self.session.status =
+                    "Wait for FLA export to finish before closing q0editor".into();
             } else if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.q0enc.open = true;
@@ -22970,7 +22978,9 @@ mod tests {
         let keys =
             crate::tools::materialize_layer_keyframe_for_edit(&mut app.state.project, 1, 1, 610)
                 .unwrap();
-        app.state.project.q0rgs[0].layers[0].placements[keys[&0]].transform.tx += 5.0;
+        app.state.project.q0rgs[0].layers[0].placements[keys[&0]]
+            .transform
+            .tx += 5.0;
         let bytes = q0s_format::v2::write_packed(&app.state.project).unwrap();
         let project = q0s_format::v2::parse(&bytes).unwrap();
         let layer = &project.q0rgs[0].layers[0];

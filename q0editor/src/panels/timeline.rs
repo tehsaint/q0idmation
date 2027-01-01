@@ -179,7 +179,6 @@ fn ruler_label_step(last_visible: u32, width: f32) -> u32 {
         .unwrap_or(100)
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerMoveIcon {
     Up,

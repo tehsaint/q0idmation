@@ -641,10 +641,10 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
                 ui.close_menu();
             }
             let editing = crate::object_drawing::editing(app);
-            let label = app.settings.hotkeys.hint(
-                ShortcutCommand::ToggleObjectDrawing,
-                "Object Drawing Mode",
-            );
+            let label = app
+                .settings
+                .hotkeys
+                .hint(ShortcutCommand::ToggleObjectDrawing, "Object Drawing Mode");
             if ui
                 .add_enabled(
                     !editing,

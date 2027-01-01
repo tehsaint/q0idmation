@@ -270,8 +270,15 @@ mod tests {
         assert!(app.save_to(&copy), "{}", app.session.status);
         let reopened = crate::file_io::load_project(&copy).unwrap();
         std::fs::remove_file(copy).unwrap();
-        assert!(q0s_format::v2::wire_equivalent(&app.state.project, &reopened));
-        println!("{count} native rooms, {} to {}", first.display(), last.display());
+        assert!(q0s_format::v2::wire_equivalent(
+            &app.state.project,
+            &reopened
+        ));
+        println!(
+            "{count} native rooms, {} to {}",
+            first.display(),
+            last.display()
+        );
     }
 
     #[test]
