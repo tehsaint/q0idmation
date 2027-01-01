@@ -644,7 +644,7 @@ impl WorkspaceLayout {
             if panel == Panel::FramePicker {
                 let surface = self.dock.add_window(vec![tab]);
                 if let Some(window) = self.dock.get_window_state_mut(surface) {
-                    window.set_size(egui::vec2(FRAME_PICKER_SIZE));
+                    window.set_size(FRAME_PICKER_SIZE);
                 }
                 self.place_frame_picker = true;
                 self.changed_at = Some(Instant::now());
@@ -761,7 +761,7 @@ impl WorkspaceLayout {
         }
         if let Some((surface, _, _)) = self.find_panel(Panel::FramePicker) {
             if let Some(window) = self.dock.get_window_state_mut(surface) {
-                let size = egui::vec2(FRAME_PICKER_SIZE);
+                let size = FRAME_PICKER_SIZE;
                 let position = (bounds.center() - size * 0.5).max(bounds.min);
                 window.set_position(position);
             }
