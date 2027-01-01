@@ -26,6 +26,7 @@ pub(crate) enum Panel {
     FramePicker,
     /// Fill and stroke colours, and the swatches.
     Color,
+    // AudioEditor, - setup framework for an audio editor
 }
 
 impl Panel {
@@ -33,6 +34,7 @@ impl Panel {
         Self::Stage,
         Self::Tools,
         Self::Timeline,
+        // Self::AudioEditor, //setup framework for an audio editor
         Self::Library,
         Self::Properties,
         Self::FramePicker,
