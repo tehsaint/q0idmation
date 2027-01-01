@@ -26,15 +26,15 @@ pub(crate) enum Panel {
     FramePicker,
     /// Fill and stroke colours, and the swatches.
     Color,
-    // AudioEditor, - setup framework for an audio editor
+    AudioTimeline,
 }
 
 impl Panel {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Stage,
         Self::Tools,
         Self::Timeline,
-        // Self::AudioEditor, //setup framework for an audio editor
+        Self::AudioTimeline,
         Self::Library,
         Self::Properties,
         Self::FramePicker,
@@ -47,6 +47,7 @@ impl Panel {
             Self::Stage => Icon::Fit,
             Self::Tools => Icon::Tools,
             Self::Timeline => Icon::Timeline,
+            Self::AudioTimeline => Icon::Timeline,
             Self::Library => Icon::Library,
             Self::Properties => Icon::Properties,
             Self::FramePicker => Icon::Frame,
@@ -59,6 +60,7 @@ impl Panel {
             Self::Stage => "Stage",
             Self::Tools => "Tools",
             Self::Timeline => "Timeline",
+            Self::AudioTimeline => "Audio Editor",
             Self::Library => "Library",
             Self::Properties => "Properties",
             Self::FramePicker => "Frame Picker",
@@ -652,6 +654,13 @@ impl WorkspaceLayout {
                 self.changed_at = Some(Instant::now());
                 return;
             }
+            if panel == Panel::AudioTimeline {
+                if let Some((surface, node, _)) = self.find_panel(Panel::Timeline) {
+                    self.dock[surface][node].append_tab(tab);
+                    self.changed_at = Some(Instant::now());
+                    return;
+                }
+            }
             let tree = self.dock.main_surface_mut();
             if tree.is_empty() {
                 tree.push_to_first_leaf(tab);
@@ -1049,6 +1058,7 @@ impl Viewer<'_> {
             Panel::Properties => crate::panels::properties::render(app, ui),
             Panel::FramePicker => crate::panels::properties::render_frame_picker(app, ui),
             Panel::Color => crate::color_panel::render(app, ui),
+            Panel::AudioTimeline => crate::panels::audio_timeline::render(app, ui),
         });
         if matches!(tab.panel, Panel::Library | Panel::Timeline) {
             self.panel_views
@@ -1058,7 +1068,7 @@ impl Viewer<'_> {
         let span = match tab.panel {
             Panel::Stage => return,
             Panel::Tools => crate::perf::PerfSpan::Toolbar,
-            Panel::Timeline => crate::perf::PerfSpan::Timeline,
+            Panel::Timeline | Panel::AudioTimeline => crate::perf::PerfSpan::Timeline,
             Panel::Library => crate::perf::PerfSpan::Library,
             Panel::Properties | Panel::FramePicker | Panel::Color => {
                 crate::perf::PerfSpan::Properties
@@ -1850,6 +1860,7 @@ mod tests {
     fn regression_duplicate_panels_have_unique_ids_and_survive_layout_reload() {
         let mut workspace = WorkspaceLayout::default();
         workspace.new_panel(Panel::FramePicker, None);
+        workspace.new_panel(Panel::AudioTimeline, None);
         for panel in Panel::ALL {
             workspace.new_panel(panel, None);
         }

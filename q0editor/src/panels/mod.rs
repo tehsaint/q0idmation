@@ -1,4 +1,5 @@
 pub(crate) mod animation_preview;
+pub(crate) mod audio_timeline;
 pub mod home;
 pub mod library;
 pub mod menu;
@@ -9,7 +10,6 @@ pub mod shortcuts;
 pub mod stage;
 pub mod tabs;
 pub mod timeline;
-// pub(crate) mod audio_editor; - setup framework for an audio editor
 mod timeline_look;
 pub mod toolbar;
 
