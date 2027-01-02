@@ -901,7 +901,7 @@ fn consume_native_clipboard_shortcuts(
     (commands, consumed_native_event)
 }
 
-fn consume_shortcut(
+pub(crate) fn consume_shortcut( // made public so that the audio timeline cna reuse this
     input: &mut egui::InputState,
     settings: &HotkeySettings,
     command: ShortcutCommand,

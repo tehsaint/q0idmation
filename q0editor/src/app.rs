@@ -1172,6 +1172,8 @@ pub enum Action {
     /// Move or trim sound clip `clip_idx`: onto layer, from start frame to
     /// end frame (exclusive).
     EditAudioClip(usize, u16, u32, u32),
+    /// Change the gain and fades on an audio clip.
+    EditAudioClipMix(usize, f32, u32, u32),
     EnterQ0rg(u16),
     EnterQ0rgInPlace {
         q0rg_id: u16,
@@ -1519,6 +1521,7 @@ impl Action {
             Self::PlaceLibraryDragAt(..) => "place-library-drag-at",
             Self::PlaceLibraryDragOnTimeline(..) => "place-library-drag-on-timeline",
             Self::EditAudioClip(..) => "edit-audio-clip",
+            Self::EditAudioClipMix(..) => "edit-audio-clip-mix",
             Self::EnterQ0rg(_) => "enter-q0rg",
             Self::EnterQ0rgInPlace { .. } => "enter-q0rg-in-place",
             Self::BreadcrumbJumpTo(_) => "breadcrumb-jump-to",
@@ -6038,6 +6041,9 @@ impl EditorApp {
             }
             Action::EditAudioClip(clip_idx, layer_id, start, end) => {
                 self.edit_audio_clip(clip_idx, layer_id, start, end);
+            }
+            Action::EditAudioClipMix(clip_idx, gain, fade_in_ms, fade_out_ms) => {
+                self.edit_audio_clip_mix(clip_idx, gain, fade_in_ms, fade_out_ms);
             }
             Action::PlaceLibraryDragOnTimeline(payload, layer_id, frame) => {
                 self.place_library_drag_on_timeline(payload, layer_id, frame);
@@ -11715,6 +11721,39 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn edit_audio_clip_mix(
+        &mut self,
+        clip_idx: usize,
+        gain: f32,
+        fade_in_ms: u32,
+        fade_out_ms: u32,
+    ) {
+        let Some(mut edited) = self.state.project.audio_clips.get(clip_idx).copied() else {
+            return;
+        };
+        if !gain.is_finite() {
+            return;
+        }
+        if self.layer_refuses_timeline_edits(edited.q0rg_id, edited.layer_id) {
+            self.session.status = "that sound can't be edited on a locked layer".to_string();
+            return;
+        }
+        edited.gain = gain.clamp(0.0, 4.0);
+        edited.fade_in_ms = fade_in_ms.min(60_000);
+        edited.fade_out_ms = fade_out_ms.min(60_000);
+        if edited == self.state.project.audio_clips[clip_idx] {
+            return;
+        }
+        self.history
+            .snapshot_with_session(&self.state.project, &self.session);
+        self.state.project.audio_clips[clip_idx] = edited;
+        self.state.mark_dirty();
+        self.session.status = "updated audio clip mix".to_string();
+        if self.session.playing {
+            let _ = self.refresh_audio_playback();
+        }
+    }
+
     /// A new empty layer named after sound `asset_id`, just above
     /// `beside_layer_id` and in its folder. Returns its id. The caller has
     /// taken the undo step.
@@ -16694,6 +16733,7 @@ impl EditorApp {
             if self.preview_focused() {
                 panels::animation_preview::shortcuts(self, ctx);
             } else {
+                panels::audio_timeline::delete_hovered_clip(self, ctx);
                 panels::menu::handle_global_shortcuts(self, ctx);
             }
         }
@@ -18054,6 +18094,85 @@ mod tests {
             app.state.project, destination_before,
             "one undo must remove both the placed object and imported library dependencies"
         );
+    }
+
+
+    #[test]
+    fn cross_project_audio_payload() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        app.handle(
+            &ctx,
+            Action::CreateProject(NewProjectSpec {
+                name: "Audio source".to_string(),
+                ..NewProjectSpec::default()
+            }),
+        );
+        let source_tab = app.active_document_tab.expect("source project tab");
+        let spec = q0video::q0v::Q0vSpec {
+            width: 0,
+            height: 0,
+            fps: 48_000,
+            timeline_frames: 4_800,
+            video: false,
+            audio: true,
+            audio_sample_rate: 48_000,
+            audio_channels: 1,
+        };
+        let mut writer =
+            q0video::q0v::Q0vWriter::new(Cursor::new(Vec::new()), spec).unwrap();
+        writer.write_audio_pcm_i16(&vec![0; 4_800]).unwrap();
+        app.state.project.assets.push(Asset::Q0v(q0s_format::v2::Q0vAsset {
+            asset_id: 77,
+            bytes: std::sync::Arc::new(writer.finish().unwrap().into_inner()),
+        }));
+        app.state
+            .project
+            .asset_names
+            .insert(77, "Shared Sound".to_string());
+        let source_before = app.state.project.clone();
+
+        app.handle(
+            &ctx,
+            Action::CreateProject(NewProjectSpec {
+                name: "Audio destination".to_string(),
+                ..NewProjectSpec::default()
+            }),
+        );
+        let destination_before = app.state.project.clone();
+        let target_layer = app.session.current_layer_id;
+        app.handle(
+            &ctx,
+            Action::PlaceLibraryDragOnTimeline(
+                LibraryDragPayload {
+                    source_tab_id: source_tab,
+                    item: LibraryItem::Asset(77),
+                },
+                target_layer,
+                0,
+            ),
+        );
+
+        assert_eq!(
+            app.project_for_document_tab(source_tab),
+            Some(&source_before),
+            "dropping a sound must not mutate its source project"
+        );
+        let clip = *app
+            .state
+            .project
+            .audio_clips
+            .first()
+            .expect("cross-project sound clip");
+        assert_ne!(clip.asset_id, 77);
+        assert!(crate::audio::asset_is_audio_only(
+            &app.state.project,
+            clip.asset_id
+        ));
+        assert_eq!(clip.start_frame, 0);
+
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project, destination_before);
     }
 
     #[test]
@@ -22552,6 +22671,25 @@ mod tests {
         // And no longer than the sound itself.
         app.handle(&Context::default(), Action::EditAudioClip(0, 1, 6, 39));
         assert_eq!(app.state.project.audio_clips[0].duration_frames, Some(20));
+    }
+
+    #[test]
+    fn editing_audio_clip_mix_is_undoable_and_bounded() {
+        let mut app = app_with_a_sound();
+        app.handle(
+            &Context::default(),
+            Action::EditAudioClipMix(0, 5.0, 70_000, 1_250),
+        );
+        let clip = app.state.project.audio_clips[0];
+        assert_eq!(clip.gain, 4.0);
+        assert_eq!(clip.fade_in_ms, 60_000);
+        assert_eq!(clip.fade_out_ms, 1_250);
+
+        app.handle(&Context::default(), Action::Undo);
+        let clip = app.state.project.audio_clips[0];
+        assert_eq!(clip.gain, 1.0);
+        assert_eq!(clip.fade_in_ms, 0);
+        assert_eq!(clip.fade_out_ms, 0);
     }
 
     #[test]

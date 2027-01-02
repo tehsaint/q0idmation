@@ -173,6 +173,11 @@ fn pick_clip(
     }
     let picker_id = ui.id().with(("audio_clip_picker", q0rg_id, layer_id));
     let mut picked = ui.data(|data| data.get_temp::<usize>(picker_id));
+        // this is a request by the audio timeline to recieve a clip from the main timeline, so it isnt two copies of the same clip
+    let request = egui::Id::new("audio_clip_pick_request");
+    if let Some(idx) = ui.data_mut(|data| data.remove_temp::<usize>(request)) {
+        picked = Some(idx);
+    }
     if !picked.is_some_and(|idx| clips.iter().any(|c| c.clip_idx == idx)) {
         picked = clips.last().map(|c| c.clip_idx);
     }

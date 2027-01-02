@@ -8,8 +8,8 @@ use crate::app::{Action, EditorApp, LayerDropTarget};
 use crate::hotkeys::ShortcutCommand;
 use crate::settings::{Theme, TimelineButton};
 use crate::state::{
-    CameraFrameDrag, CameraTimelineSelection, FrameLabelEdit, LayerRename, LibraryDragPayload,
-    Selection, TimelineFrameDrag, TimelineLayerDrag, TimelineLayerSelection,
+    CameraFrameDrag, CameraTimelineSelection, FrameLabelEdit, LayerRename, LayerRenameSource,
+    LibraryDragPayload, Selection, TimelineFrameDrag, TimelineLayerDrag, TimelineLayerSelection,
     TimelineRigKeySelection, TimelineSelection,
 };
 use crate::ui::name_edit::{self, Finish, NameCell};
@@ -177,6 +177,124 @@ fn ruler_label_step(last_visible: u32, width: f32) -> u32 {
         .into_iter()
         .find(|step| *step as f32 * width >= label_width)
         .unwrap_or(100)
+}
+
+pub(crate) fn paint_ruler_background(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: &Theme,
+) {
+    let header = theme.timeline_header.to_color32();
+    painter.add(crate::ui::gradient_shape(
+        ui.ctx(),
+        rect,
+        0.0,
+        [
+            look::mix(header, Color32::WHITE, 0.05),
+            look::mix(header, Color32::BLACK, 0.06),
+        ],
+    ));
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0_f32, theme.stroke_dark.to_color32()),
+    );
+}
+
+pub(crate) fn paint_ruler_ticks(
+    painter: &egui::Painter,
+    rect: Rect,
+    label_edge_x: f32,
+    scroll_x: f64,
+    frame_width: f32,
+    frame_count: u32,
+    visible_frames: u32,
+    fps: u32,
+    current_frame: u32,
+    theme: &Theme,
+) {
+    let axis = FrameAxis::new(label_edge_x, rect.right(), scroll_x, frame_width);
+    let clip = painter.clip_rect();
+    let frame_slots = axis.visible(clip, visible_frames);
+    let last_visible = frame_slots.end.min(frame_count).max(1);
+    let every = ruler_label_step(last_visible, frame_width);
+    let tick = theme.text_dim.to_color32();
+    let seconds = (last_visible / fps.max(1)).max(1);
+    let pill_width = (seconds.ilog10() as f32 * 6.0 + 24.0).max(40.0);
+    let seconds_every = [1_u32, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+        .into_iter()
+        .find(|every| *every as f32 * fps.max(1) as f32 * frame_width >= pill_width)
+        .unwrap_or(7200);
+    let half_width = (current_frame.saturating_add(1).ilog10() + 1) as f32 * 3.0 + 7.0;
+    let counter = look::counter_center(clip, axis.center(current_frame), half_width);
+    let fits = |label: Rect| {
+        label.left() >= clip.left()
+            && label.right() <= clip.right()
+            && counter
+                .is_none_or(|x| label.right() < x - half_width || label.left() > x + half_width)
+    };
+
+    for frame_idx in frame_slots {
+        let x = axis.x(frame_idx);
+        let frame = frame_idx + 1;
+        if frame_idx >= frame_count {
+            continue;
+        }
+        let major = frame_idx % 5 == 0;
+        if major || frame_width >= 6.0 {
+            let height = if major { 6.0 } else { 3.0 };
+            painter.line_segment(
+                [pos2(x, rect.bottom() - height), pos2(x, rect.bottom())],
+                Stroke::new(1.0_f32, tick.gamma_multiply(if major { 0.6 } else { 0.32 })),
+            );
+        }
+        if fps > 0 && frame.is_multiple_of(fps * seconds_every) {
+            let galley = painter.layout_no_wrap(
+                format!("{}s", frame / fps),
+                FontId::proportional(9.0),
+                theme.text.to_color32(),
+            );
+            let pill = Rect::from_center_size(
+                pos2(x + frame_width * 0.5, rect.top() + 6.0),
+                galley.size() + vec2(8.0, 0.0),
+            );
+            if fits(pill) {
+                painter.rect_filled(
+                    pill,
+                    pill.height() * 0.5,
+                    theme.accent.to_color32().gamma_multiply(0.24),
+                );
+                painter.galley(
+                    pill.center() - galley.size() * 0.5,
+                    galley,
+                    theme.text.to_color32(),
+                );
+            }
+        }
+        if frame.is_multiple_of(every) || frame_idx == 0 {
+            let color = theme.text_dim.to_color32();
+            let galley =
+                painter.layout_no_wrap(format!("{frame}"), FontId::proportional(10.0), color);
+            let label = Rect::from_center_size(
+                pos2(x + frame_width * 0.5, rect.top() + 15.0),
+                galley.size(),
+            );
+            if fits(label) {
+                painter.galley(label.min, galley, color);
+            }
+        }
+    }
+
+    let edge_x = axis.x(frame_count);
+    for offset in [0.0, 7.0, 14.0, 21.0] {
+        painter.line_segment(
+            [
+                pos2(edge_x, rect.top() + offset),
+                pos2(edge_x, rect.top() + offset + 4.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgb(0xC8, 0x95, 0x30)),
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,11 +546,12 @@ fn rig_timeline_tracks(
 /// The bar that scrolls the frames: a rounded track that thickens under
 /// the pointer, marks where the playhead and the timeline's end are, and a
 /// thumb that lights while it is held.
-fn timeline_frame_scrollbar(
+pub(crate) fn timeline_frame_scrollbar(
     ui: &mut Ui,
     theme: &Theme,
     (label_width, viewport_width, content_width): (f32, f32, f64),
     (playhead_x, end_x): (f64, f64),
+    id: egui::Id,
     offset: &mut f64,
 ) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
@@ -453,7 +572,7 @@ fn timeline_frame_scrollbar(
         };
     let response = ui.interact(
         area,
-        ui.id().with("timeline_frame_scrollbar"),
+        id,
         Sense::click_and_drag(),
     );
     if response.drag_started() {
@@ -557,20 +676,7 @@ fn timeline_ruler(
     let label_edge_x = rect.left() + label_width;
     let axis = FrameAxis::new(label_edge_x, rect.right(), scroll_x, frame_w());
     let painter = ui.painter_at(rect);
-    let header = theme.timeline_header.to_color32();
-    painter.add(crate::ui::gradient_shape(
-        ui.ctx(),
-        rect,
-        0.0,
-        [
-            look::mix(header, Color32::WHITE, 0.05),
-            look::mix(header, Color32::BLACK, 0.06),
-        ],
-    ));
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0_f32, theme.stroke_dark.to_color32()),
-    );
+    paint_ruler_background(ui, &painter, rect, theme);
     let drawable_layer_ids: Vec<_> = app.state.project.q0rgs[q0rg_idx]
         .layers
         .iter()
@@ -777,77 +883,18 @@ fn timeline_ruler(
         }
     }
     let frame_slots = axis.visible(frame_painter.clip_rect(), visible_frames);
-    let fps = u32::from(app.state.project.meta.fps);
-    let fw = frame_w();
-    // Leave room for all the digits at the visible end of a long timeline.
-    let last_visible = frame_slots.end.min(frame_count).max(1);
-    let every = ruler_label_step(last_visible, fw);
-    let tick = theme.text_dim.to_color32();
-    // Seconds every so many, so their pills never run into each other.
-    let seconds = (last_visible / fps.max(1)).max(1);
-    let pill_width = (seconds.ilog10() as f32 * 6.0 + 24.0).max(40.0);
-    let seconds_every = [1_u32, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
-        .into_iter()
-        .find(|every| *every as f32 * fps.max(1) as f32 * fw >= pill_width)
-        .unwrap_or(7200);
-    let clip = frame_painter.clip_rect();
-    let current = app.session.timeline_frame();
-    let half_width = (current.saturating_add(1).ilog10() + 1) as f32 * 3.0 + 7.0;
-    let counter = look::counter_center(clip, axis.center(current), half_width);
-    let fits = |label: Rect| {
-        label.left() >= clip.left()
-            && label.right() <= clip.right()
-            && counter
-                .is_none_or(|x| label.right() < x - half_width || label.left() > x + half_width)
-    };
-    for f in frame_slots.clone() {
-        let x = axis.x(f);
-        let frame = f + 1;
-        if f >= frame_count {
-            continue;
-        }
-        let major = f % 5 == 0;
-        if major || fw >= 6.0 {
-            let height = if major { 6.0 } else { 3.0 };
-            frame_painter.line_segment(
-                [pos2(x, rect.bottom() - height), pos2(x, rect.bottom())],
-                Stroke::new(1.0_f32, tick.gamma_multiply(if major { 0.6 } else { 0.32 })),
-            );
-        }
-        if fps > 0 && frame.is_multiple_of(fps * seconds_every) {
-            let galley = frame_painter.layout_no_wrap(
-                format!("{}s", frame / fps),
-                FontId::proportional(9.0),
-                theme.text.to_color32(),
-            );
-            let pill = Rect::from_center_size(
-                pos2(x + fw * 0.5, rect.top() + 6.0),
-                galley.size() + vec2(8.0, 0.0),
-            );
-            if fits(pill) {
-                frame_painter.rect_filled(
-                    pill,
-                    pill.height() * 0.5,
-                    theme.accent.to_color32().gamma_multiply(0.24),
-                );
-                frame_painter.galley(
-                    pill.center() - galley.size() * 0.5,
-                    galley,
-                    theme.text.to_color32(),
-                );
-            }
-        }
-        if frame.is_multiple_of(every) || f == 0 {
-            let color = theme.text_dim.to_color32();
-            let galley =
-                frame_painter.layout_no_wrap(format!("{frame}"), FontId::proportional(10.0), color);
-            let label =
-                Rect::from_center_size(pos2(x + fw * 0.5, rect.top() + 15.0), galley.size());
-            if fits(label) {
-                frame_painter.galley(label.min, galley, color);
-            }
-        }
-    }
+    paint_ruler_ticks(
+        &frame_painter,
+        rect,
+        label_edge_x,
+        scroll_x,
+        frame_w(),
+        frame_count,
+        visible_frames,
+        u32::from(app.state.project.meta.fps),
+        app.session.timeline_frame(),
+        theme,
+    );
     for (key, label) in &app.state.project.runtime.frame_labels {
         if key.q0rg_id != q0rg_id || !frame_slots.contains(&key.frame) {
             continue;
@@ -868,16 +915,6 @@ fn timeline_ruler(
             Sense::hover(),
         )
         .on_hover_text(format!("{label}\nframe {}", key.frame + 1));
-    }
-    let edge_x = axis.x(frame_count);
-    for offset in [0.0, 7.0, 14.0, 21.0] {
-        frame_painter.line_segment(
-            [
-                pos2(edge_x, rect.top() + offset),
-                pos2(edge_x, rect.top() + offset + 4.0),
-            ],
-            Stroke::new(1.0_f32, Color32::from_rgb(0xC8, 0x95, 0x30)),
-        );
     }
     // Scrubbing: the playhead follows the pointer over the frames. Pushed
     // past either edge of them (the layer names count as past the left
@@ -1109,7 +1146,14 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         && ids_now.contains(&app.session.current_layer_id)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
     {
-        begin_layer_rename(app, ui.ctx(), q0rg_id, app.session.current_layer_id);
+        begin_layer_rename(
+            app,
+            ui.ctx(),
+            q0rg_id,
+            app.session.current_layer_id,
+            LayerRenameSource::Timeline, // New reusable crate to export the functions of layer renaming, for more
+            //                              modularity
+        );
     }
     let rows_id = egui::Id::new(("timeline_rows", app.active_project_tab_id(), q0rg_id));
     // A new row opens like a new frame pops: it grows to its height, and
@@ -1208,6 +1252,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             (f64::from(app.session.timeline_frame()) + 0.5) * step,
             f64::from(frame_count) * step,
         ),
+        ui.id().with("timeline_frame_scrollbar"),
         &mut app.session.timeline_horizontal_scroll,
     );
     let scroll_x = app.session.timeline_horizontal_scroll;
@@ -1772,8 +1817,15 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 );
 
                 let edit_id = layer_name_id(tab_id, q0rg_id, row_layer_id);
-                let rename = app.session.layer_rename.as_mut()
-                    .filter(|rename| rename.layer_id == row_layer_id);
+                let rename = app
+                    .session
+                    .layer_rename
+                    .as_mut()
+                    .filter(|rename| {
+                        rename.source == LayerRenameSource::Timeline
+                            && rename.q0rg_id == q0rg_id
+                            && rename.layer_id == row_layer_id
+                    });
                 let editing = rename.is_some();
                 let t = look::fade(ui.ctx(), edit_id.with("frame"), editing, 0.16);
                 let progress = t * t * (3.0 - 2.0 * t);
@@ -2029,14 +2081,25 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             }
                         }
                         if rename_clicked {
-                            begin_layer_rename(app, ui.ctx(), q0rg_id, row_layer_id);
+                            begin_layer_rename(
+                                app,
+                                ui.ctx(),
+                                q0rg_id,
+                                row_layer_id,
+                                LayerRenameSource::Timeline,
+                            );
                         }
                     }
                 }
             }
 
             ROW_NOW.with(|now| now.set(None));
-            if let Some(rename) = &app.session.layer_rename {
+            if let Some(rename) = app
+                .session
+                .layer_rename
+                .as_ref()
+                .filter(|rename| rename.source == LayerRenameSource::Timeline)
+            {
                 if !name_shown && rename.focus_requested {
                     // A keyboard rename can target a row outside this viewport.
                     if let Some(index) = layer_ids.iter().position(|id| *id == rename.layer_id) {
@@ -2057,7 +2120,12 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 }
             }
             if let Some(finish) = name_result {
-                if let Some(rename) = app.session.layer_rename.take() {
+                if let Some(rename) = app
+                    .session
+                    .layer_rename
+                    .take()
+                    .filter(|rename| rename.source == LayerRenameSource::Timeline)
+                {
                     let id = layer_name_id(tab_id, q0rg_id, rename.layer_id);
                     ui.memory_mut(|memory| memory.surrender_focus(id));
                     if finish == Finish::Save && !rename.draft.trim().is_empty() {
@@ -2904,6 +2972,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             clip.start_frame,
                             boundary.max(clip.start_frame + 1),
                         ),
+                        crate::state::AudioClipDragMode::FadeIn
+                        | crate::state::AudioClipDragMode::FadeOut
+                        | crate::state::AudioClipDragMode::Volume => return None,
                     })
                 });
             if let (Some(drag), Some((layer_id, start, end))) =
@@ -3595,7 +3666,13 @@ fn timeline_layer_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
         .add(egui::Button::new("Rename layer").shortcut_text("F2"))
         .clicked()
     {
-        begin_layer_rename(app, ui.ctx(), q0rg_id, layer_id);
+        begin_layer_rename(
+            app,
+            ui.ctx(),
+            q0rg_id,
+            layer_id,
+            LayerRenameSource::Timeline,
+        );
         ui.close_menu();
     }
     if ui
@@ -5249,11 +5326,17 @@ pub(super) fn layer_rename_target(app: &EditorApp) -> bool {
         )
 }
 
-fn layer_name_id(tab: Option<u64>, q0rg_id: u16, layer_id: u16) -> egui::Id {
+pub(super) fn layer_name_id(tab: Option<u64>, q0rg_id: u16, layer_id: u16) -> egui::Id {
     egui::Id::new(("timeline_layer_name", tab, q0rg_id, layer_id))
 }
 
-fn begin_layer_rename(app: &mut EditorApp, ctx: &egui::Context, q0rg_id: u16, layer_id: u16) {
+pub(super) fn begin_layer_rename(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    q0rg_id: u16,
+    layer_id: u16,
+    source: LayerRenameSource,
+) {
     let Some(draft) = app
         .state
         .project
@@ -5270,6 +5353,7 @@ fn begin_layer_rename(app: &mut EditorApp, ctx: &egui::Context, q0rg_id: u16, la
     app.session.layer_rename = Some(LayerRename {
         q0rg_id,
         layer_id,
+        source,
         draft,
         focus_requested: true,
     });
@@ -5498,7 +5582,7 @@ fn draw_outline_icon(painter: &egui::Painter, rect: Rect, on: f32, color: Color3
 
 /// The padlock; `locked` (0..1) drops the shackle into the body and shows
 /// the keyhole, so a toggle clicks shut instead of swapping pictures.
-fn draw_lock_icon(painter: &egui::Painter, rect: Rect, locked: f32, color: Color32) {
+pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, locked: f32, color: Color32) { //turned public for audio timeline reusing
     let locked = locked.clamp(0.0, 1.0);
     let center = rect.center();
     let ink = color.gamma_multiply(0.42 + 0.58 * locked);

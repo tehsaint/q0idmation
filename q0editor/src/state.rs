@@ -47,8 +47,15 @@ pub struct LibraryRename {
 pub struct LayerRename {
     pub q0rg_id: u16,
     pub layer_id: u16,
+    pub source: LayerRenameSource,
     pub draft: String,
     pub focus_requested: bool,
+}
+// turns renaming into a public enum, so that it can be reused for anything else too
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerRenameSource {
+    Timeline,
+    AudioTimeline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +120,9 @@ pub enum AudioClipDragMode {
     TrimStart,
     /// Grabbed by its end: the sound stops sooner or later.
     TrimEnd,
+    FadeIn,
+    FadeOut,
+    Volume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
