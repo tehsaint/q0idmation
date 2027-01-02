@@ -2,7 +2,7 @@
 //i think this helps animators with giving them a bigger suite to play with. How fun!!
 // - Saint
 //
-//
+// Stage 3: release to indev and let them experiment with it and find bugs in how its used
 use egui::{pos2, vec2, Align2, FontId, Id, Mesh, Rect, Sense, Stroke, Ui};
  
 use super::timeline_look as look;
