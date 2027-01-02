@@ -14,3 +14,4 @@
 __pycache__/
 /.vs/
 *.pyc
+/dist-linux/
