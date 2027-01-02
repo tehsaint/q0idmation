@@ -11645,10 +11645,14 @@ impl EditorApp {
         let Some(old_end) = q0s_format::v2::audio_clip_end_frame(&self.state.project, clip) else {
             return;
         };
+        if end <= start || (layer_id, start, end) == (clip.layer_id, clip.start_frame, old_end) {
+            return;
+        }
         if self.state.project.layer_is_locked(q0rg_id, clip.layer_id)
+            || self.state.project.layer_is_locked(q0rg_id, layer_id)
             || self.state.project.layer_is_folder(q0rg_id, layer_id)
         {
-            self.session.status = "that sound can't move there".to_string();
+            self.session.status = "sound cannot be moved there".to_string();
             return;
         }
         let Some(q0rg_index) = self

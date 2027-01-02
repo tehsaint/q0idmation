@@ -1040,7 +1040,7 @@ fn camera_grab_id(q0rg_id: u16) -> egui::Id {
 /// How fast the playhead runs on while scrubbing past an edge of the
 /// frames, in frames a second, with the pointer `past` points beyond it: a
 /// crawl just past the edge, quicker the further out.
-fn edge_scrub_rate(past: f32) -> f32 {
+pub(super) fn edge_scrub_rate(past: f32) -> f32 {
     let past = past.max(0.0);
     (2.0 + 0.35 * past + 0.004 * past * past).min(200.0)
 }

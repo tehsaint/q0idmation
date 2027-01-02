@@ -220,6 +220,20 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
         .data(|data| data.get_temp::<f64>(horizontal_scroll_id))
         .unwrap_or(0.0)
         .clamp(0.0, max_horizontal_scroll);
+        // follow the playhead when it moves on its own playback
+        let playhead_frame = app.session.timeline_frame();
+        let follow_id = Id::new(("audio_followed_frame", q0rg_id));
+        let followed = ui.data(|data| data.get_temp::<u32>(follow_id));
+        if followed.is_some_and(|frame| frame != playhead_frame) {
+            let x = f64::from(playhead_frame) * f64::from(zoom);
+            if x < horizontal_scroll {
+                horizontal_scroll = x;
+            }
+            if x + f64::from(zoom) > horizontal_scroll + f64::from(frame_view_width) {
+                horizontal_scroll = x + f64::from(zoom) - f64::from(frame_view_width);
+            }
+            horizontal_scroll = horizontal_scroll.clamp(0.0, max_horizontal_scroll);
+        }
     // steal more ui from the main animation timeline
     crate::panels::timeline::timeline_frame_scrollbar(
         ui,
@@ -916,19 +930,53 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
                     app.go_to_frame(source.start_frame);
                 }
             }
- 
-            if !dragging_clip && clicked_clip.is_none() && (response.clicked() || response.dragged())
+            // edge-scrubbing implementation
+            let left_edge = view.left() + HEADER;
+            let right_edge = left_edge + frame_view_width;
+            let pressed_on_frames = ui
+                .input(|input| input.pointer.press_origin())
+                .is_some_and(|press| press.x >= left_edge);
+            let carry_id = Id::new("audio_scrub_edge_carry");
+            let mut carry = 0.0_f32;
+            if !dragging_clip
+                && clicked_clip.is_none()
+                && (response.clicked()
+                    || (pressed_on_frames && response.dragged_by(egui::PointerButton::Primary)))
             {
-                if let Some(pointer) = response.interact_pointer_pos() {
-                    if pointer.x >= view.left() + HEADER {
-                        let frame = ((pointer.x - origin) / zoom).max(0.0) as u32;
-                        app.go_to_frame(frame);
-                    }
-                }
-            } else if app.session.playing {
-                let follow = Rect::from_x_y_ranges(playhead..=playhead + 40.0, view.y_range());
-                ui.scroll_to_rect(follow, None);
+                if let Some(pointer) = response.interact_pointer_pos()
+                    .filter(|pointer| response.dragged() || pointer.x >= left_edge)
+                    {
+                        let past = if pointer.x < left_edge {
+                            pointer.x - left_edge
+                        } else if pointer.x > right_edge {
+                                pointer.x - right_edge
+                        } else {
+                            0.0
+                        };
+                        if past == 0.0 || !response.dragged() {
+                            app.go_to_frame(((pointer.x - origin) / zoom).max(0.0) as u32);
+                        } else {
+                            let dt = ui.input(|input| input.unstable_dt).clamp(0.0, 0.1);
+                            carry = ui.data(|data| data.get_temp::<f32>(carry_id)).unwrap_or(0.0)
+                                + crate::panels::timeline::edge_scrub_rate(past.abs()) * dt;
+                            let steps = carry.floor();
+                            carry -= steps;
+                            let steps = steps as u32;
+                            let playhead = app.session.timeline_frame();
+                            let scroll = horizontal_scroll as f32;
+                            let next = if past < 0.0 {
+                                let edge = (scroll / zoom).ceil() as u32;
+                                playhead.min(edge).saturating_sub(1)
+                            } else {
+                                let edge = ((scroll + frame_view_width) / zoom).floor() as u32;
+                                playhead.max(edge.saturating_sub(1)).saturating_add(steps)
+                            };
+                            app.go_to_frame(next);
+                            ui.ctx().request_repaint();
+                        }
+                        }
             }
+        ui.data_mut(|data| data.insert_temp(carry_id, carry));
         });
 }
  
