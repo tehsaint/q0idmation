@@ -54,6 +54,29 @@ fn volume_line_y(rect: Rect, gain: f32) -> f32 {
     }
 }
 
+fn follow_frame_scroll(
+    scroll: f64,
+    frame_position: f64,
+    frame_width: f32,
+    viewport_width: f32,
+    max_scroll: f64,
+) -> f64 {
+    let frame_x = frame_position * f64::from(frame_width);
+    let mut next = scroll;
+    if frame_x < next {
+        next = frame_x;
+    }
+    if frame_x + f64::from(frame_width) > next + f64::from(viewport_width) {
+        next = frame_x + f64::from(frame_width) - f64::from(viewport_width);
+    }
+    next.clamp(0.0, max_scroll)
+}
+
+fn playback_playhead_position(frame: u32, fps: u16, elapsed: std::time::Duration) -> f64 {
+    let progress = elapsed.as_secs_f64() * f64::from(fps.max(1));
+    f64::from(frame) + progress.clamp(0.0, 1.0)
+}
+
 fn clip_mix_at_pointer(
     clip: q0s_format::v2::AudioClip,
     reference: crate::audio::AudioClipRef,
@@ -220,29 +243,31 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
         .data(|data| data.get_temp::<f64>(horizontal_scroll_id))
         .unwrap_or(0.0)
         .clamp(0.0, max_horizontal_scroll);
-        // follow the playhead when it moves on its own playback
-        let playhead_frame = app.session.timeline_frame();
-        let follow_id = Id::new(("audio_followed_frame", q0rg_id));
-        let followed = ui.data(|data| data.get_temp::<u32>(follow_id));
-        if followed.is_some_and(|frame| frame != playhead_frame) {
-            let x = f64::from(playhead_frame) * f64::from(zoom);
-            if x < horizontal_scroll {
-                horizontal_scroll = x;
-            }
-            if x + f64::from(zoom) > horizontal_scroll + f64::from(frame_view_width) {
-                horizontal_scroll = x + f64::from(zoom) - f64::from(frame_view_width);
-            }
-            horizontal_scroll = horizontal_scroll.clamp(0.0, max_horizontal_scroll);
-        }
+    // Predict between frame ticks so playback follows smoothly, not one cell at a time.
+    let playhead_frame = app.session.timeline_frame();
+    let playhead_position = if app.session.playing {
+        playback_playhead_position(playhead_frame, fps, app.session.last_tick.elapsed())
+    } else {
+        f64::from(playhead_frame)
+    };
+    let follow_id = Id::new(("audio_followed_frame", q0rg_id));
+    let followed = ui.data(|data| data.get_temp::<u32>(follow_id));
+    if app.session.playing || followed.is_some_and(|frame| frame != playhead_frame) {
+        horizontal_scroll = follow_frame_scroll(
+            horizontal_scroll,
+            playhead_position,
+            zoom,
+            frame_view_width,
+            max_horizontal_scroll,
+        );
+    }
+    ui.data_mut(|data| data.insert_temp(follow_id, playhead_frame));
     // steal more ui from the main animation timeline
     crate::panels::timeline::timeline_frame_scrollbar(
         ui,
         &app.settings.theme,
         (HEADER, frame_view_width, frames_width),
-        (
-            (f64::from(app.session.timeline_frame()) + 0.5) * f64::from(zoom),
-            frames_width,
-        ),
+        ((playhead_position + 0.5) * f64::from(zoom), frames_width),
         ui.id().with("audio_editor_frame_scrollbar"),
         &mut horizontal_scroll,
     );
@@ -468,11 +493,16 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
             } else {
                 0.12
             };
-            let shown = ui.ctx().animate_value_with_time(
+            let snapped_or_gliding = ui.ctx().animate_value_with_time(
                 Id::new(("audio_playhead_glide", q0rg_id)),
                 frame as f32,
                 glide,
             );
+            let shown = if app.session.playing {
+                playhead_position as f32
+            } else {
+                snapped_or_gliding
+            };
             let playhead = origin + (shown + 0.5) * zoom;
             painter.rect_filled(
                 Rect::from_x_y_ranges(
@@ -930,7 +960,7 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
                     app.go_to_frame(source.start_frame);
                 }
             }
-            // edge-scrubbing implementation
+            // Dragging past either edge advances the playhead while the view follows it.
             let left_edge = view.left() + HEADER;
             let right_edge = left_edge + frame_view_width;
             let pressed_on_frames = ui
@@ -943,40 +973,47 @@ pub(crate) fn render(app: &mut EditorApp, ui: &mut Ui) {
                 && (response.clicked()
                     || (pressed_on_frames && response.dragged_by(egui::PointerButton::Primary)))
             {
-                if let Some(pointer) = response.interact_pointer_pos()
+                if let Some(pointer) = response
+                    .interact_pointer_pos()
                     .filter(|pointer| response.dragged() || pointer.x >= left_edge)
-                    {
-                        let past = if pointer.x < left_edge {
-                            pointer.x - left_edge
-                        } else if pointer.x > right_edge {
-                                pointer.x - right_edge
+                {
+                    let past = if pointer.x < left_edge {
+                        pointer.x - left_edge
+                    } else if pointer.x > right_edge {
+                        pointer.x - right_edge
+                    } else {
+                        0.0
+                    };
+                    if past == 0.0 || !response.dragged() {
+                        app.go_to_frame(((pointer.x - origin) / zoom).max(0.0) as u32);
+                    } else {
+                        let dt = ui.input(|input| input.unstable_dt).clamp(0.0, 0.1);
+                        carry = ui
+                            .data(|data| data.get_temp::<f32>(carry_id))
+                            .unwrap_or(0.0)
+                            + crate::panels::timeline::edge_scrub_rate(past.abs()) * dt;
+                        let steps = carry.floor();
+                        carry -= steps;
+                        let steps = steps as u32;
+                        let playhead = app.session.timeline_frame();
+                        let scroll = horizontal_scroll as f32;
+                        let last = frame_count.saturating_sub(1);
+                        let next = if past < 0.0 {
+                            let edge = (scroll / zoom).ceil() as u32;
+                            playhead.min(edge).saturating_sub(steps)
                         } else {
-                            0.0
+                            let edge = ((scroll + frame_view_width) / zoom).floor() as u32;
+                            playhead
+                                .max(edge.saturating_sub(1))
+                                .saturating_add(steps)
+                                .min(last)
                         };
-                        if past == 0.0 || !response.dragged() {
-                            app.go_to_frame(((pointer.x - origin) / zoom).max(0.0) as u32);
-                        } else {
-                            let dt = ui.input(|input| input.unstable_dt).clamp(0.0, 0.1);
-                            carry = ui.data(|data| data.get_temp::<f32>(carry_id)).unwrap_or(0.0)
-                                + crate::panels::timeline::edge_scrub_rate(past.abs()) * dt;
-                            let steps = carry.floor();
-                            carry -= steps;
-                            let steps = steps as u32;
-                            let playhead = app.session.timeline_frame();
-                            let scroll = horizontal_scroll as f32;
-                            let next = if past < 0.0 {
-                                let edge = (scroll / zoom).ceil() as u32;
-                                playhead.min(edge).saturating_sub(1)
-                            } else {
-                                let edge = ((scroll + frame_view_width) / zoom).floor() as u32;
-                                playhead.max(edge.saturating_sub(1)).saturating_add(steps)
-                            };
-                            app.go_to_frame(next);
-                            ui.ctx().request_repaint();
-                        }
-                        }
+                        app.go_to_frame(next);
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
-        ui.data_mut(|data| data.insert_temp(carry_id, carry));
+            ui.data_mut(|data| data.insert_temp(carry_id, carry));
         });
 }
  
@@ -1098,6 +1135,27 @@ pub(crate) fn delete_hovered_clip(app: &mut EditorApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playhead_follow_scroll_keeps_frame_visible_at_both_edges() {
+        assert_eq!(follow_frame_scroll(0.0, 20.0, 10.0, 100.0, 900.0), 110.0);
+        assert_eq!(follow_frame_scroll(200.0, 5.0, 10.0, 100.0, 900.0), 50.0);
+        assert_eq!(follow_frame_scroll(100.0, 15.0, 10.0, 100.0, 900.0), 100.0);
+        assert_eq!(follow_frame_scroll(10.0, 10.25, 10.0, 100.0, 900.0), 12.5);
+        assert_eq!(follow_frame_scroll(890.0, 99.0, 10.0, 100.0, 900.0), 900.0);
+    }
+
+    #[test]
+    fn playback_playhead_predicts_fractional_frames_between_ticks() {
+        assert_eq!(
+            playback_playhead_position(10, 20, std::time::Duration::from_millis(25)),
+            10.5
+        );
+        assert_eq!(
+            playback_playhead_position(10, 20, std::time::Duration::from_millis(100)),
+            11.0
+        );
+    }
 
     #[test]
     fn fade_handles_map_horizontal_drag_to_duration() {
