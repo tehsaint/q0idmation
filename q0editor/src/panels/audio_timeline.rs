@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_handle_stays_one_at_center_and_clamps_at_clip_edges() {
+    fn clip_property_representations() {
         let clip = q0s_format::v2::AudioClip {
             gain: 1.0,
             ..Default::default()

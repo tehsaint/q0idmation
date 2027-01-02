@@ -23,10 +23,11 @@ pub enum Level {
     Beginner,
     Intermediate,
     Expert,
+    Impossible,
 }
 
 impl Level {
-    pub const ALL: [Self; 3] = [Self::Beginner, Self::Intermediate, Self::Expert];
+    pub const ALL: [Self; 4] = [Self::Beginner, Self::Intermediate, Self::Expert, Self::Impossible];
 
     /// Columns, rows and mines.
     pub fn size(self) -> (usize, usize, usize) {
@@ -34,6 +35,7 @@ impl Level {
             Self::Beginner => (9, 9, 10),
             Self::Intermediate => (16, 16, 40),
             Self::Expert => (30, 16, 99),
+            Self::Impossible => (79, 40, 790), // By community request, impossible q0sweeper.
         }
     }
 
@@ -42,6 +44,7 @@ impl Level {
             Self::Beginner => "Beginner",
             Self::Intermediate => "Intermediate",
             Self::Expert => "Expert",
+            Self::Impossible => "Impossible",
         }
     }
 
@@ -50,6 +53,7 @@ impl Level {
             Self::Beginner => 0,
             Self::Intermediate => 1,
             Self::Expert => 2,
+            Self::Impossible => 3,
         }
     }
 }
@@ -70,7 +74,7 @@ pub struct SweeperSettings {
     /// Right clicks cycle through a question mark too.
     pub marks: bool,
     /// Best time per level, beginner first.
-    pub best: [Option<Record>; 3],
+    pub best: [Option<Record>; 4],
 }
 
 // --------------------------------------------------------------------- board

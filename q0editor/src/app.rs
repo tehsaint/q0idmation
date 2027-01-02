@@ -8189,6 +8189,16 @@ impl EditorApp {
         else {
             return;
         };
+
+        // stops deletion of locked layers or folders holding a locked layer
+        if let Some(layer) = q0rg.layers[start..end]
+            .iter()
+            .find(|layer| self.state.project.layer_is_locked(q0rg_id, layer.layer_id))
+        {
+            self.session.status = format!("Cannot delete because \"{}\" is locked. Unlock it first.", layer.name);
+            return;
+        }
+        
         let layer_count = end - start;
         let removed_layer_ids: std::collections::HashSet<u16> = q0rg.layers[start..end]
             .iter()
@@ -11635,11 +11645,7 @@ impl EditorApp {
         let Some(old_end) = q0s_format::v2::audio_clip_end_frame(&self.state.project, clip) else {
             return;
         };
-        if end <= start || (layer_id, start, end) == (clip.layer_id, clip.start_frame, old_end) {
-            return;
-        }
-        if self.layer_refuses_timeline_edits(q0rg_id, clip.layer_id)
-            || self.layer_refuses_timeline_edits(q0rg_id, layer_id)
+        if self.state.project.layer_is_locked(q0rg_id, clip.layer_id)
             || self.state.project.layer_is_folder(q0rg_id, layer_id)
         {
             self.session.status = "that sound can't move there".to_string();
@@ -11656,7 +11662,7 @@ impl EditorApp {
         };
         let q0rg_frame_count = self.state.project.q0rgs[q0rg_index].frame_count;
         if start >= q0rg_frame_count {
-            self.session.status = "that sound can't move past the end of the timeline".to_string();
+            self.session.status = "sounds cannot exceed the end of timeline".to_string();
             return;
         }
         let project = &self.state.project;
@@ -11734,7 +11740,7 @@ impl EditorApp {
         if !gain.is_finite() {
             return;
         }
-        if self.layer_refuses_timeline_edits(edited.q0rg_id, edited.layer_id) {
+        if self.state.project.layer_is_locked(edited.q0rg_id, edited.layer_id) {
             self.session.status = "that sound can't be edited on a locked layer".to_string();
             return;
         }
@@ -13647,7 +13653,8 @@ impl EditorApp {
         let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
             return false;
         };
-        if self.layer_refuses_timeline_edits(clip.q0rg_id, clip.layer_id) {
+        if self.state.project.layer_is_locked(clip.q0rg_id, clip.layer_id) {
+            self.session.status = "layer locked".to_string();
             return false;
         }
         self.history
